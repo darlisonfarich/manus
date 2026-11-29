@@ -229,11 +229,23 @@ object InAppDisplayFlags {
     }
 
     /**
-     * The simplest set an ordinary app may ask for: a public display whose tasks close with it. No
-     * content restriction, no touch, no rotation — the reserve rung of the display ladder, still at
-     * full resolution, for systems that refuse every richer set.
+     * The reserve rung of the display ladder, still at full resolution: a public display that
+     * keeps OWN_CONTENT_ONLY and touch, but drops rotation.
+     *
+     * OWN_CONTENT_ONLY is not optional here. A PUBLIC virtual display without it is an
+     * auto-mirror display (it shows a mirror of the default display) and creating one needs
+     * the capture permission (CAPTURE_VIDEO_OUTPUT / MediaProjection), which an ordinary app
+     * does not have — the system answers SecurityException, so a reserve without this flag
+     * could never be accepted and the ladder would always fall through to half resolution.
+     *
+     * The set must also stay a *distinct* rung: [DisplayLadder.plan] dedupes by
+     * (flags, width, height), so a reserve equal to any [candidates] set would be silently
+     * erased. Dropping ROTATES_WITH_CONTENT (one of the flags some systems refuse to
+     * ordinary apps) while keeping SUPPORTS_TOUCH makes it different from every candidate
+     * set — full size, touch on, no rotation — a real fallback, not a copy of a tried set.
+     * DESTROY_CONTENT_ON_REMOVAL stays, like in every set.
      */
-    fun reserve(): Int = PUBLIC or DESTROY_CONTENT_ON_REMOVAL
+    fun reserve(): Int = PUBLIC or OWN_CONTENT_ONLY or SUPPORTS_TOUCH or DESTROY_CONTENT_ON_REMOVAL
 
     /** The richest set of [candidates]: what the half-resolution rung asks for. */
     fun best(sdk: Int): Int = candidates(sdk).first()
@@ -247,8 +259,8 @@ class DisplayWin(val attempt: DisplayAttempt, val index: Int, val displayId: Int
 
 /**
  * The order in which the app tries to create its own virtual display (build 55, the owner's order):
- * full resolution with the current flag sets first, a full-resolution reserve with the minimal set
- * second, and half resolution only as the last resort. Pure on purpose: the Android glue walks the
+ * full resolution with the current flag sets first, a full-resolution reserve with a smaller set
+ * (touch, no rotation) second, and half resolution only as the last resort. Pure on purpose: the Android glue walks the
  * plan and reports each refusal, so the order itself is testable on the JVM.
  */
 object DisplayLadder {
@@ -272,6 +284,42 @@ object DisplayLadder {
             if (id >= 0) return DisplayWin(attempt, index, id)
         }
         return null
+    }
+}
+
+/**
+ * The size the screen layer must use, in the display's natural orientation (build 56).
+ *
+ * The ladder may create the display smaller than requested (the half rung), while the frame
+ * surface keeps the requested size and the system scales the output into it — so the size the
+ * app *asked for* is not the size of the display that *exists*. The screen layer (accessibility
+ * bounds, gestures) is in display pixels: using the requested size on a half display would aim
+ * every tap and swipe 2x off. The frame layer keeps the requested (buffer) size; only the
+ * screen geometry follows the real display.
+ *
+ * The real size comes from the platform (`Display.getRealSize`), which reports it in the
+ * *current* orientation, so a sideways rotation (90° / 270°) is swapped back to natural
+ * orientation here. When the platform will not say (null, zero, negative), the requested size
+ * is used — the pre-ladder behaviour, and the right answer whenever the display was created
+ * at the requested size.
+ */
+object DisplayGeometry {
+    /** Display rotations that turn the screen sideways (the ROTATION_90 / ROTATION_270 values). */
+    const val ROTATION_90 = 1
+    const val ROTATION_270 = 3
+
+    fun resolve(
+        requestedWidth: Int,
+        requestedHeight: Int,
+        realWidth: Int?,
+        realHeight: Int?,
+        rotation: Int,
+    ): Pair<Int, Int> {
+        if (realWidth == null || realHeight == null || realWidth <= 0 || realHeight <= 0) {
+            return requestedWidth to requestedHeight
+        }
+        return if (rotation == ROTATION_90 || rotation == ROTATION_270) realHeight to realWidth
+        else realWidth to realHeight
     }
 }
 

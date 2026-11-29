@@ -93,7 +93,7 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
             return -1
         }
         // The build-55 ladder, in the owner's order: the current flag sets at full resolution, a
-        // minimal set still at full resolution, and half resolution only as the last resort. Each
+        // smaller set still at full resolution, and half resolution only as the last resort. Each
         // refusal is recorded (kind + rung + set) and the ladder moves on by itself.
         val plan = DisplayLadder.plan(Build.VERSION.SDK_INT, width, height, dpi)
         var tried = 0

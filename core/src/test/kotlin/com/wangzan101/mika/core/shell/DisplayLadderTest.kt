@@ -21,7 +21,7 @@ class DisplayLadderTest {
             assertEquals(2756, attempt.height)
             assertEquals(520, attempt.dpi)
         }
-        // The reserve asks for the minimal set; the half rung halves every dimension.
+        // The reserve asks for its own set (touch, no rotation); the half rung halves every dimension.
         assertEquals(InAppDisplayFlags.reserve(), plan[3].flags)
         val half = plan.last()
         assertEquals(634, half.width)
@@ -37,9 +37,39 @@ class DisplayLadderTest {
         assertEquals(1200, plan.last().height)
     }
 
-    @Test fun reserveIsTheMinimalPublicSet() {
-        // PUBLIC | DESTROY_CONTENT_ON_REMOVAL, nothing else.
-        assertEquals((1 shl 0) or (1 shl 8), InAppDisplayFlags.reserve())
+    @Test fun reserveKeepsOwnContentOnlyTouchAndDestroy() {
+        // PUBLIC | OWN_CONTENT_ONLY | SUPPORTS_TOUCH | DESTROY_CONTENT_ON_REMOVAL.
+        // OWN_CONTENT_ONLY is what keeps the reserve a private display instead of an
+        // auto-mirror one (which needs the capture permission an ordinary app lacks).
+        assertEquals((1 shl 0) or (1 shl 3) or (1 shl 6) or (1 shl 8), InAppDisplayFlags.reserve())
+    }
+
+    @Test fun everyPlanAttemptIsOwnContentOnlyAndPublic() {
+        // A public display without OWN_CONTENT_ONLY is an auto-mirror display and is
+        // refused with SecurityException: no rung of the ladder may ask for one, on any SDK.
+        for (sdk in listOf(30, 33, 34, 36)) {
+            for (attempt in DisplayLadder.plan(sdk, 1268, 2756, 520)) {
+                assertTrue("sdk=$sdk tier=${attempt.tier} flags=0x${attempt.flags.toString(16)}",
+                    attempt.flags and (1 shl 3) != 0)
+                assertTrue("sdk=$sdk tier=${attempt.tier} flags=0x${attempt.flags.toString(16)}",
+                    attempt.flags and (1 shl 0) != 0)
+            }
+        }
+    }
+
+    @Test fun reserveDiffersFromEveryCandidateSet() {
+        // The plan dedupes by (flags, width, height): a reserve equal to any candidate set
+        // would be silently erased and the rung would not exist. Dropping rotation while
+        // keeping touch keeps it distinct on every SDK.
+        for (sdk in listOf(30, 33, 36)) {
+            val reserve = InAppDisplayFlags.reserve()
+            for (candidate in InAppDisplayFlags.candidates(sdk)) {
+                assertTrue("sdk=$sdk reserve must differ from candidate 0x${candidate.toString(16)}",
+                    reserve != candidate)
+            }
+            assertTrue("sdk=$sdk reserve must keep DESTROY_CONTENT_ON_REMOVAL",
+                reserve and (1 shl 8) != 0)
+        }
     }
 
     @Test fun walkStopsAtTheFirstAcceptedAttempt() {

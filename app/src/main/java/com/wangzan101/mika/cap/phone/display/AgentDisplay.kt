@@ -3,6 +3,7 @@ package com.wangzan101.mika.cap.phone.display
 import android.graphics.Bitmap
 import android.graphics.Paint
 import android.graphics.PixelFormat
+import android.graphics.Point
 import android.hardware.display.DisplayManager
 import android.media.ImageReader
 import android.os.Handler
@@ -10,6 +11,7 @@ import android.os.HandlerThread
 import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
+import com.wangzan101.mika.core.shell.DisplayGeometry
 import com.wangzan101.mika.shell.IMikaShell
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -34,10 +36,27 @@ class AgentDisplay(
     val displayId: Int
 
     // ImageReader 始终是建屏时的物理尺寸;应用的逻辑坐标随虚拟屏旋转,与主屏的方向无关。
-    private val geometry get() = DisplayFrameGeometry(bufferWidth, bufferHeight,
+    // Frames are always the reader's (requested) size: the surface is created before the
+    // display, so a smaller winning rung renders scaled into it.
+    private val bufferGeometry get() = DisplayFrameGeometry(bufferWidth, bufferHeight,
         displayManager.getDisplay(displayId)?.rotation ?: Surface.ROTATION_0)
-    val width: Int get() = geometry.width
-    val height: Int get() = geometry.height
+
+    /**
+     * The size the screen layer uses (accessibility bounds, gestures): the size of the
+     * display that actually exists, in natural orientation, resolved at creation. The ladder
+     * may create the display smaller than requested (the half rung) while the frame surface
+     * keeps the requested size; using the requested size for the screen layer would aim every
+     * tap and swipe 2x off on such a display. Equal to the buffer size whenever the display
+     * was created at the requested size. Rotation is read live, like the frame geometry, so
+     * the logical size keeps following the display's orientation.
+     */
+    private lateinit var screenNaturalSize: Pair<Int, Int>
+    private val screenGeometry get() = DisplayFrameGeometry(
+        screenNaturalSize.first, screenNaturalSize.second,
+        displayManager.getDisplay(displayId)?.rotation ?: Surface.ROTATION_0,
+    )
+    val width: Int get() = screenGeometry.width
+    val height: Int get() = screenGeometry.height
 
     private val _frames = MutableStateFlow<Bitmap?>(null)
     /** 实时画面:限速 ≤10 帧/秒,缩到短边 ≤360。 */
@@ -73,6 +92,22 @@ class AgentDisplay(
             throw IllegalStateException("createDisplay failed")
         }
         displayId = id
+        // The winning ladder rung may be smaller than requested: measure the display that
+        // exists (getRealSize reports the current orientation; DisplayGeometry swaps a
+        // sideways rotation back to natural orientation) instead of trusting the request.
+        // When the platform will not say, the requested size stands (the pre-ladder answer).
+        val created = displayManager.getDisplay(id)
+        val rotation = created?.rotation ?: Surface.ROTATION_0
+        val real = runCatching {
+            Point().also { created?.getRealSize(it) }
+                .takeIf { it.x > 0 && it.y > 0 }
+        }.getOrNull()
+        val (screenWidth, screenHeight) = DisplayGeometry.resolve(
+            bufferWidth, bufferHeight, real?.x, real?.y, rotation,
+        )
+        screenNaturalSize = screenWidth to screenHeight
+        Log.i(TAG, "agent display $id: requested ${bufferWidth}x$bufferHeight, " +
+            "screen ${screenWidth}x$screenHeight (rotation=$rotation)")
         reader.setOnImageAvailableListener({ schedule() }, handler)
         // 建屏期间可能已经有帧排进来;先有正确的屏号,再处理这些帧。
         handler.post { schedule() }
@@ -97,7 +132,7 @@ class AgentDisplay(
         try {
             val plane = image.planes[0]
             val strideWidth = plane.rowStride / plane.pixelStride
-            val capturedGeometry = geometry
+            val capturedGeometry = bufferGeometry
             synchronized(frameLock) {
                 var bmp = fullFrame
                 if (bmp == null || bmp.width != strideWidth) {
