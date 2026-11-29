@@ -44,6 +44,12 @@ class RoutedShell(
     /** Why the last display creation was refused, as a fixed word, for the `unavailable` answer. */
     fun createRefusal(): String = inApp.lastCreateRefusal ?: "display_create_failed"
 
+    /** The app-owned creation's diagnostic fields (`kind`, `rung`, `set`), for the host's failure fields. */
+    fun createDiagnostics(): Map<String, String> = inApp.createDiagnostics()
+
+    /** The app-owned launch's diagnostic fields (`send`, `fallback`), for the host's failure fields. */
+    fun launchDiagnostics(): Map<String, String> = inApp.launchDiagnostics()
+
     /** Releases only the displays this app created. The helper's are its own, and the helper is shared with tasks. */
     fun releaseOwn() = inApp.releaseAll()
 
@@ -86,7 +92,10 @@ class RoutedShell(
         }
         val id = inApp.createDisplay(surface, width, height, dpi)
         if (id >= 0) ledger.record(id, ShellOwner.InApp)
-        else note("shell: app_display_refused ${inApp.lastCreateRefusal ?: "unknown"}")
+        else note(
+            "shell: app_display_refused ${inApp.lastCreateRefusal ?: "unknown"}" +
+                inApp.createDiagnostics().entries.joinToString("") { " ${it.key}=${it.value}" },
+        )
         return id
     }
 

@@ -72,6 +72,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
@@ -990,7 +991,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (external == "phone_launch_app" && launchTarget == DirectPhoneMainLaunch.Target.Virtual) {
             try { s.display.get() }
             catch (e: CancellationException) { throw e }
-            catch (_: Exception) { return GerIntentAttempt.Done(fail("phone_unavailable", s.shell.createRefusal())) }
+            catch (_: Exception) { return GerIntentAttempt.Done(displayCreateFailure(s)) }
         }
         // GER PR-6: a presented chat approval token is gate input, not an
         // action argument — strip it (and request_id) from what executes and
@@ -1065,7 +1066,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 return GerIntentAttempt.Done(uncertain("launch_boundary_exception"))
             }
             return GerIntentAttempt.Done(when (result) {
-                is DirectLaunchOutcome.Completed -> result.value
+                is DirectLaunchOutcome.Completed -> withLaunchDiagnostics(s, launchTarget, result.value)
                 DirectLaunchOutcome.TimedOut -> uncertain("start_app_timeout")
                 DirectLaunchOutcome.InFlight -> uncertain("launch_already_running")
             })
@@ -1140,6 +1141,44 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     private fun fail(code: String, cause: String? = null) = buildJsonObject {
         put("ok", false); put("error", code); put("executed", false)
         if (cause != null) put("cause", cause)
+    }
+
+    /**
+     * A refused agent display, with the fixed-vocabulary facts the link's diagnostic line reads
+     * (stage, which shell served, refusal kind, flag set tried). Extra fields only: the wire answer
+     * stays `phone_unavailable` with the same cause word as before.
+     */
+    private fun displayCreateFailure(s: Session): JsonObject = buildJsonObject {
+        put("ok", false); put("error", "phone_unavailable"); put("executed", false)
+        put("cause", s.shell.createRefusal())
+        put("stage", "create"); put("shell", "in_app")
+        for ((key, value) in s.shell.createDiagnostics()) put(key, value)
+    }
+
+    /**
+     * Names the stage of a failed opening on an app-owned virtual display and attaches the shell's
+     * launch facts (`send`, `fallback`), so the diagnostic line can tell a refused send from a start
+     * that silently never arrived. Helper-owned displays and successful openings pass through as-is.
+     */
+    private fun withLaunchDiagnostics(
+        s: Session,
+        target: DirectPhoneMainLaunch.Target,
+        value: JsonObject,
+    ): JsonObject {
+        if (target != DirectPhoneMainLaunch.Target.Virtual) return value
+        if (value["ok"] == JsonPrimitive(true)) return value
+        val stage = when ((value["error"] as? JsonPrimitive)?.contentOrNull) {
+            "launch_failed" -> "launch"
+            "app_not_in_front" -> "arrive"
+            else -> return value
+        }
+        val display = s.display.current ?: return value
+        if (s.shell.ownerOf(display.displayId) != ShellOwner.InApp) return value
+        return JsonObject(value + buildMap<String, JsonElement> {
+            put("stage", JsonPrimitive(stage))
+            put("shell", JsonPrimitive("in_app"))
+            for ((key, field) in s.shell.launchDiagnostics()) put(key, JsonPrimitive(field))
+        })
     }
 
     /** A refusal of the local authorization, shaped like the ones the action executor reports for its own gates. */
