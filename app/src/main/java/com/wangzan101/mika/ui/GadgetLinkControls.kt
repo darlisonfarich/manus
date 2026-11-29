@@ -154,12 +154,18 @@ fun GadgetLinkControls(reload: () -> Unit, onOpenHelperSetup: () -> Unit = {}) {
             MikaButton(
                 if (phoneControl) "Desativar" else "Ativar",
                 {
-                    phoneControl = !phoneControl
-                    GadgetPhoneAccess.setControlEnabled(context, phoneControl)
+                    // R4: o sucesso só aparece se o commit gravou de verdade; o estado
+                    // mostrado é relido das prefs, nunca o otimismo do toque.
+                    val target = !phoneControl
+                    val saved = GadgetPhoneAccess.setControlEnabled(context, target)
+                    phoneControl = GadgetPhoneAccess.controlEnabled(context)
                     Toast.makeText(
                         context,
-                        if (phoneControl) "Controle pelo link ativado."
-                        else "Controle pelo link desativado. O link continua conectado; o agente não vê nem usa o celular.",
+                        when {
+                            !saved -> "Não consegui salvar a alteração neste aparelho; ela pode se perder ao fechar o app."
+                            target -> "Controle pelo link ativado."
+                            else -> "Controle pelo link desativado. O link continua conectado; o agente não vê nem usa o celular."
+                        },
                         Toast.LENGTH_LONG,
                     ).show()
                     reload()
@@ -179,8 +185,16 @@ fun GadgetLinkControls(reload: () -> Unit, onOpenHelperSetup: () -> Unit = {}) {
             MikaSwitch(
                 phoneWrites,
                 { on ->
-                    phoneWrites = on
-                    GadgetPhoneAccess.setWritesEnabled(context, on)
+                    // R4: idem o botão Ativar — confere o commit e relê o estado real.
+                    val saved = GadgetPhoneAccess.setWritesEnabled(context, on)
+                    phoneWrites = GadgetPhoneAccess.writesEnabled(context)
+                    if (!saved) {
+                        Toast.makeText(
+                            context,
+                            "Não consegui salvar a alteração neste aparelho; ela pode se perder ao fechar o app.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
                     reload()
                 },
                 Modifier.testTag("gadget-link-phone-writes"),
