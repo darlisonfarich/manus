@@ -497,6 +497,7 @@ private fun MikaRoot(
             onCheck = app.updates::checkInBackground,
             onOpenUrl = { openInBrowser(context, it) },
             onOpenLicense = { nav.push(Route.License) },
+            onOpenPhoneSetup = { setupRepair = false; nav.push(Route.PhoneSetup) },
             onBack = back,
             diagnostics = {
                 Diagnostics.render(DiagnosticsCollector.collect(context, status))
