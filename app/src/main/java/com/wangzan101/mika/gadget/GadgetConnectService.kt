@@ -295,7 +295,7 @@ class GadgetConnectService : Service() {
                     } else lastHelper = null
                     val status = when {
                         ready -> "ready"
-                        !(applicationContext as MikaApp).mcp.settings.enabled.value -> "remote_access_disabled"
+                        !GadgetPhoneAccess.controlEnabled(applicationContext) -> "remote_access_disabled"
                         com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility.instance.value == null -> "accessibility_off"
                         else -> "awaiting_slot"
                     }

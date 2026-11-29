@@ -48,6 +48,7 @@ import com.wangzan101.mika.core.uistate.bindPhoneTarget
 import com.wangzan101.mika.core.uistate.ScreenJson
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
+import com.wangzan101.mika.gadget.GadgetPhoneAccess
 import com.wangzan101.mika.settings.McpSettings
 import com.wangzan101.mika.task.GerIntentAttempt
 import com.wangzan101.mika.task.GerIntentOutcome
@@ -176,7 +177,20 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     /** Queue keys of connected gadget registrations, held or not: stopping the MCP bridge never cancels them. */
     private val gadgetOwners = ConcurrentHashMap.newKeySet<String>()
 
-    private fun allowed(link: GadgetPhoneLease) = link.connected && settings.enabled.value &&
+    /**
+     * Quem manda neste acesso, pela ORIGEM da chamada ("link sem burocracia", 2026-11-29): com lease do
+     * Gadget Link, os interruptores são os do próprio link ([GadgetPhoneAccess], cartão Telefone); sem
+     * lease (origem MCP), são os do "Conectar um computador" — bit a bit o comportamento de sempre.
+     * Até esta correção TODOS os pontos abaixo liam o McpSettings, e o comando do link morria aqui
+     * dentro mesmo depois de passar pelo portão.
+     */
+    private fun remoteEnabled(link: GadgetPhoneLease?): Boolean =
+        if (link != null) GadgetPhoneAccess.controlEnabled(context) else settings.enabled.value
+
+    private fun writesEnabled(link: GadgetPhoneLease?): Boolean =
+        if (link != null) GadgetPhoneAccess.writesEnabled(context) else settings.directWritesEnabled.value
+
+    private fun allowed(link: GadgetPhoneLease) = link.connected && remoteEnabled(link) &&
         !FeatureFlags.get(context).quitRequested()
 
     private fun gadgetSession(link: GadgetPhoneLease): Session? =
@@ -293,7 +307,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     }
 
     private suspend fun readForGadgetOnce(link: GadgetPhoneLease, screenshot: Boolean, full: Boolean): JsonObject = lock.withLock {
-        if (!settings.enabled.value) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "remote_access_disabled")
+        if (!remoteEnabled(link)) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "remote_access_disabled")
         val session = gadgetSession(link) ?: throw CommandException(ErrorCode.UNAVAILABLE, gadgetSessionBlocker(link))
         val access = app.appAccess.current()
         val guarded = app.appAccess.sensitiveUi
@@ -382,14 +396,14 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val scheduler = app.resources
         val sessionOwner = directOwner(owner)
         if (name == "phone_reconcile") {
-            if (!settings.enabled.value) return fail("remote_access_disabled")
+            if (!remoteEnabled(link)) return fail("remote_access_disabled")
             // Read-only and out of the intention queue: no display/session is
             // created, no action is submitted, no pending marker is written.
             return lock.withLock { if (authorized()) reconcile(owner, args) else fail("phone_unavailable", "link_not_authorized") }
         }
         if (name == "phone_approval_issue") {
-            if (!settings.enabled.value) return fail("remote_access_disabled")
-            if (!settings.directWritesEnabled.value) return fail("write_disabled")
+            if (!remoteEnabled(link)) return fail("remote_access_disabled")
+            if (!writesEnabled(link)) return fail("write_disabled")
             // Minting is out of the intention queue: no display/session is
             // created and nothing executes. The token only takes effect when
             // the approval gate consumes it for the exact bound action.
@@ -413,7 +427,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (name == "phone_status" || name == "phone_get_state") return lock.withLock {
             buildJsonObject {
                 put("ok", true); put("active", sessions.containsKey(owner))
-                put("writeEnabled", settings.enabled.value && settings.directWritesEnabled.value)
+                put("writeEnabled", remoteEnabled(link) && writesEnabled(link))
                 put("busy", busy()); put("sessionTtlMs", ttlMs)
                 put("pendingIntents", scheduler.ger.intentions.pendingCount(sessionOwner))
                 put("launchInFlight", launchBoundary.isInFlight())
@@ -447,8 +461,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     return@attempt GerIntentAttempt.Done(fail("launch_in_flight"))
                 if (!authorized()) return@attempt GerIntentAttempt.Done(fail("phone_unavailable", "link_not_authorized"))
                 if (isCancelled()) return@attempt GerIntentAttempt.Done(fail("cancelled"))
-                if (!settings.enabled.value) return@attempt GerIntentAttempt.Done(fail("remote_access_disabled"))
-                if (name !in READS && !settings.directWritesEnabled.value)
+                if (!remoteEnabled(link)) return@attempt GerIntentAttempt.Done(fail("remote_access_disabled"))
+                if (name !in READS && !writesEnabled(link))
                     return@attempt GerIntentAttempt.Done(fail("write_disabled"))
                 val now = System.currentTimeMillis()
                 sessions.values.filter { it.link == null && now - it.lastUsed > ttlMs }.map { it.owner }.forEach(::closeActive)
@@ -461,7 +475,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     // Missing for a reason only the person can fix (switch off, no link, accessibility off): say so now.
                     // Otherwise the maintenance loop is about to build it, which is worth the short wait.
                     val cause = SessionReadiness.blocker(
-                        remoteAccessEnabled = settings.enabled.value, linkConnected = link.connected,
+                        remoteAccessEnabled = remoteEnabled(link), linkConnected = link.connected,
                         accessibilityUp = ScreenAccessibility.instance.value != null,
                     )
                     if (cause != null) return@attempt GerIntentAttempt.Done(fail("phone_unavailable", cause))
@@ -759,7 +773,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             }
             val executor = ActionExecutor(
                 tools, OperationGuards(400), confirmations = null,
-                gate = { check((link == null || allowed(link)) && settings.directWritesEnabled.value && settings.enabled.value && !busy() &&
+                gate = { check((link == null || allowed(link)) && writesEnabled(link) && remoteEnabled(link) && !busy() &&
                     scheduler.ger.canUseSlot(sessionOwner) && readyForGate()) },
                 recorder = ActionRecorder(sink), approvals = ApprovalSettings.STRICT,
                 // Bridge origin is STRICT in ApprovalPolicy; generic Mcp runs only use ASK.
@@ -947,7 +961,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             if ((args["cold"] as? JsonPrimitive)?.contentOrNull == "true") return GerIntentAttempt.Done(fail("cold_on_main_unsupported"))
             mainLaunchDenial(external, args)?.let { return GerIntentAttempt.Done(gateDenied(it)) }
         }
-        if (!settings.enabled.value || !settings.directWritesEnabled.value)
+        if (!remoteEnabled(s.link) || !writesEnabled(s.link))
             return GerIntentAttempt.Done(fail("write_disabled"))
         // No app-only route for this key and no helper: refuse now, before anything is journaled, and say what is missing.
         if (keyNeedsMissingHelper(s, external, args)) return GerIntentAttempt.Done(fail("helper_required"))
@@ -1138,8 +1152,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (name != "phone_launch_app" || DirectPhoneMainLaunch.target(args) != DirectPhoneMainLaunch.Target.Main) return null
         return DirectPhoneMainLaunch.denial(
             stopped = FeatureFlags.get(context).quitRequested(),
-            remoteEnabled = settings.enabled.value,
-            writesEnabled = settings.directWritesEnabled.value,
+            // Abertura na tela principal é feature só do gadget (os dois chamadores são do link):
+            // quem manda é o GadgetPhoneAccess, nunca o McpSettings.
+            remoteEnabled = GadgetPhoneAccess.controlEnabled(context),
+            writesEnabled = GadgetPhoneAccess.writesEnabled(context),
             access = app.appAccess.current(),
             packageName = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() },
             ownPackage = context.packageName,
