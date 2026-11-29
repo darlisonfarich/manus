@@ -1,6 +1,7 @@
 <?xml version='1.0' encoding='utf-8'?>
 <resources>
     <string name="mcp_title">توصيل كمبيوتر</string>
+    <string name="mcp_gadget_link_note">هذه الشاشة مخصصة لأجهزة الكمبيوتر فقط (MCP/CLI). التحكم في الهاتف عبر Gadget Link له مفاتيحه الخاصة، في بطاقة Telefone.</string>
     <string name="mcp_starting">جارٍ البدء…</string>
     <string name="mcp_failed">تعذّر البدء: %1$s</string>
     <string name="mcp_address">العنوان</string>

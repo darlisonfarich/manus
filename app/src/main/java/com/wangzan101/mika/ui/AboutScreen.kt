@@ -84,6 +84,8 @@ fun AboutScreen(
     onOpenLicense: () -> Unit,
     onBack: () -> Unit,
     diagnostics: () -> String = { "" },
+    /** Abre a configuração do ajudante do Mika (pedido da linha do ajudante no cartão Telefone da Diagnostics). */
+    onOpenPhoneSetup: () -> Unit = {},
 ) {
     val c = MikaTheme.colors
     val context = LocalContext.current
@@ -164,7 +166,9 @@ fun AboutScreen(
             onDiagnostics = { sheet = AboutSheet.Diagnostics },
             onDismiss = close,
         )
-        AboutSheet.Diagnostics -> DiagnosticsSheet(diagnostics, onDismiss = close, extra = { reload -> GadgetLinkControls(reload) })
+        AboutSheet.Diagnostics -> DiagnosticsSheet(diagnostics, onDismiss = close, extra = { reload ->
+            GadgetLinkControls(reload, onOpenHelperSetup = { close(); onOpenPhoneSetup() })
+        })
         null -> Unit
     }
 }

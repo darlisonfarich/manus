@@ -21,6 +21,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -31,20 +32,24 @@ import com.wangzan101.mika.core.shell.BackgroundSurvival
 import com.wangzan101.mika.gadget.GadgetBackgroundState
 import com.wangzan101.mika.gadget.GadgetLink
 import com.wangzan101.mika.gadget.GadgetLinkCommands
+import com.wangzan101.mika.gadget.GadgetPhoneAccess
 import com.wangzan101.mika.ui.components.ButtonKind
 import com.wangzan101.mika.ui.components.MikaButton
+import com.wangzan101.mika.ui.components.MikaSwitch
 import com.wangzan101.mika.ui.theme.MikaTheme
 import com.wangzan101.mika.ui.theme.MikaType
 import kotlinx.coroutines.delay
 
 /**
  * Controles do gadget-link (spike) dentro da Diagnostics: abrir/fechar a janela de
- * pareamento BLE e colar o token do SDK. A permissão "Dispositivos próximos" só é
+ * pareamento BLE, colar o token do SDK e o cartão Telefone (os interruptores do
+ * controle pelo link, [GadgetPhoneAccess]). A permissão "Dispositivos próximos" só é
  * pedida no toque em "Abrir" — nunca fora de hora. [reload] recoleta o texto da
- * Diagnostics para o estado do pareamento aparecer nele.
+ * Diagnostics para o estado do pareamento aparecer nele. [onOpenHelperSetup] abre a
+ * configuração do ajudante do Mika (sistema separado do link).
  */
 @Composable
-fun GadgetLinkControls(reload: () -> Unit) {
+fun GadgetLinkControls(reload: () -> Unit, onOpenHelperSetup: () -> Unit = {}) {
     val c = MikaTheme.colors
     val context = LocalContext.current
     val phase by GadgetLink.phase.collectAsState()
@@ -131,6 +136,83 @@ fun GadgetLinkControls(reload: () -> Unit) {
                 "Copiar registro do link",
                 { copyLinkLog(context) },
                 Modifier.weight(1f).testTag("gadget-link-copy-log"),
+                kind = ButtonKind.Tonal,
+            )
+        }
+        // Cartão Telefone: a casa dos interruptores do controle pelo Gadget Link (GadgetPhoneAccess).
+        // Ativar/Desativar grava a pref do link na hora — NÃO abre a configuração do ajudante (outro
+        // sistema, com a linha própria no fim desta seção) nem depende do "Conectar um computador" (MCP).
+        var phoneControl by remember { mutableStateOf(GadgetPhoneAccess.controlEnabled(context)) }
+        var phoneWrites by remember { mutableStateOf(GadgetPhoneAccess.writesEnabled(context)) }
+        Text("Telefone", style = MikaType.Label, color = c.ink, modifier = Modifier.padding(top = 14.dp))
+        Text(
+            if (phoneControl) "O seu agente no Muse pode ver e usar este celular pelo link, sem Wi-Fi e sem o ajudante."
+            else "Este telefone como dispositivo do seu agente no Muse. O link mantém a conexão; o controle do celular pelo link está desligado.",
+            style = MikaType.Caption, color = c.ink3, modifier = Modifier.padding(top = 2.dp),
+        )
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            MikaButton(
+                if (phoneControl) "Desativar" else "Ativar",
+                {
+                    // R4: o sucesso só aparece se o commit gravou de verdade; o estado
+                    // mostrado é relido das prefs, nunca o otimismo do toque.
+                    val target = !phoneControl
+                    val saved = GadgetPhoneAccess.setControlEnabled(context, target)
+                    phoneControl = GadgetPhoneAccess.controlEnabled(context)
+                    Toast.makeText(
+                        context,
+                        when {
+                            !saved -> "Não consegui salvar a alteração neste aparelho; ela pode se perder ao fechar o app."
+                            target -> "Controle pelo link ativado."
+                            else -> "Controle pelo link desativado. O link continua conectado; o agente não vê nem usa o celular."
+                        },
+                        Toast.LENGTH_LONG,
+                    ).show()
+                    reload()
+                },
+                Modifier.weight(1f).testTag("gadget-link-phone-toggle"),
+                kind = if (phoneControl) ButtonKind.Tonal else ButtonKind.Primary,
+            )
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Permitir escrita pelo link", style = MikaType.Label, color = c.ink)
+                Text(
+                    "Tocar, digitar, abrir apps e rolar pelo link. Desligado, o agente só observa (status, lista de apps, tela). Senhas, compras e ações consequenciais continuam bloqueadas.",
+                    style = MikaType.Caption, color = c.ink3, modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            MikaSwitch(
+                phoneWrites,
+                { on ->
+                    // R4: idem o botão Ativar — confere o commit e relê o estado real.
+                    val saved = GadgetPhoneAccess.setWritesEnabled(context, on)
+                    phoneWrites = GadgetPhoneAccess.writesEnabled(context)
+                    if (!saved) {
+                        Toast.makeText(
+                            context,
+                            "Não consegui salvar a alteração neste aparelho; ela pode se perder ao fechar o app.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                    reload()
+                },
+                Modifier.testTag("gadget-link-phone-writes"),
+                enabled = phoneControl,
+            )
+        }
+        // O ajudante é OUTRO sistema (o controle que o próprio app usa nas tarefas dele): linha separada,
+        // abrindo a configuração DELE — nunca mais sequestra o Ativar do cartão Telefone.
+        Text("Ajudante do Mika (controle interno)", style = MikaType.Label, color = c.ink, modifier = Modifier.padding(top = 12.dp))
+        Text(
+            "Outro sistema: é o controle que o próprio app usa nas tarefas dele. Não tem relação com o link.",
+            style = MikaType.Caption, color = c.ink3, modifier = Modifier.padding(top = 2.dp),
+        )
+        Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            MikaButton(
+                "Configurar ajudante",
+                { onOpenHelperSetup() },
+                Modifier.weight(1f).testTag("gadget-link-helper-setup"),
                 kind = ButtonKind.Tonal,
             )
         }

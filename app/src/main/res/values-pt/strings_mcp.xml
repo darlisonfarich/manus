@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="mcp_title">Conectar um computador</string>
+    <string name="mcp_gadget_link_note">Isto aqui é só para computador (MCP/CLI). O controle do celular pelo Gadget Link tem interruptores próprios, no cartão Telefone.</string>
     <string name="mcp_starting">Iniciando…</string>
     <string name="mcp_failed">Não foi possível iniciar: %1$s</string>
     <string name="mcp_address">Endereço</string>

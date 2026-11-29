@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="mcp_title">컴퓨터 연결</string>
+    <string name="mcp_gadget_link_note">이 화면은 컴퓨터 전용이에요 (MCP/CLI). Gadget Link로 폰을 제어하는 스위치는 Telefone 카드에 따로 있어요.</string>
     <string name="mcp_starting">시작하는 중…</string>
     <string name="mcp_failed">시작하지 못했어요: %1$s</string>
     <string name="mcp_address">주소</string>

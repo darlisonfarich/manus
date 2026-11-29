@@ -16,12 +16,14 @@ import java.io.File
  * Os comandos do Gadget Link no app (especificação "Gadget Link sem Tailscale", Etapas 0 e 1): o catálogo
  * anunciado no link.register, o despachante dos link.invoke e o portão local que ele consulta.
  *
- * O portão é o MESMO estado que já manda no app — nada novo para o dono aprender, nada contornado:
+ * O portão é estado local do app — nada contornado:
  *  - "Sair totalmente" do Mika (a parada do app, [FeatureFlags.quitRequested]) nega tudo;
- *  - comandos phone.* exigem o "acesso remoto" das configurações de computador ligado,
- *    e os de escrita exigem também a escrita direta liberada — os mesmos interruptores que o servidor
- *    mika consulta ([com.wangzan101.mika.settings.McpSettings]); os demais portões (confirmações,
- *    superfícies proibidas, tela principal em uso) ficam no executor de cada comando quando ele existir.
+ *  - comandos phone.* exigem os interruptores PRÓPRIOS do link ([GadgetPhoneAccess], no cartão
+ *    Telefone): controle ligado para ler e, para escrever, também a escrita pelo link liberada.
+ *    Até 2026-11-29 o portão lia os interruptores do servidor MCP ("Conectar um computador") —
+ *    o link ficava negado até alguém ligar um interruptor de outro sistema; a migração dentro de
+ *    [GadgetPhoneAccess] semeia os valores antigos uma vez só. Os demais portões (confirmações,
+ *    superfícies proibidas, tela principal em uso) ficam no executor de cada comando.
  * linktest.* não tocam no aparelho: só a parada vale para eles.
  */
 object GadgetLinkCommands {
@@ -64,10 +66,9 @@ object GadgetLinkCommands {
             when {
                 FeatureFlags.get(app).quitRequested() -> "app stopped (quit requested)"
                 command.name.startsWith("phone.") -> {
-                    val settings = (app as MikaApp).mcp.settings
                     when {
-                        !settings.enabled.value -> "remote_access_disabled"
-                        command.writes && !settings.directWritesEnabled.value -> "write_disabled"
+                        !GadgetPhoneAccess.controlEnabled(app) -> "remote_access_disabled"
+                        command.writes && !GadgetPhoneAccess.writesEnabled(app) -> "write_disabled"
                         else -> null
                     }
                 }

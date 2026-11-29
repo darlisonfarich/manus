@@ -201,6 +201,8 @@ internal fun ComputerAccessPage(
             }
             deviceSettings()
         }
+        // Esta tela é só do MCP/CLI: o controle pelo Gadget Link NÃO lê mais estes interruptores.
+        FooterNote(stringResource(R.string.mcp_gadget_link_note))
     }
 }
 

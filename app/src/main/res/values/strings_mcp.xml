@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="mcp_title">Connect a computer</string>
+    <string name="mcp_gadget_link_note">This screen is only for computers (MCP/CLI). Phone control over the Gadget Link has its own switches, on the Telefone card.</string>
     <string name="mcp_starting">Starting…</string>
     <string name="mcp_failed">Couldn’t start: %1$s</string>
     <string name="mcp_address">Address</string>

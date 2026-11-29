@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="mcp_title">連接電腦</string>
+    <string name="mcp_gadget_link_note">這個畫面只用於電腦（MCP/CLI）。透過 Gadget Link 控制手機有它自己的開關，在 Telefone 卡片上。</string>
     <string name="mcp_starting">正在開啟…</string>
     <string name="mcp_failed">沒能開啟:%1$s</string>
     <string name="mcp_address">連線位址</string>
