@@ -13,63 +13,70 @@ import com.wangzan101.mika.MikaApp
  * A leitura é fresca a cada chamada (o toque no cartão vale no próximo comando, sem
  * reconectar) e falha-fechado: qualquer exceção na leitura vira "desligado".
  *
- * Migração sem toque: na primeira leitura, os valores atuais do McpSettings são semeados
- * uma única vez (marcador [KEY_GATE_V1]) — quem já tinha o link funcionando continua
- * funcionando depois do update, e daí em diante os dois sistemas são independentes para
- * sempre. Se a leitura do MCP falhar, nada é gravado (nem o marcador) e a próxima
- * leitura tenta de novo.
+ * A lógica (migração, setters, conferência do commit) vive no núcleo puro
+ * [GadgetPhoneAccessCore], testado em JVM pelo harness em
+ * tools/gadget-phone-access-harness. Este objeto é só o adaptador Android: monta o
+ * núcleo com o SharedPreferences real, o estado do McpSettings e a evidência de
+ * atualização do pacote.
+ *
+ * Migração sem toque: quem ATUALIZA de uma versão anterior tem os valores atuais do
+ * McpSettings semeados uma única vez (marcador link_phone_gate_v1) — o setup do
+ * Darlison (MCP ligado + escrita ligada) continua com as mãos ligadas sem tocar em
+ * nada. Instalação nova NÃO semeia do MCP: nasce desligada e liga no cartão (B1).
  */
 object GadgetPhoneAccess {
     private const val PREFS = "gadget_link"
-    private const val KEY_CONTROL = "link_phone_control"
-    private const val KEY_WRITES = "link_phone_writes"
-    private const val KEY_GATE_V1 = "link_phone_gate_v1"
 
     private val migrationLock = Any()
 
-    fun controlEnabled(context: Context): Boolean {
-        ensureMigrated(context)
-        return read(context, KEY_CONTROL)
-    }
+    fun controlEnabled(context: Context): Boolean = core(context).controlEnabled()
 
-    fun writesEnabled(context: Context): Boolean {
-        ensureMigrated(context)
-        return read(context, KEY_WRITES)
-    }
+    fun writesEnabled(context: Context): Boolean = core(context).writesEnabled()
 
-    fun setControlEnabled(context: Context, on: Boolean) {
-        ensureMigrated(context)
-        write(context, KEY_CONTROL, on)
-    }
+    /** @return true somente se gravou de verdade (a UI só mostra sucesso com true). */
+    fun setControlEnabled(context: Context, on: Boolean): Boolean = core(context).setControlEnabled(on)
 
-    fun setWritesEnabled(context: Context, on: Boolean) {
-        ensureMigrated(context)
-        write(context, KEY_WRITES, on)
-    }
+    /** @return true somente se gravou de verdade (a UI só mostra sucesso com true). */
+    fun setWritesEnabled(context: Context, on: Boolean): Boolean = core(context).setWritesEnabled(on)
 
-    private fun read(context: Context, key: String): Boolean =
-        runCatching { prefs(context).getBoolean(key, false) }.getOrDefault(false)
-
-    private fun write(context: Context, key: String, on: Boolean) {
-        runCatching { prefs(context).edit().putBoolean(key, on).commit() }
-    }
-
-    private fun prefs(context: Context) =
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-
-    private fun ensureMigrated(context: Context) {
+    private fun core(context: Context): GadgetPhoneAccessCore {
         val app = context.applicationContext
-        synchronized(migrationLock) {
-            runCatching {
-                val prefs = prefs(app)
-                if (prefs.getBoolean(KEY_GATE_V1, false)) return
+        return GadgetPhoneAccessCore(
+            store = PrefsBoolStore(app),
+            mcpState = {
                 val settings = (app as MikaApp).mcp.settings
-                prefs.edit()
-                    .putBoolean(KEY_CONTROL, settings.enabled.value)
-                    .putBoolean(KEY_WRITES, settings.directWritesEnabled.value)
-                    .putBoolean(KEY_GATE_V1, true)
-                    .commit()
-            }
+                settings.enabled.value to settings.directWritesEnabled.value
+            },
+            updateEvidence = { isUpdateInstall(app) },
+            lock = migrationLock,
+        )
+    }
+
+    /**
+     * Evidência de atualização (B1): o pacote foi instalado antes e atualizado depois
+     * (firstInstallTime != lastUpdateTime). Instalação nova tem os dois iguais — e
+     * nenhum dado gravado por esta própria versão (link_enabled, pareamento) conta
+     * como evidência, porque ela pode ter sido instalada, ligado o MCP e pareado
+     * antes da primeira leitura do link. Falha ao ler o pacote = sem evidência
+     * (fail-closed: nasce desligado).
+     */
+    private fun isUpdateInstall(context: Context): Boolean = runCatching {
+        val info = context.packageManager.getPackageInfo(context.packageName, 0)
+        info.firstInstallTime != info.lastUpdateTime
+    }.getOrDefault(false)
+
+    /** O [GadgetBoolStore] de produção: o SharedPreferences "gadget_link". */
+    private class PrefsBoolStore(private val app: Context) : GadgetBoolStore {
+        private fun prefs() = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+        override fun get(key: String, default: Boolean): Boolean = prefs().getBoolean(key, default)
+
+        override fun contains(key: String): Boolean = prefs().contains(key)
+
+        override fun putAll(values: Map<String, Boolean>): Boolean {
+            val editor = prefs().edit()
+            for ((key, value) in values) editor.putBoolean(key, value)
+            return editor.commit()
         }
     }
 }
