@@ -48,6 +48,10 @@ object GadgetLinkCommands {
             readCommands = GadgetPhoneReadCommands.specs(scope) { screenshot, full -> host.readForGadget(lease, screenshot, full) },
             controlCommands = GadgetPhoneActions.specs(
                 lease::scope,
+                // A auditoria do despachante só guarda o desfecho ("unavailable"); a linha de falha do
+                // GadgetPhoneActions é o único registro com o motivo (detalhe + causa bruta do host,
+                // incl. a recusa de criação da tela) — sem este destino ela era calculada e descartada.
+                note = { GadgetLink.log(it) },
                 deviceCall = { name ->
                     val access = (context.applicationContext as MikaApp).deviceAccess.access
                     when (name) {
