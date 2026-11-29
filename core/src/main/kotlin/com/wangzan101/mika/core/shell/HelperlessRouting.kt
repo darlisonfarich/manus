@@ -227,6 +227,52 @@ object InAppDisplayFlags {
         }
         return sets.distinct()
     }
+
+    /**
+     * The simplest set an ordinary app may ask for: a public display whose tasks close with it. No
+     * content restriction, no touch, no rotation — the reserve rung of the display ladder, still at
+     * full resolution, for systems that refuse every richer set.
+     */
+    fun reserve(): Int = PUBLIC or DESTROY_CONTENT_ON_REMOVAL
+
+    /** The richest set of [candidates]: what the half-resolution rung asks for. */
+    fun best(sdk: Int): Int = candidates(sdk).first()
+}
+
+/** One rung of the display ladder: a flag set at a size, tagged with the rung it belongs to. */
+data class DisplayAttempt(val flags: Int, val width: Int, val height: Int, val dpi: Int, val tier: String)
+
+/** The winning [DisplayAttempt], its 0-based position in the plan and the display id it produced. */
+class DisplayWin(val attempt: DisplayAttempt, val index: Int, val displayId: Int)
+
+/**
+ * The order in which the app tries to create its own virtual display (build 55, the owner's order):
+ * full resolution with the current flag sets first, a full-resolution reserve with the minimal set
+ * second, and half resolution only as the last resort. Pure on purpose: the Android glue walks the
+ * plan and reports each refusal, so the order itself is testable on the JVM.
+ */
+object DisplayLadder {
+    const val TIER_FULL = "full"
+    const val TIER_RESERVE = "reserve"
+    const val TIER_HALF = "half"
+
+    fun plan(sdk: Int, width: Int, height: Int, dpi: Int): List<DisplayAttempt> = buildList {
+        for (flags in InAppDisplayFlags.candidates(sdk)) add(DisplayAttempt(flags, width, height, dpi, TIER_FULL))
+        add(DisplayAttempt(InAppDisplayFlags.reserve(), width, height, dpi, TIER_RESERVE))
+        add(DisplayAttempt(InAppDisplayFlags.best(sdk), half(width), half(height), half(dpi), TIER_HALF))
+    }.distinctBy { Triple(it.flags, it.width, it.height) }
+
+    /** Half of a size, never below 1: the last-resort rung halves every dimension (a quarter of the pixels). */
+    fun half(size: Int): Int = (size / 2).coerceAtLeast(1)
+
+    /** Tries the plan in order; the first attempt the [create] accepts (id >= 0) wins, the rest never run. */
+    fun walk(plan: List<DisplayAttempt>, create: (DisplayAttempt) -> Int): DisplayWin? {
+        for ((index, attempt) in plan.withIndex()) {
+            val id = create(attempt)
+            if (id >= 0) return DisplayWin(attempt, index, id)
+        }
+        return null
+    }
 }
 
 /**

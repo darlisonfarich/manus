@@ -19,9 +19,9 @@ import android.view.KeyEvent
 import android.view.Surface
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.core.shell.DisplayLadder
 import com.wangzan101.mika.core.shell.HelperlessRouting
 import com.wangzan101.mika.core.shell.HelperlessRouting.KeyPath
-import com.wangzan101.mika.core.shell.InAppDisplayFlags
 import com.wangzan101.mika.core.shell.RefusalWord
 import com.wangzan101.mika.shell.IMikaShell
 
@@ -53,8 +53,8 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
 
     /**
      * What the last [createDisplay] walk did, in fixed vocabulary, for the link's diagnostic line:
-     * how many sets were tried, which one was tried last (1-based), which ladder rung it belonged to
-     * (null until the build-55 ladder fills it) and the refusal kind of the last attempt.
+     * how many attempts the ladder made, which one was tried last (1-based), which rung it belonged
+     * to and the refusal kind of the last attempt.
      */
     class CreateReport(val attempts: Int, val lastAttempt: Int, val rung: String?, val kind: String?)
 
@@ -92,32 +92,41 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
             lastCreateRefusal = "display_manager_missing"
             return -1
         }
-        val sets = InAppDisplayFlags.candidates(Build.VERSION.SDK_INT)
-        for ((index, flags) in sets.withIndex()) {
+        // The build-55 ladder, in the owner's order: the current flag sets at full resolution, a
+        // minimal set still at full resolution, and half resolution only as the last resort. Each
+        // refusal is recorded (kind + rung + set) and the ladder moves on by itself.
+        val plan = DisplayLadder.plan(Build.VERSION.SDK_INT, width, height, dpi)
+        var tried = 0
+        val win = DisplayLadder.walk(plan) { attempt ->
+            tried++
             var made: VirtualDisplay? = null
             try {
-                val vd = manager.createVirtualDisplay("mika-agent-app", width, height, dpi, surface, flags)
+                val vd = manager.createVirtualDisplay(
+                    "mika-agent-app", attempt.width, attempt.height, attempt.dpi, surface, attempt.flags,
+                )
                 if (vd == null) {
                     lastCreateRefusal = "display_create_refused"
-                    lastCreateReport = CreateReport(sets.size, index + 1, null, "display_refused_null")
-                    continue
+                    lastCreateReport = CreateReport(plan.size, tried, attempt.tier, "display_refused_null")
+                    -1
+                } else {
+                    made = vd
+                    val id = vd.display.displayId
+                    synchronized(displays) { displays[id] = vd }
+                    Log.i(TAG, "app-owned display $id created, flags=0x${attempt.flags.toString(16)} rung=${attempt.tier}")
+                    id
                 }
-                made = vd
-                val id = vd.display.displayId
-                synchronized(displays) { displays[id] = vd }
-                Log.i(TAG, "app-owned display $id created, flags=0x${flags.toString(16)}")
-                return id
             } catch (t: Throwable) {
                 runCatching { made?.release() }
                 lastCreateRefusal = "display_create_refused"
                 lastCreateReport = CreateReport(
-                    sets.size, index + 1, null,
+                    plan.size, tried, attempt.tier,
                     RefusalWord.of("display_refused", t.javaClass.simpleName),
                 )
-                Log.w(TAG, "createVirtualDisplay flags=0x${flags.toString(16)} refused: ${t.javaClass.simpleName}")
+                Log.w(TAG, "createVirtualDisplay flags=0x${attempt.flags.toString(16)} rung=${attempt.tier} refused: ${t.javaClass.simpleName}")
+                -1
             }
         }
-        return -1
+        return win?.displayId ?: -1
     }
 
     override fun releaseDisplay(displayId: Int) {
@@ -192,7 +201,19 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
                 lastLaunchSend = "ok"
             } catch (sendError: Throwable) {
                 lastLaunchSend = RefusalWord.of("launch_refused", sendError.javaClass.simpleName)
-                throw sendError
+                // The send was refused before anything started, so nothing can double-launch: the
+                // owner of this display starts the app directly on it (build 55, launch reserve).
+                // A send that returns normally but is silently discarded by the system never reaches
+                // this branch — that case is named at the arrive stage instead.
+                try {
+                    context.startActivity(intent, launch.toBundle())
+                    lastLaunchFallback = "ok"
+                    return ShellService.START_OK
+                } catch (directError: Throwable) {
+                    lastLaunchFallback = RefusalWord.of("launch_refused", directError.javaClass.simpleName)
+                    Log.w(TAG, "direct start on display $displayId failed: ${directError.javaClass.simpleName} cold=$cold")
+                    throw directError
+                }
             }
             ShellService.START_OK
         } catch (t: Throwable) {
