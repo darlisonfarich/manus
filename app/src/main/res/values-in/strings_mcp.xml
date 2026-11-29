@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="mcp_title">Hubungkan komputer</string>
+    <string name="mcp_gadget_link_note">Layar ini hanya untuk komputer (MCP/CLI). Kontrol telepon lewat Gadget Link punya sakelarnya sendiri, di kartu Telefone.</string>
     <string name="mcp_starting">Memulai…</string>
     <string name="mcp_failed">Gagal memulai: %1$s</string>
     <string name="mcp_address">Alamat</string>

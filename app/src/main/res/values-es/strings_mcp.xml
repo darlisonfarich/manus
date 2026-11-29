@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="mcp_title">Conectar un ordenador</string>
+    <string name="mcp_gadget_link_note">Esta pantalla es solo para ordenadores (MCP/CLI). El control del teléfono por Gadget Link tiene sus propios interruptores, en la tarjeta Telefone.</string>
     <string name="mcp_starting">Iniciando…</string>
     <string name="mcp_failed">No se pudo iniciar: %1$s</string>
     <string name="mcp_address">Dirección</string>

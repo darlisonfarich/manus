@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="mcp_title">Подключить компьютер</string>
+    <string name="mcp_gadget_link_note">Этот экран только для компьютеров (MCP/CLI). У управления телефоном через Gadget Link свои переключатели — на карточке Telefone.</string>
     <string name="mcp_starting">Запуск…</string>
     <string name="mcp_failed">Не удалось запустить: %1$s</string>
     <string name="mcp_address">Адрес</string>

@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="mcp_title">パソコンと接続</string>
+    <string name="mcp_gadget_link_note">この画面はパソコン専用です（MCP/CLI）。Gadget Link でスマホを操作するスイッチは、Telefone カードにあります。</string>
     <string name="mcp_starting">起動中…</string>
     <string name="mcp_failed">起動できませんでした: %1$s</string>
     <string name="mcp_address">アドレス</string>
