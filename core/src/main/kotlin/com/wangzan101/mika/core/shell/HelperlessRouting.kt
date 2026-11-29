@@ -228,3 +228,20 @@ object InAppDisplayFlags {
         return sets.distinct()
     }
 }
+
+/**
+ * Maps a refused Android call to a fixed diagnostic word: `<prefix>_<class>`. The gadget link's failure
+ * line only carries words matching `[a-z_]{1,40}` (free exception messages never leave the device), so
+ * the exception's class is folded into this small vocabulary instead. A null display return is not an
+ * exception; callers pass the literal word for it (`display_refused_null`).
+ */
+object RefusalWord {
+    fun of(prefix: String, exceptionClass: String?): String = prefix + when (exceptionClass) {
+        "SecurityException" -> "_security"
+        "IllegalStateException" -> "_state"
+        "IllegalArgumentException" -> "_argument"
+        "NullPointerException" -> "_null"
+        "CanceledException" -> "_canceled"
+        else -> "_other"
+    }
+}

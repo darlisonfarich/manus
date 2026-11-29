@@ -22,6 +22,7 @@ import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.core.shell.HelperlessRouting
 import com.wangzan101.mika.core.shell.HelperlessRouting.KeyPath
 import com.wangzan101.mika.core.shell.InAppDisplayFlags
+import com.wangzan101.mika.core.shell.RefusalWord
 import com.wangzan101.mika.shell.IMikaShell
 
 /**
@@ -50,18 +51,57 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
     @Volatile var lastCreateRefusal: String? = null
         private set
 
+    /**
+     * What the last [createDisplay] walk did, in fixed vocabulary, for the link's diagnostic line:
+     * how many sets were tried, which one was tried last (1-based), which ladder rung it belonged to
+     * (null until the build-55 ladder fills it) and the refusal kind of the last attempt.
+     */
+    class CreateReport(val attempts: Int, val lastAttempt: Int, val rung: String?, val kind: String?)
+
+    @Volatile var lastCreateReport: CreateReport? = null
+        private set
+
+    /** Fixed word for the last [launch] send on an app-owned display: `ok` or a [RefusalWord]. */
+    @Volatile var lastLaunchSend: String? = null
+        private set
+
+    /** The direct-start fallback of the last [launch]: `none` (not tried), `ok` or a [RefusalWord]. */
+    @Volatile var lastLaunchFallback: String = "none"
+        private set
+
+    /** The create facts as diagnostic fields (`kind`, `rung`, `set`), fixed vocabulary only. */
+    fun createDiagnostics(): Map<String, String> = buildMap {
+        val report = lastCreateReport ?: return@buildMap
+        report.kind?.let { put("kind", it) }
+        report.rung?.let { put("rung", it) }
+        if (report.lastAttempt > 0) put("set", report.lastAttempt.toString())
+    }
+
+    /** The launch facts as diagnostic fields (`send`, `fallback`); empty before any launch ran. */
+    fun launchDiagnostics(): Map<String, String> = buildMap {
+        val send = lastLaunchSend ?: return@buildMap
+        put("send", send)
+        put("fallback", lastLaunchFallback)
+    }
+
     override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
         lastCreateRefusal = null
+        lastCreateReport = null
         val manager = context.getSystemService(DisplayManager::class.java)
         if (manager == null) {
             lastCreateRefusal = "display_manager_missing"
             return -1
         }
-        for (flags in InAppDisplayFlags.candidates(Build.VERSION.SDK_INT)) {
+        val sets = InAppDisplayFlags.candidates(Build.VERSION.SDK_INT)
+        for ((index, flags) in sets.withIndex()) {
             var made: VirtualDisplay? = null
             try {
                 val vd = manager.createVirtualDisplay("mika-agent-app", width, height, dpi, surface, flags)
-                    ?: throw IllegalStateException("null display")
+                if (vd == null) {
+                    lastCreateRefusal = "display_create_refused"
+                    lastCreateReport = CreateReport(sets.size, index + 1, null, "display_refused_null")
+                    continue
+                }
                 made = vd
                 val id = vd.display.displayId
                 synchronized(displays) { displays[id] = vd }
@@ -70,6 +110,10 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
             } catch (t: Throwable) {
                 runCatching { made?.release() }
                 lastCreateRefusal = "display_create_refused"
+                lastCreateReport = CreateReport(
+                    sets.size, index + 1, null,
+                    RefusalWord.of("display_refused", t.javaClass.simpleName),
+                )
                 Log.w(TAG, "createVirtualDisplay flags=0x${flags.toString(16)} refused: ${t.javaClass.simpleName}")
             }
         }
@@ -122,6 +166,8 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
         val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return ShellService.START_NOT_FOUND
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         BackgroundLaunchTrace.note(context)
+        lastLaunchSend = null
+        lastLaunchFallback = "none"
         return try {
             // This path is called by the foreground link service, including immediately after boot when no Activity
             // has ever run in this process. A direct Context.startActivity is denied by BAL for a target-35 app in
@@ -141,7 +187,13 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
                 PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 launch.toBundle(),
             )
-            pending.send(launch.toBundle())
+            try {
+                pending.send(launch.toBundle())
+                lastLaunchSend = "ok"
+            } catch (sendError: Throwable) {
+                lastLaunchSend = RefusalWord.of("launch_refused", sendError.javaClass.simpleName)
+                throw sendError
+            }
             ShellService.START_OK
         } catch (t: Throwable) {
             Log.w(TAG, "startActivity on display $displayId failed: ${t.javaClass.simpleName} cold=$cold")

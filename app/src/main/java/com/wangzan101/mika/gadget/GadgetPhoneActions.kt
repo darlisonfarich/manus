@@ -8,8 +8,10 @@ import com.darlisonfarich.gadgetlink.commands.ParamType
 import com.darlisonfarich.gadgetlink.commands.PhoneCatalog
 import com.wangzan101.mika.core.shell.BackgroundSurvival
 import com.wangzan101.mika.core.shell.PhoneState
+import com.wangzan101.mika.core.shell.RefusalWord
 import com.wangzan101.mika.mcp.DirectPhoneBatchSteps
 import com.wangzan101.mika.mcp.DirectPhoneStaleRetry
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -62,9 +64,19 @@ internal object GadgetPhoneActions {
                 // Cancel ends the registration's pending work as its expected effect.
                 replayScope = if (stub.name == "phone.cancel") null else scope,
             ) { args ->
-                val raw = runBlocking {
-                    if (stub.name in deviceActions) deviceCall(stub.name)
-                    else call(PhoneCatalog.MIKA.getValue(stub.name), translate(stub.name, args))
+                val raw = try {
+                    runBlocking {
+                        if (stub.name in deviceActions) deviceCall(stub.name)
+                        else call(PhoneCatalog.MIKA.getValue(stub.name), translate(stub.name, args))
+                    }
+                } catch (t: Throwable) {
+                    // The host itself blew up before answering: the dispatcher still names the exception
+                    // on the wire, and the link log keeps the stage too, like every other failure line.
+                    // An interrupt or a cancellation is the dispatcher's own timeout, not a host failure.
+                    if (t !is InterruptedException && t !is CancellationException) runCatching {
+                        note("phone: ${stub.name} executor_error stage=host kind=${RefusalWord.of("host_failed", t.javaClass.simpleName)}")
+                    }
+                    throw t
                 }
                 val outcome = if (stub.name in deviceActions) deviceResult(stub.name, raw) else result(stub.name, raw)
                 outcome.also { r -> if (r is CommandResult.Err) runCatching { note(failureLine(stub.name, r, raw)) } }
@@ -97,21 +109,44 @@ internal object GadgetPhoneActions {
     /**
      * One log line for a failed phone command: the code and detail that go on the wire, then the host's raw reason and
      * cause, which the wire detail may have folded away (`launch_timeout_unknown` + `start_app_timeout` leave as the
-     * bare `reconcile_request_id`), and, for an open that did not reach the front, what was in front and whether the
-     * background-launch token was present. Fixed vocabulary only: every value is a plain code or a package name, never
-     * screen content.
+     * bare `reconcile_request_id`), the stage the failure stopped at (create/launch/arrive/session — the host's own
+     * field when it sent one, derived from the raw reason otherwise), the shell facts the host attached (which shell
+     * served, the display refusal kind, the ladder rung and flag set tried, the launch send and its fallback), and,
+     * for an open that did not reach the front, what was in front and whether the background-launch token was
+     * present. Fixed vocabulary only: every value is a plain code, a number or a package name, never screen content.
      */
     internal fun failureLine(name: String, err: CommandResult.Err, raw: JsonObject): String {
         val failedStep = ((raw["results"] as? JsonArray)?.lastOrNull() as? JsonObject)?.takeIf { it["ok"] != JsonPrimitive(true) }
         val source = failedStep ?: raw
         fun word(key: String) = (source[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { SAFE_CODE.matches(it) }
+        fun num(key: String) = (source[key] as? JsonPrimitive)?.content?.takeIf { SHORT_NUMBER.matches(it) }
         val message = (source["message"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
         val front = FRONT_PACKAGE.find(message)?.groupValues?.get(1)
+        val reason = word("error")
+        val cause = word("cause")
+        val stage = word("stage") ?: when {
+            cause == "session_replaced" || reason == "session_not_found" -> "session"
+            reason == "phone_unavailable" && cause?.startsWith("display_") == true -> "create"
+            reason == "launch_failed" -> "launch"
+            reason == "app_not_in_front" -> "arrive"
+            else -> null
+        }
         return buildString {
             append("phone: ").append(name).append(' ').append(err.code.wire)
             err.detail?.takeIf { SAFE_CODE.matches(it) }?.let { append(" detail=").append(it) }
-            word("error")?.let { append(" raw=").append(it) }
-            word("cause")?.let { append(" cause=").append(it) }
+            reason?.let { append(" raw=").append(it) }
+            cause?.let { append(" cause=").append(it) }
+            // The start was sent and silently never arrived while Mika had no visible window: the probable
+            // cause on this device class is the vendor background-start permission being off (build 55).
+            if (cause == null && reason == "app_not_in_front" && BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN in message)
+                append(" cause=background_start_permission_off")
+            stage?.let { append(" stage=").append(it) }
+            word("shell")?.let { append(" shell=").append(it) }
+            word("kind")?.let { append(" kind=").append(it) }
+            word("rung")?.let { append(" rung=").append(it) }
+            num("set")?.let { append(" set=").append(it) }
+            word("send")?.let { append(" send=").append(it) }
+            word("fallback")?.let { append(" fallback=").append(it) }
             if ("Nothing came to the foreground" in message) append(" front=none")
             else if (front != null) append(" front=").append(front)
             if (BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN in message) append(" bal=1")
@@ -192,6 +227,8 @@ internal object GadgetPhoneActions {
 
     /** Fixed local refusal codes only; anything else is withheld from the detail. */
     private val SAFE_CODE = Regex("[a-z_]{1,40}")
+    /** A short unsigned number (a flag-set index), the only numeric field the failure line carries. */
+    private val SHORT_NUMBER = Regex("\\d{1,3}")
 
     /** The package of the window the open found in front (see `AndroidScreen.awaitOpened`); a package name, not screen content. */
     private val FRONT_PACKAGE = Regex("In the foreground now: ([A-Za-z][A-Za-z0-9_]*(?:\\.[A-Za-z0-9_]+)+)")

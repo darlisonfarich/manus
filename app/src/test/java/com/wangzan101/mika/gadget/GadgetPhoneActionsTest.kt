@@ -249,4 +249,39 @@ class GadgetPhoneActionsTest {
         assertNotEquals(first.owner, lease("a", "other").owner)
         assertNotEquals(first.owner, lease("b", "vm").owner)
     }
+
+    @Test fun failureLineCarriesTheHostStageAndShellFacts() {
+        val raw = json("""{"ok":false,"error":"phone_unavailable","cause":"display_create_refused","stage":"create","shell":"in_app","kind":"display_refused_security","rung":"reserve","set":4}""")
+        val err = GadgetPhoneActions.result("phone.open_app", raw) as CommandResult.Err
+        val line = GadgetPhoneActions.failureLine("phone.open_app", err, raw)
+        assertTrue(line, line.contains("raw=phone_unavailable"))
+        assertTrue(line, line.contains("cause=display_create_refused"))
+        assertTrue(line, line.contains("stage=create"))
+        assertTrue(line, line.contains("shell=in_app"))
+        assertTrue(line, line.contains("kind=display_refused_security"))
+        assertTrue(line, line.contains("rung=reserve"))
+        assertTrue(line, line.contains("set=4"))
+    }
+
+    @Test fun failureLineNamesTheSilentBackgroundBlock() {
+        val raw = json("""{"ok":false,"error":"app_not_in_front","message":"Nothing came to the foreground. Started while Mika's screen was closed; Android may have blocked it (background_launch_blocked)."}""")
+        val err = GadgetPhoneActions.result("phone.open_app", raw) as CommandResult.Err
+        val line = GadgetPhoneActions.failureLine("phone.open_app", err, raw)
+        assertTrue(line, line.contains("stage=arrive"))
+        assertTrue(line, line.contains("cause=background_start_permission_off"))
+        assertTrue(line, line.contains("front=none"))
+        assertTrue(line, line.contains("bal=1"))
+    }
+
+    @Test fun failureLineDerivesStageWhenTheHostSentNone() {
+        val create = json("""{"ok":false,"error":"phone_unavailable","cause":"display_create_refused"}""")
+        val createErr = GadgetPhoneActions.result("phone.open_app", create) as CommandResult.Err
+        assertTrue(GadgetPhoneActions.failureLine("phone.open_app", createErr, create).contains("stage=create"))
+        val session = json("""{"ok":false,"error":"phone_unavailable","cause":"session_replaced"}""")
+        val sessionErr = GadgetPhoneActions.result("phone.open_app", session) as CommandResult.Err
+        assertTrue(GadgetPhoneActions.failureLine("phone.open_app", sessionErr, session).contains("stage=session"))
+        val launch = json("""{"ok":false,"error":"launch_failed"}""")
+        val launchErr = GadgetPhoneActions.result("phone.open_app", launch) as CommandResult.Err
+        assertTrue(GadgetPhoneActions.failureLine("phone.open_app", launchErr, launch).contains("stage=launch"))
+    }
 }
