@@ -17,7 +17,9 @@ import java.util.Collections
 // local_gate_denied/remote_access_disabled até alguém ligar um interruptor de outro recurso. A
 // correção (DESENHO.md) cria as prefs próprias do link (link_phone_control/link_phone_writes no
 // SharedPreferences gadget_link, objeto GadgetPhoneAccess) com migração que semeia das do MCP uma
-// única vez: depois de semeadas, as prefs do link mandam e o MCP é ignorado — desacoplamento total.
+// única vez — e SÓ em atualização (correção B1 da 2ª revisão: instalação nova nasce desligada,
+// sem semear do MCP): depois de semeadas, as prefs do link mandam e o MCP é ignorado —
+// desacoplamento total.
 //
 // ESCOPO deste arquivo: o ponto 0 do inventário do desenho (o portão do dispatcher) e a semântica
 // da migração VISTA PELO PORTÃO. Os pontos 1–9 (resolvedor do AndroidDirectPhoneHost por origem e
@@ -26,12 +28,15 @@ import java.util.Collections
 //
 // [LinkGateState] é a implementação de REFERÊNCIA da tabela de decisão, escrita como o portão tem
 // que se comportar — semeadura ÚNICA com marcador, NÃO fallback por leitura: prefs ausentes =
-// ainda não semeadas; a primeira avaliação de um phone.* copia os dois valores do MCP de uma vez
-// e grava o marcador (link_phone_gate_v1 na produção; o campo migrated aqui); daí em diante o MCP
+// ainda não semeadas; a primeira avaliação de um phone.* semeia de uma vez e grava o marcador
+// (link_phone_gate_v1 na produção; o campo migrated aqui) — copiando os dois valores do MCP
+// SOMENTE se houver evidência de atualização (o campo isUpdate aqui; na produção,
+// firstInstallTime != lastUpdateTime); instalação nova semeia false/false. Daí em diante o MCP
 // nunca mais é lido, nem se ele mudar depois. A decisão de produção vive em GadgetPhoneAccess +
 // GadgetLinkCommands.gate (módulo app, branch feat/link-sem-burocracia) e segue esta mesma tabela;
-// se um dia ela for extraída pra este módulo, a matriz tem que continuar verde sem mudar nenhuma
-// expectativa.
+// a lógica de produção em si (migração, setters, commit) é provada em JVM pelo harness em
+// tools/gadget-phone-access-harness, que roda o GadgetPhoneAccessCore real — esta matriz fixa o
+// contrato do portão e a composição com o despachante.
 // Enquanto isso, estes testes fixam o contrato e provam a composição com o despachante de verdade
 // e o catálogo de verdade:
 //  - o portão é consultado por comando, com a flag writes do catálogo (leitura x escrita);
@@ -46,17 +51,22 @@ private class LinkGateState(
     var linkWrites: Boolean? = null,
     var mcpEnabled: Boolean = false,
     var mcpWrites: Boolean = false,
+    /** Evidência de atualização (na produção: firstInstallTime != lastUpdateTime). Sem ela, não semeia do MCP. */
+    var isUpdate: Boolean = true,
     /** Simula a leitura da pref lançando exceção (prefs corrompidas): o portão tem que negar. */
     var brokenRead: Boolean = false,
 ) {
     /** O marcador link_phone_gate_v1: prefs já presentes (ou já semeadas) = nunca mais lê o MCP. */
     private var migrated = linkControl != null && linkWrites != null
 
-    /** Semeadura única (o ensureMigrated do GadgetPhoneAccess em produção): copia o MCP 1× e marca. */
+    /**
+     * Semeadura única (o ensureMigrated do GadgetPhoneAccess em produção): com evidência de
+     * atualização, copia o MCP 1× e marca; instalação nova marca com false/false (B1).
+     */
     private fun ensureMigrated() {
         if (migrated) return
-        linkControl = mcpEnabled
-        linkWrites = mcpWrites
+        linkControl = if (isUpdate) mcpEnabled else false
+        linkWrites = if (isUpdate) mcpWrites else false
         migrated = true
     }
 
@@ -246,6 +256,14 @@ class LinkGateMatrixTest {
         // Instalação que nunca mexeu em nada: o comportamento de hoje (negado) se mantém.
         val d = dispatcher(LinkGateState(mcpEnabled = false, mcpWrites = false))
         assertRow(d, "mig-off", readDetail = "remote_access_disabled", writeDetail = "remote_access_disabled")
+    }
+
+    @Test
+    fun freshInstallDoesNotSeedFromMcpEvenWithMcpFullyOn() {
+        // Correção B1 da 2ª revisão: instalação nova (sem evidência de atualização) com o dono
+        // tendo ligado o MCP antes de parear — o link nasce DESLIGADO, sem herdar o MCP.
+        val d = dispatcher(LinkGateState(isUpdate = false, mcpEnabled = true, mcpWrites = true))
+        assertRow(d, "fresh", readDetail = "remote_access_disabled", writeDetail = "remote_access_disabled")
     }
 
     @Test
