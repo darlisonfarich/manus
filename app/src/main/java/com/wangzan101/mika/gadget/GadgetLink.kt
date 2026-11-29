@@ -265,6 +265,9 @@ object GadgetLink {
         val missing = missingPermissions(context)
         lines += "link permissions" to if (missing.isEmpty()) "ok" else "missing ${missing.joinToString { it.substringAfterLast('.') }}"
         lines += "link bluetooth" to if (bluetoothOn(context)) "on" else "off"
+        // Os interruptores do link, separados dos do MCP: é esta linha que mostra de qual sistema é uma negação.
+        lines += "link phone control" to ((if (GadgetPhoneAccess.controlEnabled(context)) "on" else "off") +
+            " · link phone writes: " + (if (GadgetPhoneAccess.writesEnabled(context)) "on" else "off"))
         AdapterName.pendingRestore(context)?.let { lines += "link bt name" to "renamed for setup (will restore \"$it\")" }
         synchronized(this) { events.toList() }.forEach { lines += "link event" to it }
         return lines
