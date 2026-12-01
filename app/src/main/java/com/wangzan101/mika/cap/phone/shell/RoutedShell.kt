@@ -5,11 +5,14 @@ import android.content.Intent
 import android.os.Bundle
 import android.os.ParcelFileDescriptor
 import android.os.RemoteException
+import android.os.SystemClock
 import android.util.Log
 import android.view.Surface
 import com.wangzan101.mika.gadget.GadgetLink
+import com.wangzan101.mika.core.shell.AdoptPolicy
 import com.wangzan101.mika.core.shell.DisplayHealth
 import com.wangzan101.mika.core.shell.DisplayLedger
+import com.wangzan101.mika.core.shell.DisplayListingWatch
 import com.wangzan101.mika.core.shell.DisplayMode
 import com.wangzan101.mika.core.shell.Hands
 import com.wangzan101.mika.core.shell.HelperlessRouting
@@ -35,12 +38,26 @@ import com.wangzan101.mika.shell.IMikaShell
  */
 class RoutedShell(
     private val helper: () -> IMikaShell?,
-    private val inApp: InAppShell,
+    private val inApp: AppShell,
     /** Where a fallback is recorded: the link's own log, so the person sees it when they copy the log. */
     private val note: (String) -> Unit = { GadgetLink.log(it) },
+    /** Monotonic clock for the adoption backoff; injected so the JVM tests can drive it. */
+    private val nowMs: () -> Long = { SystemClock.uptimeMillis() },
 ) : IMikaShell.Stub() {
     private val ledger = DisplayLedger()
     private val wish = ScreenWish()
+    private val adoptPolicy = AdoptPolicy()
+    private var cappedNoted = false
+
+    /** Notes the capped rebuild state ([DisplayListingWatch.CAPPED]) once per engagement, never per pass. */
+    private fun noteRebuildCapped(capped: Boolean) {
+        if (capped && !cappedNoted) {
+            cappedNoted = true
+            note("shell: ${DisplayListingWatch.CAPPED}")
+        } else if (!capped) {
+            cappedNoted = false
+        }
+    }
 
     /** True while the helper answers calls (the optional accelerator is up). */
     fun helperUp(): Boolean = helper() != null
@@ -58,7 +75,9 @@ class RoutedShell(
     fun hands(displayId: Int): Hands {
         reattach()
         val h = helper()
-        return Hands.of(helperUp = h != null, adopted = ledger.adoptedBy(displayId, h), screenAlive = displayHealth(displayId) == null)
+        // A screen of the wrong kind (the fallback was just chosen) is still standing: it must not flash `ausentes`
+        // for the blink of the switch (build 57, review B2).
+        return Hands.of(helperUp = h != null, adopted = ledger.adoptedBy(displayId, h), screenAlive = DisplayHealth.screenAlive(displayHealth(displayId)))
     }
 
     /** How [displayId] was made (`app_owned` / `helper_owned`), as the word the diagnostics show; null when unknown. */
@@ -70,11 +89,14 @@ class RoutedShell(
      * change is written to the link log by name, never silently. False when there is no helper to fall back to, or the
      * helper's screen is already the one in use.
      */
-    fun fallBackToHelperScreen(): Boolean {
+    fun fallBackToHelperScreen(cause: String = "launch_refused"): Boolean {
         if (!wish.fallBack(helperUp())) return false
-        note("shell: display_mode helper_owned cause=launch_refused")
+        note("shell: display_mode helper_owned cause=$cause")
         return true
     }
+
+    /** The kind of screen wanted now (`app_owned` / `helper_owned`), as the word the diagnostics show. */
+    fun wishMode(): String = wish.mode.word
 
     /** Why an opening of a new app cannot go ahead on [displayId] now (see [OpenGate]); null when it can. */
     fun openRefusal(displayId: Int): String? {
@@ -87,19 +109,27 @@ class RoutedShell(
      * Reconnects the hands: the helper in hand takes over every screen of this session it does not hold yet. Called when
      * a screen is made, on every maintenance pass and before any call on a screen, so a helper that returns (a new
      * connection) is attached by itself within a pass, with no one in the loop. A screen the helper refuses stays the
-     * app's; it is tried again on the next pass. Returns how many screens it took over this time.
+     * app's — but not forever, and not retried on every pass (build 57, review M2): [AdoptPolicy] backs the retries off,
+     * logs only the first refusal, and after the refusal limit the session falls back to the helper's own screen
+     * (`helper_owned`, cause `adopt_refused`) instead of wedging every opening on `display_not_adopted`. Returns how
+     * many screens it took over this time.
      */
     fun reattach(): Int {
         val h = helper() ?: return 0
+        val now = nowMs()
         var taken = 0
         for (id in ledger.pending(h)) {
             if (!inApp.holds(id)) continue
+            if (!adoptPolicy.shouldTry(h, id, now)) continue
             val ok = try { h.adoptDisplay(id) } catch (e: RemoteException) { false }
             if (ok) {
+                adoptPolicy.noteAccepted(h, id)
                 ledger.adopt(id, h)
                 taken++
             } else {
-                note("shell: helper_adopt_refused")
+                val fire = adoptPolicy.noteRefusal(h, id, now)
+                if (adoptPolicy.refusals(h, id) == 1) note("shell: helper_adopt_refused")
+                if (fire) fallBackToHelperScreen(AdoptPolicy.CAUSE)
             }
         }
         if (taken > 0) note("shell: helper took over the screen")
@@ -118,6 +148,8 @@ class RoutedShell(
         }
         // The helper's own screen died with its helper: the next one is the app's again.
         if (mode == DisplayMode.HelperOwned && !held) wish.lost()
+        // The rebuild budget ran out (M3): the screen is being kept instead of rebuilt in a loop; say so once.
+        if (mode == DisplayMode.AppOwned) noteRebuildCapped(inApp.rebuildCapped())
         val wanted = if (helperUp()) wish.mode else DisplayMode.AppOwned
         return DisplayHealth.verdict(
             recorded = ledger.known(displayId), mode = mode, held = held, wanted = wanted,
@@ -197,6 +229,7 @@ class RoutedShell(
         // A screen the app made is the app's to release (the helper only forgets it); a helper owned one is the helper's.
         if (ledger.adoptedBy(displayId, helper())) runCatching { helper()?.releaseDisplay(displayId) }
         if (ledger.modeOf(displayId) != DisplayMode.HelperOwned) runCatching { inApp.releaseDisplay(displayId) }
+        adoptPolicy.forget(displayId)
         ledger.forget(displayId)
     }
 

@@ -10,6 +10,7 @@ import android.hardware.display.VirtualDisplay
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
@@ -19,6 +20,7 @@ import android.view.Surface
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.core.shell.DisplayLadder
+import com.wangzan101.mika.core.shell.DisplayListingWatch
 import com.wangzan101.mika.core.shell.HelperlessRouting
 import com.wangzan101.mika.core.shell.HelperlessRouting.KeyPath
 import com.wangzan101.mika.core.shell.RefusalWord
@@ -36,7 +38,7 @@ import com.wangzan101.mika.shell.IMikaShell
  *
  * Never throws for "not possible": defaults only, so no caller is left waiting.
  */
-class InAppShell(private val context: Context) : IMikaShell.Stub() {
+class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
     private val myUser = Process.myUid() / 100_000
     private val displays = HashMap<Int, VirtualDisplay>()
 
@@ -47,7 +49,7 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
     // ---- virtual display ----
 
     /** Why the last [createDisplay] returned -1, as one fixed word; the host names it in the `unavailable` answer. */
-    @Volatile var lastCreateRefusal: String? = null
+    @Volatile override var lastCreateRefusal: String? = null
         private set
 
     /**
@@ -61,7 +63,7 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
         private set
 
     /** The create facts as diagnostic fields (`kind`, `rung`, `set`), fixed vocabulary only. */
-    fun createDiagnostics(): Map<String, String> = buildMap {
+    override fun createDiagnostics(): Map<String, String> = buildMap {
         val report = lastCreateReport ?: return@buildMap
         report.kind?.let { put("kind", it) }
         report.rung?.let { put("rung", it) }
@@ -69,24 +71,26 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
     }
 
     /** The app made [displayId] and still holds it. */
-    fun holds(displayId: Int): Boolean = own(displayId)
+    override fun holds(displayId: Int): Boolean = own(displayId)
 
     /**
      * Whether the display manager still lists a display this shell holds (`null` = could not ask). A screen the system
      * dropped (the user's own display reset, a vendor policy) is still in [displays] until released, so the session asks.
      * One "not listed" answer is not enough to call it gone: the list can lag right after creation or a configuration
-     * change, so the verdict needs two in a row (see [misses]).
+     * change. The verdict comes from [DisplayListingWatch] (build 57, review M3): gone only after the screen has been
+     * missing continuously for its grace, and only while the rebuild budget lasts — past the budget the screen is kept
+     * and [rebuildCapped] says so, instead of the session destroying and rebuilding it in a loop.
      */
-    fun listed(displayId: Int): Boolean? {
+    override fun listed(displayId: Int): Boolean? {
         val manager = context.getSystemService(DisplayManager::class.java) ?: return null
         val present = runCatching { manager.displays.any { it.displayId == displayId } }.getOrNull() ?: return null
-        val gone = synchronized(misses) {
-            if (present) { misses.remove(displayId); false } else (misses.merge(displayId, 1, Int::plus) ?: 1) >= 2
-        }
-        return if (gone) false else true
+        return listingWatch.listed(displayId, present, SystemClock.uptimeMillis())
     }
 
-    private val misses = HashMap<Int, Int>()
+    /** The rebuild budget is spent: unlisted screens are being kept, not rebuilt (see [DisplayListingWatch]). */
+    override fun rebuildCapped(): Boolean = listingWatch.capped
+
+    private val listingWatch = DisplayListingWatch()
 
     override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
         lastCreateRefusal = null
@@ -137,6 +141,7 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
     override fun adoptDisplay(displayId: Int): Boolean = false
 
     override fun releaseDisplay(displayId: Int) {
+        listingWatch.forget(displayId)
         val vd = synchronized(displays) { displays.remove(displayId) } ?: return
         runCatching { vd.release() }
     }
@@ -290,7 +295,7 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
     }
 
     /** Whether a global BACK would provably land on the agent display now (see [HelperlessRouting.backIsSafe]). */
-    fun canGoBack(displayId: Int): Boolean {
+    override fun canGoBack(displayId: Int): Boolean {
         val service = a11y() ?: return false
         fun active(id: Int) = runCatching { service.windowsOn(id).any { it.isActive || it.isFocused } }.getOrDefault(false)
         return own(displayId) && HelperlessRouting.backIsSafe(active(displayId), active(Display.DEFAULT_DISPLAY))

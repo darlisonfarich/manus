@@ -91,6 +91,14 @@ object DisplayHealth {
         systemKnows == false -> GONE
         else -> null
     }
+
+    /**
+     * Whether a screen with this [verdict] still counts as standing for the hands verdict (build 57, review B2).
+     * [MODE_CHANGED] means the screen is there and held, only of the wrong kind for the wish — it is about to be
+     * replaced, not gone. Counting it as dead flashed `ausentes` on every mode switch even with a live helper,
+     * so only a real loss (gone, unowned, unknown) reads as no screen.
+     */
+    fun screenAlive(verdict: String?): Boolean = verdict == null || verdict == MODE_CHANGED
 }
 
 /**
@@ -158,6 +166,22 @@ object ShellWindowPermission {
         return f[at] and FLAG_GRANTED != 0
     }
 
+    /**
+     * The named state from the two independent readings (build 57, review B1): the package's own permission list
+     * ([byList], see [grantedIn]) and the system's per-uid answer ([byUid], `PackageManager.checkPermission`, which
+     * resolves the shared shell uid). `null` = that reading could not be made. The list alone can read `missing` for
+     * a permission the shared uid holds through another package — on the real device (POCO, 2026-12-01) `dumpsys
+     * package com.android.shell` shows `INTERNAL_SYSTEM_WINDOW: granted=true`, which is the reference truth — so
+     * `missing` is only declared when the uid answer confirms it, and a disagreement the other way (the list claims
+     * granted, the uid answer denies) is `unknown`, never a guess.
+     */
+    fun resolve(byList: Boolean?, byUid: Boolean?): String = when {
+        byList == true && byUid == false -> UNKNOWN
+        byList == true || byUid == true -> GRANTED
+        byUid == false -> MISSING
+        else -> UNKNOWN
+    }
+
     /** The one diagnostics line. */
     fun line(state: String): String = "shell_internal_system_window=$state"
 }
@@ -198,4 +222,148 @@ object HandoffStatus {
     /** `BadProof` -> `bad_proof`; anything outside the diagnostics vocabulary collapses to `unknown`. */
     fun snake(reason: String): String =
         reason.replace(Regex("([a-z])([A-Z])"), "$1_$2").lowercase().take(40).takeIf { Regex("[a-z_]{1,40}").matches(it) } ?: "unknown"
+}
+
+/**
+ * How the session retries handing its screen to a helper that refuses to take it (build 57, review M2). A refusal is
+ * not retried on every pass: each one pushes the next try further out (growing backoff, capped), and after
+ * [MAX_REFUSALS] in a row for the same helper and screen the answer stops being "try again later" — the caller falls
+ * back to the helper's own screen (`helper_owned`, cause [CAUSE]: degraded hands beat wedged hands) and this policy
+ * goes quiet for that screen. A helper that takes the screen, or a different helper, resets the count. Pure: the
+ * caller supplies the time and acts on the answers.
+ */
+class AdoptPolicy(
+    private val maxRefusals: Int = MAX_REFUSALS,
+    private val backoffMs: Long = BACKOFF_MS,
+    private val maxBackoffMs: Long = MAX_BACKOFF_MS,
+) {
+    private class State(var refusals: Int = 0, var nextTryAt: Long = 0, var fallbackFired: Boolean = false)
+
+    private var helper: Any? = null
+    private val states = HashMap<Int, State>()
+
+    private fun state(helper: Any, displayId: Int): State {
+        if (this.helper !== helper) {
+            this.helper = helper
+            states.clear()
+        }
+        return states.getOrPut(displayId) { State() }
+    }
+
+    /** The adoption of [displayId] may be tried now (not in backoff, fallback not already fired for it). */
+    fun shouldTry(helper: Any, displayId: Int, nowMs: Long): Boolean {
+        val s = state(helper, displayId)
+        return !s.fallbackFired && nowMs >= s.nextTryAt
+    }
+
+    /**
+     * A refusal happened. Returns true exactly once per screen and helper: when the refusals reach the limit and the
+     * caller should fire the named fallback. The refusal count stays readable via [refusals] so the caller can log
+     * the first refusal only (the log brake).
+     */
+    fun noteRefusal(helper: Any, displayId: Int, nowMs: Long): Boolean {
+        val s = state(helper, displayId)
+        s.refusals++
+        s.nextTryAt = nowMs + minOf(backoffMs * s.refusals, maxBackoffMs)
+        if (s.refusals >= maxRefusals && !s.fallbackFired) {
+            s.fallbackFired = true
+            return true
+        }
+        return false
+    }
+
+    /** The helper took the screen: the refusal history for it is over. */
+    fun noteAccepted(helper: Any, displayId: Int) {
+        val s = state(helper, displayId)
+        s.refusals = 0
+        s.nextTryAt = 0
+        s.fallbackFired = false
+    }
+
+    /** Consecutive refusals so far for this helper and screen. */
+    fun refusals(helper: Any, displayId: Int): Int = state(helper, displayId).refusals
+
+    /** The screen is gone: drop its state. */
+    fun forget(displayId: Int) {
+        states.remove(displayId)
+    }
+
+    companion object {
+        const val MAX_REFUSALS = 3
+        const val BACKOFF_MS = 2_000L
+        const val MAX_BACKOFF_MS = 30_000L
+
+        /** The fallback cause word when adoption was refused for good. */
+        const val CAUSE = "adopt_refused"
+    }
+}
+
+/**
+ * Decides when a screen the app holds but the display manager no longer lists is really gone, and stops the session
+ * rebuilding it forever (build 57, review M3). Two guards:
+ *  - time, not calls: "not listed" only reads gone after it has been missing continuously for [GONE_AFTER_MS] (the
+ *    list can lag right after creation or a configuration change; two calls in the same millisecond prove nothing).
+ *  - a rebuild budget: every "gone" spends one rebuild; after [MAX_REBUILDS] inside [WINDOW_MS] the watch stops
+ *    declaring screens gone — the current one is kept, however unlisted — and [capped] says so ([CAPPED]), until the
+ *    window slides past. On a system that never lists the app's own screens this turns a display-destroying loop
+ *    into a kept screen plus one named state.
+ * Pure: the caller supplies monotonic times and the listing fact.
+ */
+class DisplayListingWatch(
+    private val goneAfterMs: Long = GONE_AFTER_MS,
+    private val maxRebuilds: Int = MAX_REBUILDS,
+    private val windowMs: Long = WINDOW_MS,
+) {
+    private val missingSince = HashMap<Int, Long>()
+    private val rebuilds = ArrayDeque<Long>()
+
+    /** True while the rebuild budget is spent and unlisted screens are being kept instead of rebuilt. */
+    @Volatile
+    var capped: Boolean = false
+        private set
+
+    /**
+     * The listing verdict for [displayId]: true = listed or not proven gone (keep), false = gone (the caller drops
+     * and rebuilds it), null = could not ask. [present] is the raw listing fact (null = could not ask).
+     */
+    fun listed(displayId: Int, present: Boolean?, nowMs: Long): Boolean? {
+        if (present == null) return null
+        if (present) {
+            missingSince.remove(displayId)
+            return true
+        }
+        prune(nowMs)
+        if (rebuilds.size >= maxRebuilds) {
+            capped = true
+            return true
+        }
+        capped = false
+        val since = missingSince.getOrPut(displayId) { nowMs }
+        if (nowMs - since < goneAfterMs) return true
+        missingSince.remove(displayId)
+        rebuilds.addLast(nowMs)
+        return false
+    }
+
+    /** The screen was released: forget its miss state. */
+    fun forget(displayId: Int) {
+        missingSince.remove(displayId)
+    }
+
+    private fun prune(nowMs: Long) {
+        while (true) {
+            val first = rebuilds.firstOrNull() ?: return
+            if (nowMs - first < windowMs) return
+            rebuilds.removeFirst()
+        }
+    }
+
+    companion object {
+        const val GONE_AFTER_MS = 2_000L
+        const val MAX_REBUILDS = 3
+        const val WINDOW_MS = 60_000L
+
+        /** The named state while the budget is spent: the screen is kept instead of rebuilt in a loop. */
+        const val CAPPED = "display_rebuild_capped"
+    }
 }
