@@ -182,7 +182,7 @@ class ShellService(
         val info = displayInfo(displayId) ?: return false
         val type = runCatching { info.javaClass.getField("type").getInt(info) }.getOrNull()
         val owner = runCatching { info.javaClass.getField("ownerUid").getInt(info) }.getOrNull()
-        if (type != Display.TYPE_VIRTUAL || owner != allowedUid) {
+        if (type != TYPE_VIRTUAL || owner != allowedUid) {
             Log.w(TAG, "adoptDisplay refused: not a virtual display of the app")
             return false
         }
@@ -317,8 +317,15 @@ class ShellService(
             val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
             exec("am", "start", *user, "--display", "$displayId", "-n", component) == 0
         }
-        if (ok) START_OK else START_ERROR
+        if (ok) START_OK else startFailure(displayId)
     }
+
+    /**
+     * 一次启动失败该报哪个码:只有目标屏是被领养的(App 自己的、非可信的)屏时,失败才算「这块屏拒绝
+     * 启动」([START_DISPLAY_REFUSED]);帮手自己屏上的失败永远是一般的 [START_ERROR]。
+     */
+    private fun startFailure(displayId: Int): Int =
+        if (synchronized(displays) { displayId in adopted }) START_DISPLAY_REFUSED else START_ERROR
 
     /** ILauncherApps(LauncherApps 背后的系统服务);拿不到为 null。 */
     private val launcherApps: Any? by lazy {
@@ -528,7 +535,7 @@ class ShellService(
                     (if (action == null) listOf("-c", Intent.CATEGORY_BROWSABLE) else emptyList()))
             exec("am", "start", "--display", "$displayId", *target.toTypedArray()) == 0
         }
-        if (ok) START_OK else START_ERROR
+        if (ok) START_OK else startFailure(displayId)
     }
 
     /**
@@ -561,7 +568,7 @@ class ShellService(
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
             exec(*ShareIntent.amArgs(displayId, packageName, text, intent.component?.flattenToShortString()).toTypedArray()) == 0
         }
-        if (ok) START_OK else START_ERROR
+        if (ok) START_OK else startFailure(displayId)
     }
 
     /**
@@ -1740,6 +1747,12 @@ class ShellService(
         private const val READER_JOIN_MS = 1_000L
         private val MODE_RE = Regex("[a-z_]+")
         private const val PER_USER_RANGE = 100_000
+        /**
+         * `Display.TYPE_VIRTUAL` is a hidden API: it is not in the SDK stubs (compileSdk 36), so the symbol does not
+         * compile — this was the CI app-job failure (build 57). The value is the AOSP one, stable since API 17, and
+         * the type itself is already read by reflection in [adoptDisplay], which is the only place it is used.
+         */
+        private const val TYPE_VIRTUAL = 5
 
         const val START_OK = 0
         const val START_IN_USE_ON_MAIN = 1
@@ -1755,6 +1768,14 @@ class ShellService(
         const val START_IN_USE_BY_OTHER = 7
         /** startAppInUser:那份用户不在能用之列(见 [AppCopies])。 */
         const val START_USER_NOT_ALLOWED = 8
+        /**
+         * 启动被目标屏拒绝(build 57, M1;分享与链接见 C2):目标屏是 App 自己的(被领养的、非可信的)屏,系统不让在上面
+         * 启动另一个 App 的 Activity(embedding/信任类拒绝)。与 [START_ERROR] 的区别只在这一点:调用方
+         * 只有在拿到这个码时才可以退到帮手自己的可信屏;一般的启动失败(查不到入口、主屏状态看不清、
+         * 帮手自己屏上的失败)仍然是 [START_ERROR],绝不触发换屏。平台能给的最细信号就是「在这块被
+         * 领养的屏上启动结果为负」,没有更细的原因码。三个启动入口([start]、[startView]、[startShare])共用这一个码。
+         */
+        const val START_DISPLAY_REFUSED = 9
 
         // appCopyUsers 的 Bundle
         const val KEY_COPY_USERS = "users"

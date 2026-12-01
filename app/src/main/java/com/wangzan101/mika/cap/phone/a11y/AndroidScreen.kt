@@ -1127,9 +1127,12 @@ class AndroidScreen(
             else -> shell.startApp(id, packageName)
         }
         var code = launch()
-        // Refused on the app's own screen: the fallback is the helper's trusted screen (named in the diagnostics as
-        // display_mode=helper_owned), one more try there. Nothing else is retried this way.
-        if (code == ShellService.START_ERROR && launchRefused()) {
+        // Refused BY the app's own screen (START_DISPLAY_REFUSED: the untrusted display will not host another app's
+        // activity — the embedding/trust refusal, build 57 review M1): the fallback is the helper's trusted screen
+        // (named in the diagnostics as display_mode=helper_owned), one more try there. A generic START_ERROR never
+        // triggers the switch: it can be a transient or a failure on the helper's own screen, where switching would
+        // only destroy the app's screen and its apps for nothing.
+        if (code == ShellService.START_DISPLAY_REFUSED && launchRefused()) {
             display.check()
             id = display.get().displayId
             code = launch()
@@ -1165,10 +1168,17 @@ class AndroidScreen(
             if (!reserve(packageName)) return@withContext IN_USE_BY_OTHER
         }
         val before = if (hasDisplay) topWindowPackage().takeIf { it != chooserPackage } else null
-        val id = display.get().displayId
+        var id = display.get().displayId
         val startedAt = System.nanoTime()
         beforeOpen(packageName, null)
-        val code = runCatching { shell.startShare(id, packageName, text) }.getOrDefault(ShellService.START_ERROR)
+        // The app's own screen refused the share (embedding/trust, build 57 review C2): the same named fallback as
+        // open() — one more try on the helper's trusted screen, the app's screen and its apps left standing.
+        var code = runCatching { shell.startShare(id, packageName, text) }.getOrDefault(ShellService.START_ERROR)
+        if (code == ShellService.START_DISPLAY_REFUSED && launchRefused()) {
+            display.check()
+            id = display.get().displayId
+            code = runCatching { shell.startShare(id, packageName, text) }.getOrDefault(ShellService.START_ERROR)
+        }
         if (code != ShellService.START_OK) notOpened(packageName, null)
         when (code) {
             ShellService.START_OK -> Unit
@@ -1336,7 +1346,7 @@ class AndroidScreen(
     override suspend fun openLink(action: String?, uri: String?, packageName: String?): ActionResult = withContext(Dispatchers.IO) {
         // 指定了 App 的由应用访问边界看过;没指定的,名单非空时在这里挑一个没被禁用的接手
         val pinned = packageName ?: allowedLinkHandler(action, uri)
-        val id = display.get().displayId
+        var id = display.get().displayId
         val expected = pinned ?: settingsPackage.takeIf { action != null }
         if (checkOtherTasks && expected != null && !reserve(expected)) return@withContext IN_USE_BY_OTHER
         val before = ScreenReader.topPackage(windows())
@@ -1345,7 +1355,14 @@ class AndroidScreen(
         // 事先知道由谁打开的(指定了 App、设置页、只有一个 App 接的链接):启动前先静上
         val early = expected ?: linkHandler(action, uri)
         early?.let { beforeOpen(it, null) }
-        val code = shell.startView(id, action, uri, pinned)
+        // The app's own screen refused the link (embedding/trust, build 57 review C2): the same named fallback as
+        // open() — one more try on the helper's trusted screen, the app's screen and its apps left standing.
+        var code = shell.startView(id, action, uri, pinned)
+        if (code == ShellService.START_DISPLAY_REFUSED && launchRefused()) {
+            display.check()
+            id = display.get().displayId
+            code = shell.startView(id, action, uri, pinned)
+        }
         if (code != ShellService.START_OK) early?.let { notOpened(it, null) }
         when (code) {
             ShellService.START_OK -> Unit
