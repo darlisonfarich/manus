@@ -108,6 +108,21 @@ class HelperHandoffTest {
     }
 
     @Test
+    fun aHelperProvingWithTheMigratedLegacyKeyIsVerified() {
+        // v56 → v57 (review C1): the v56 helper's key lived under "resume"; the app's store loads it as the initial
+        // session key (see the app's PrefsNonceStore), so the helper alive across the update still proves. Here the
+        // store is seeded as that migration leaves it: the legacy key IS the session key.
+        val store = MemStore()
+        store.slots = NonceSlots(session = "legacy-resume-key", sessionPid = PID, epoch = 4)
+        val g = nonces(store)
+        val v = attach(g, "legacy-resume-key", 5) as Attach.Verified
+        assertFalse(v.fromStartKey)
+        assertEquals(5L, v.epoch)
+        // And the attach rewrote the pairing under the new name: the store now holds the same key as session.
+        assertEquals("legacy-resume-key", store.slots.session)
+    }
+
+    @Test
     fun aMikaKilledAndRestartedStillRecognisesTheHelper() {
         // Build 56: the reply carrying the next nonce was lost when Mika died, and the helper came back with a nonce
         // Mika no longer knew (BadNonce). Now Mika's state survives the restart and the helper only proposes an epoch.
