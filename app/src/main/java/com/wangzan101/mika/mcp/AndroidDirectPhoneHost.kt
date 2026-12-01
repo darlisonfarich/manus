@@ -1014,8 +1014,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             val name = (cmd["name"] as? JsonPrimitive)?.contentOrNull ?: return GerIntentAttempt.Done(fail("invalid_commands"))
             if (name !in ACTIONS) return GerIntentAttempt.Done(fail("invalid_commands"))
             val params = cmd["arguments"] as? JsonObject ?: JsonObject(emptyMap())
-            if (!ready(s)) return GerIntentAttempt.Done(fail("needs_user"))
-            refusal(s)?.let { return GerIntentAttempt.Done(refused(it)) }
+            DirectPhonePreflight.first(
+                opening = name == "phone_launch_app" && DirectPhoneMainLaunch.target(params) == DirectPhoneMainLaunch.Target.Virtual,
+                notReady = { if (ready(s)) null else fail("needs_user") },
+                openRefusal = { openRefusal(s) },
+                screenRefusal = { refusal(s)?.let(::refused) },
+            )?.let { return GerIntentAttempt.Done(it) }
             launchBlocker(s, name, params)?.let { return GerIntentAttempt.Blocked(it) }
             // A deterministic ID per step makes a completed step non-replayable,
             // even if the MCP connection dies after step N and before the reply.
@@ -1108,8 +1112,14 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (keyNeedsMissingHelper(s, external, args)) return GerIntentAttempt.Done(fail("helper_required"))
         if (busy() || !app.resources.ger.canUseSlot(directOwner(s.owner)))
             return GerIntentAttempt.Blocked("task_running")
-        if (!ready(s)) return GerIntentAttempt.Done(fail("needs_user", phoneStateCause()))
-        refusal(s)?.let { return GerIntentAttempt.Done(refused(it)) }
+        // Phone, then helper, then screen (see [DirectPhonePreflight]); the opening check is repeated below once
+        // the screen exists.
+        DirectPhonePreflight.first(
+            opening = external == "phone_launch_app" && launchTarget == DirectPhoneMainLaunch.Target.Virtual,
+            notReady = { if (ready(s)) null else fail("needs_user", phoneStateCause()) },
+            openRefusal = { openRefusal(s) },
+            screenRefusal = { refusal(s)?.let(::refused) },
+        )?.let { return GerIntentAttempt.Done(it) }
         val actionArgs = if (s.link != null) {
             if (gadgetSession(s.link) !== s) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
             // Nothing has executed for this step yet: report the refusal as this step's result
