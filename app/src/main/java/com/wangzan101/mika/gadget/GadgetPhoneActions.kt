@@ -9,6 +9,7 @@ import com.darlisonfarich.gadgetlink.commands.PhoneCatalog
 import com.wangzan101.mika.core.shell.BackgroundSurvival
 import com.wangzan101.mika.core.shell.PhoneState
 import com.wangzan101.mika.core.shell.RefusalWord
+import com.wangzan101.mika.core.uistate.ScreenDiagnosis
 import com.wangzan101.mika.mcp.DirectPhoneBatchSteps
 import com.wangzan101.mika.mcp.DirectPhoneStaleRetry
 import kotlinx.coroutines.CancellationException
@@ -187,8 +188,10 @@ internal object GadgetPhoneActions {
                 val retries = ((failedStep ?: raw)["staleRetries"] as? JsonPrimitive)?.content?.toIntOrNull()?.takeIf { it > 0 }
                 CommandResult.Err(ErrorCode.STALE_SNAPSHOT, retries?.let(DirectPhoneStaleRetry::retriesDetail))
             }
-            // The phone is locked or dark (or accessibility is off): name it instead of the bare "needs the user".
-            reason == "needs_user" && cause in PHONE_STATES -> CommandResult.Err(ErrorCode.LOCAL_GATE_DENIED, cause)
+            // The phone is locked or dark (or accessibility is off), or the virtual screen gives only a black frame:
+            // name it instead of the bare "needs the user".
+            reason == "needs_user" && (cause in PHONE_STATES || cause == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) ->
+                CommandResult.Err(ErrorCode.LOCAL_GATE_DENIED, cause)
             reason in setOf("needs_user", "payment_requires_takeover", "password_requires_takeover", "approval_unavailable",
                 "confirmation_required", "approval_required", "own_app", "app_access_denied", "guard_warning", "guard_stopped",
                 "remote_access_disabled", "write_disabled") -> CommandResult.Err(ErrorCode.LOCAL_GATE_DENIED, reason)

@@ -6,6 +6,7 @@ import com.wangzan101.mika.cap.phone.a11y.VirtualScreenshot
 import com.wangzan101.mika.cap.phone.shell.VirtualWindowProtection
 import com.wangzan101.mika.core.access.AppAccessDenied
 import com.wangzan101.mika.core.uistate.OtpRedaction
+import com.wangzan101.mika.core.uistate.ScreenDiagnosis
 import com.wangzan101.mika.core.uistate.ScreenJson
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
@@ -80,7 +81,7 @@ internal class DirectPhoneReads(
             else -> Unit
         }
         val snapshot = screen.peek()
-        if (sensitive(screen, snapshot)) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "needs_user")
+        refusal(screen, snapshot)?.let { throw CommandException(ErrorCode.LOCAL_GATE_DENIED, it) }
         if (inUseByUser(snapshot)) throw CommandException(ErrorCode.APP_IN_USE_BY_USER)
         if (snapshot.changedDuringRead || protection == VirtualWindowProtection.Empty &&
             (snapshot.hasWindow || snapshot.unreadableApp != null || snapshot.windows.isNotEmpty())
@@ -92,7 +93,15 @@ internal class DirectPhoneReads(
         const val GADGET_SCREENSHOT_BYTES = 170 * 1024
         const val MCP_SCREENSHOT_BYTES = 600_000
 
-        suspend fun sensitive(screen: ScreenPort): Boolean = sensitive(screen, screen.peek())
+        const val NEEDS_USER = "needs_user"
+
+        /**
+         * Why the screen cannot be read or acted on now, or null: [NEEDS_USER] for a protected surface or a password
+         * field, [ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE] for a black frame with no other sign. Without the helper
+         * the black frame is the only signal left of a secure window, so it still refuses; it is only named apart,
+         * because it may also be a frame left over from the screen's last redraw (see `AndroidScreen` captureError).
+         */
+        suspend fun refusal(screen: ScreenPort): String? = refusal(screen, screen.peek())
 
         /** Detail of the `stale_snapshot` raised for, and of the final error about, a window that cannot be read. */
         const val WINDOW_UNREADABLE = "window_unreadable"
@@ -106,9 +115,11 @@ internal class DirectPhoneReads(
             protection == VirtualWindowProtection.Clear && snapshot.hasWindow &&
                 snapshot.packageName == null && snapshot.elements.isEmpty()
 
-        private suspend fun sensitive(screen: ScreenPort, snapshot: ScreenSnapshot): Boolean =
-            snapshot.protected || snapshot.captureError != null ||
-                OtpRedaction.hasPasswordField(snapshot) || screen.isProtected()
+        private suspend fun refusal(screen: ScreenPort, snapshot: ScreenSnapshot): String? = when {
+            snapshot.protected || OtpRedaction.hasPasswordField(snapshot) || screen.isProtected() -> NEEDS_USER
+            snapshot.captureError != null -> ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE
+            else -> null
+        }
     }
 }
 

@@ -10,6 +10,7 @@ import com.wangzan101.mika.cap.phone.shell.VirtualWindowProtection
 import com.wangzan101.mika.core.access.AppAccessPolicy
 import com.wangzan101.mika.core.access.AppAccessState
 import com.wangzan101.mika.core.uistate.AppAccessScreenPort
+import com.wangzan101.mika.core.uistate.ScreenDiagnosis
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.uistate.UiElement
@@ -148,6 +149,32 @@ class GadgetPhoneReadCommandsTest {
             assertEquals("unavailable", dispatcher.invoke("id-2", "phone.get_screenshot").error())
             assertEquals(0, attempts.get())
             assertEquals(0, phone.captures.get())
+        }
+    }
+
+    @Test fun blackFrameIsNamedAsCaptureUnavailableNotAsNeedsUser() {
+        // Black frame with no other sign: still refused (it is the only secure-window signal without the helper),
+        // but by its own name, and nothing from the screen goes out.
+        val phone = TestPhone().apply {
+            snapshot = { sample("frame text").copy(captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) }
+        }
+        phone.dispatcher().withDispatcher { dispatcher ->
+            for ((id, command) in listOf("black-tree" to "phone.get_tree", "black-shot" to "phone.get_screenshot")) {
+                val result = dispatcher.invoke(id, command)
+                assertEquals("local_gate_denied", result.error())
+                assertEquals("display_capture_unavailable", result.detail())
+                assertFalse(result.toString().contains("frame text"))
+            }
+            assertEquals(0, phone.captures.get())
+        }
+    }
+
+    @Test fun passwordOutranksBlackFrame() {
+        val phone = TestPhone().apply {
+            snapshot = { sample("OTP 827364", password = true).copy(captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) }
+        }
+        phone.dispatcher().withDispatcher { dispatcher ->
+            assertEquals("needs_user", dispatcher.invoke("both", "phone.get_tree").detail())
         }
     }
 
