@@ -22,6 +22,7 @@ import com.wangzan101.mika.cap.phone.shell.VirtualWindowProtection
 import com.wangzan101.mika.core.action.ActionExecutor
 import com.wangzan101.mika.cap.phone.setup.DeveloperSettings
 import com.wangzan101.mika.core.shell.DebuggingWarning
+import com.wangzan101.mika.core.shell.DisplayMode
 import com.wangzan101.mika.core.shell.Hands
 import com.wangzan101.mika.core.shell.HelperlessRouting
 import com.wangzan101.mika.core.shell.OpenGate
@@ -122,6 +123,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val captureVirtualPng: suspend () -> VirtualScreenshot,
         val releaseBinding: () -> Unit,
         @Volatile var lastUsed: Long,
+        /** Releases the app screen parked by the fallback switch, if any (build 57, review M1). */
+        val releaseParked: () -> Unit = {},
         /** The last hands state written to the link log (see noteHands). */
         @Volatile var lastHands: String? = null,
         /** The last debugging warning state written to the link log (see noteDebugging). */
@@ -130,7 +133,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val readScope = UUID.randomUUID().toString()
         var passiveTarget: PassiveTarget? = null
 
-        fun close() { try { display.current?.release() } finally { try { shell.releaseOwn() } finally { releaseBinding() } } }
+        fun close() {
+            try { display.current?.release() } finally {
+                try { releaseParked() } finally {
+                    try { shell.releaseOwn() } finally { releaseBinding() }
+                }
+            }
+        }
     }
 
     private data class PassiveTarget(val id: String, val fingerprint: String, val generation: Long)
@@ -748,13 +757,35 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             fun claimKey(pkg: String, user: Int?) = if (user == null) pkg else "$pkg@$user"
             // A display that died under the session (its helper is gone, the system dropped it, the shell no longer
             // holds it) is dropped and rebuilt on the next opening, instead of leaving the session stuck on it.
+            // One exception (build 57, review M1): when the drop is the fallback switch — the app's screen replaced by
+            // the helper's own — the app's screen is PARKED, not released: releasing it would close every app open on
+            // it. It comes back as the session's screen when the helper's screen is lost and the wish returns to
+            // app_owned; until then its apps read as in use by another screen, which they are.
+            var parkedDisplay: AgentDisplay? = null
             val display = LazyAgentDisplay(
                 metrics.widthPixels, metrics.heightPixels,
                 unhealthy = { shell.displayHealth(it.displayId) },
-                dispose = { runCatching { it.release() } },
+                dispose = { dropped ->
+                    val park = parkedDisplay == null &&
+                        shell.displayMode(dropped.displayId) == DisplayMode.AppOwned.word &&
+                        shell.wishMode() == DisplayMode.HelperOwned.word
+                    if (park) {
+                        parkedDisplay = dropped
+                        runCatching { GadgetLink.log("link: app screen parked display_mode=helper_owned") }
+                    } else {
+                        runCatching { dropped.release() }
+                    }
+                },
             ) {
-                AgentDisplay(shell, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
-                    context.getSystemService(DisplayManager::class.java))
+                val parked = parkedDisplay?.takeIf { shell.wishMode() == DisplayMode.AppOwned.word }
+                if (parked != null) {
+                    parkedDisplay = null
+                    runCatching { GadgetLink.log("link: app screen restored display_mode=app_owned") }
+                    parked
+                } else {
+                    AgentDisplay(shell, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
+                        context.getSystemService(DisplayManager::class.java))
+                }
             }
             var physical: AndroidScreen? = null
             val lazy = LazyPhoneScreen(metrics.widthPixels, metrics.heightPixels,
@@ -815,7 +846,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 safe.checkAppAccess()
                 result
             }
-            return Session(owner, shell, link, { ScreenAccessibility.instance.value === a11y }, { physical }, display, safe, tools, executor, captureVirtualPng, services.sharedShell::release, now)
+            return Session(owner, shell, link, { ScreenAccessibility.instance.value === a11y }, { physical }, display, safe, tools, executor, captureVirtualPng, services.sharedShell::release, now,
+                releaseParked = { runCatching { parkedDisplay?.release() }; parkedDisplay = null })
         } catch (e: Exception) {
             services.sharedShell.release()
             throw e
