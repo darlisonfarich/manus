@@ -16,22 +16,17 @@ enum class ShellOwner { Helper, InApp }
 object HelperlessRouting {
     /** AccessibilityService global actions considered by the helperless phone route. */
     enum class GlobalAction { HOME, RECENTS, NOTIFICATIONS, QUICK_SETTINGS, LOCK_SCREEN, TAKE_SCREENSHOT }
-    /** A new virtual display: the helper's (trusted) one when it is alive, the app's own otherwise. */
-    fun newDisplayOwner(helperUp: Boolean): ShellOwner = if (helperUp) ShellOwner.Helper else ShellOwner.InApp
-
     /** Calls that name no display (inspection, clipboard, users...). */
     fun globalOwner(helperUp: Boolean): ShellOwner = if (helperUp) ShellOwner.Helper else ShellOwner.InApp
 
     /**
-     * Calls on a display: whoever created it answers. A helper-owned display whose helper is gone no longer exists
-     * (the helper process owned its VirtualDisplay), so it falls to the app, which reports it as unknown.
+     * Calls on a display. The app owns every virtual display (build 57); the helper only launches apps on it and injects
+     * input, and only once it has taken the screen over ([DisplayLedger.adoptedBy] with the helper in hand). Until then
+     * (no helper, or one that has just come back and is being re-attached) the app answers with its own routes: tap,
+     * read and capture go through accessibility on the display id; opening a new app is refused by name.
      */
-    fun displayOwner(ledger: DisplayLedger, displayId: Int, helperUp: Boolean): ShellOwner =
-        when (ledger.ownerOf(displayId)) {
-            ShellOwner.Helper -> if (helperUp) ShellOwner.Helper else ShellOwner.InApp
-            ShellOwner.InApp -> ShellOwner.InApp
-            null -> globalOwner(helperUp)
-        }
+    fun displayOwner(ledger: DisplayLedger, displayId: Int, currentHelper: Any?): ShellOwner =
+        if (ledger.adoptedBy(displayId, currentHelper)) ShellOwner.Helper else ShellOwner.InApp
 
     /** How a key can be delivered right now. */
     enum class KeyPath {
@@ -76,9 +71,8 @@ object HelperlessRouting {
     }
 
     /**
-     * The key is refused at once with `helper_required`: the screen's OWNER has no route for it. Decided by the owner
-     * of the display, not by whether a helper is up now: a display the app created stays answered by the app even
-     * after a helper appears, so "a helper is up" does not make the key deliverable there.
+     * The key is refused at once with `helper_required`: whoever answers on this display has no route for it. Decided by
+     * who answers THIS display now (the helper only once it took the screen over), not by whether a helper process exists.
      */
     fun keyNeedsMissingHelper(owner: ShellOwner?, keyCode: Int, sdk: Int = 0): Boolean = when (owner) {
         ShellOwner.Helper -> false
@@ -135,16 +129,38 @@ object HelperlessRouting {
 }
 
 /**
- * Which owner made each virtual display. [helperToken] is the helper's identity at creation time, so a display the
- * helper made is recognised as orphaned once that helper died or was replaced.
+ * Who made, and so who keeps alive, a virtual display. The word is what the diagnostics show as `display_mode`, so the
+ * result of a try on a device reads without ambiguity.
+ *
+ *  - [AppOwned] (`app_owned`): the app made the screen, the helper only launches apps on it and injects input. The screen
+ *    outlives the helper, so with the helper gone taps, reads and capture still work on the apps already open.
+ *  - [HelperOwned] (`helper_owned`): the fallback. The helper made a trusted screen of its own because opening an app on
+ *    the app's screen was refused. That screen, and the apps on it, die with the helper.
+ */
+enum class DisplayMode(val word: String) {
+    AppOwned("app_owned"),
+    HelperOwned("helper_owned"),
+}
+
+/**
+ * The virtual displays of the session, each with its [DisplayMode], and which helper, if any, holds each one. For an app
+ * owned screen the helper that took it over is stored by [adopt] (its identity at that moment, so a helper that died or
+ * was replaced stops counting at once and the new one is told to take the screen over, see [pending], without the screen
+ * being rebuilt). A helper owned screen is held by the helper that made it ([recordHelperOwned]) and by nobody after it.
  */
 class DisplayLedger {
-    private class Entry(val owner: ShellOwner, val helperToken: Any?)
+    private class Entry(val mode: DisplayMode, @Volatile var helperToken: Any?)
 
     private val entries = ConcurrentHashMap<Int, Entry>()
 
-    fun record(displayId: Int, owner: ShellOwner, helperToken: Any? = null) {
-        entries[displayId] = Entry(owner, if (owner == ShellOwner.Helper) helperToken else null)
+    /** The app made [displayId]. */
+    fun record(displayId: Int) {
+        entries[displayId] = Entry(DisplayMode.AppOwned, null)
+    }
+
+    /** [helper] made [displayId] as its own trusted screen (the fallback). */
+    fun recordHelperOwned(displayId: Int, helper: Any) {
+        entries[displayId] = Entry(DisplayMode.HelperOwned, helper)
     }
 
     fun forget(displayId: Int) {
@@ -153,13 +169,48 @@ class DisplayLedger {
 
     fun clear() = entries.clear()
 
-    fun ownerOf(displayId: Int): ShellOwner? = entries[displayId]?.owner
+    fun known(displayId: Int): Boolean = entries.containsKey(displayId)
 
     fun ids(): Set<Int> = entries.keys.toSet()
 
-    /** A helper-made display outlived the helper that made it (died, or a new helper process took over). */
-    fun orphaned(currentHelper: Any?): Boolean =
-        entries.values.any { it.owner == ShellOwner.Helper && it.helperToken !== currentHelper }
+    /** How [displayId] was made; null when this session did not record it. */
+    fun modeOf(displayId: Int): DisplayMode? = entries[displayId]?.mode
+
+    /** [helper] has taken the app owned [displayId] over. */
+    fun adopt(displayId: Int, helper: Any) {
+        entries[displayId]?.takeIf { it.mode == DisplayMode.AppOwned }?.helperToken = helper
+    }
+
+    /** The helper in hand is the one that holds [displayId] (took it over, or made it); false with no helper. */
+    fun adoptedBy(displayId: Int, currentHelper: Any?): Boolean =
+        currentHelper != null && entries[displayId]?.helperToken === currentHelper
+
+    /** App owned displays the helper in hand has not taken over: new helper, or the first one after a display was made. */
+    fun pending(currentHelper: Any?): List<Int> =
+        if (currentHelper == null) emptyList()
+        else entries.filterValues { it.mode == DisplayMode.AppOwned && it.helperToken !== currentHelper }.keys.sorted()
+}
+
+/**
+ * Which kind of screen the session wants made next. The app owned screen is the default. When a helper is up and opening
+ * an app on that screen was refused, the helper owned screen is the fallback ([fallBack]); it lasts while that helper
+ * does, and the first loss of a helper owned screen puts the wish back to app owned ([lost]).
+ */
+class ScreenWish {
+    @Volatile var mode: DisplayMode = DisplayMode.AppOwned
+        private set
+
+    /** The opening was refused on the app owned screen: true when the wish changed (a helper is up and it was not yet). */
+    fun fallBack(helperUp: Boolean): Boolean {
+        if (!helperUp || mode == DisplayMode.HelperOwned) return false
+        mode = DisplayMode.HelperOwned
+        return true
+    }
+
+    /** The helper owned screen could not be made, or was lost with its helper: back to the app's own. */
+    fun lost() {
+        mode = DisplayMode.AppOwned
+    }
 }
 
 /**

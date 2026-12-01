@@ -6,6 +6,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import java.security.MessageDigest
+import javax.crypto.Mac
+import javax.crypto.spec.SecretKeySpec
 import java.security.SecureRandom
 
 /**
@@ -18,7 +20,10 @@ object HelperHandoff {
     const val HELPER_CLASS = "com.wangzan101.mika.shell.HelperMain"
 
     // 助手 → Mika
-    const val KEY_NONCE = "nonce"
+    /** 对 (epoch, uid, pid) 的 HMAC 证明,见 [HandoffNonces.proof];密钥本身不过线。 */
+    const val KEY_PROOF = "proof"
+    /** 助手这一次提议的会话纪元。 */
+    const val KEY_EPOCH = "epoch"
     const val KEY_BINDER = "binder"
     const val KEY_UID = "uid"
     const val KEY_PID = "pid"
@@ -30,7 +35,9 @@ object HelperHandoff {
 
     // Mika → 助手
     const val KEY_ACCEPTED = "accepted"
-    const val KEY_NEXT = "next"
+    /** 双方这一次定下的纪元(收下时);要重新协商时是 Mika 要求的最小纪元。 */
+    const val KEY_AGREED_EPOCH = "agreedEpoch"
+    const val KEY_RENEGOTIATE = "renegotiate"
     const val KEY_TOKEN = "token"
     const val KEY_REASON = "reason"
 
@@ -155,7 +162,8 @@ object HelperHandoff {
         /** 助手跑的不是当前安装的这份 APK(Mika 更新过):让它退出,重新起一个。 */
         StaleApk,
         NoBinder,
-        BadNonce,
+        /** 证明和 Mika 手里任何一把有效的密钥都对不上(解除过配对、口令过期、不是 Mika 起的)。 */
+        BadProof,
         /** Binder 所在的进程不是来交接的那个。 */
         BinderElsewhere,
     }
@@ -174,13 +182,15 @@ object HelperHandoff {
 }
 
 /**
- * 持久化的几枚口令:[resume] 给正在跑的助手下次交接用,[launch] 给刚从 adbd 起的新助手用,
- * [launchAt] 是 [launch] 的签发时间(开机以来的毫秒数);[usb] 写在「用电脑启动」的脚本里,
- * [usbAt] 是它的签发时间(墙上时钟的毫秒数:脚本要跨过重启还能用)。
+ * Persisted pairing state. [session] is the key of the helper currently paired (promoted from the start key it was
+ * launched with; it never rotates while that helper lives), [sessionPid]/[epoch] the identity and the epoch of the
+ * last accepted attach. [launch] is the start key for a helper just launched from adbd ([launchAt] = ms since boot);
+ * [usb] the one written into the "start from a computer" script ([usbAt] = wall clock ms: it must outlive a reboot).
  */
 data class NonceSlots(
-    val resume: String? = null, val launch: String? = null, val launchAt: Long = 0,
+    val session: String? = null, val launch: String? = null, val launchAt: Long = 0,
     val usb: String? = null, val usbAt: Long = 0,
+    val sessionPid: Int = 0, val epoch: Long = 0,
 )
 
 interface NonceStore {
@@ -188,10 +198,34 @@ interface NonceStore {
     fun save(slots: NonceSlots)
 }
 
+/** What [HandoffNonces.verify] found. Nothing is stored until [HandoffNonces.commit]. */
+sealed interface Attach {
+    /** The proof is good; [epoch] is the epoch both sides will use, [key] the key that proved it. */
+    class Verified(val key: String, val epoch: Long, val pid: Int, val fromStartKey: Boolean) : Attach
+
+    /** The proof is good but the proposed epoch is behind this pairing: retry with at least [minEpoch]. Never fatal. */
+    class Renegotiate(val minEpoch: Long) : Attach
+
+    /** No valid key proves this attach. */
+    object Refused : Attach
+}
+
 /**
- * Mika 生成、一次有效的交接口令。任何一枚被用掉,几枚都作废,并换发一枚新的 [NonceSlots.resume] 给收下的助手;
- * 存下来是为了 Mika 进程被杀后,还活着的助手拿它重新交接时新进程认得。
- * [clock] 量启动口令的时效(开机以来),[wallClock] 量「用电脑启动」口令的时效。
+ * Mika's side of the helper pairing, by session epoch (build 57; before it a single-use nonce was handed back at every
+ * accept and a lost reply or a killed Mika left the helper holding a nonce Mika no longer knew: BadNonce).
+ *
+ * The strength of the check is unchanged: a helper proves it holds a key only Mika and the process Mika started know
+ * (the start key travels on the helper's stdin, never in the command line). What changed is that nothing rotates:
+ *  - the key never crosses the wire: the helper sends `HMAC(key, epoch|uid|pid)` ([proof]) bound to its own process,
+ *    so a captured proof is useless to any other process;
+ *  - the start keys (launch, usb) are single use: an accepted attach voids them, and the key that proved it becomes
+ *    the session key for the life of that helper;
+ *  - the epoch is the sync base. Each (re)connection the helper proposes `last agreed + 1` and Mika agrees to it,
+ *    unless it is behind this process' last epoch, which answers with [Attach.Renegotiate] (the helper retries once
+ *    with the minimum) instead of a rejection. A retry of the same epoch (the reply was lost, Mika was killed after
+ *    saving) is accepted: it is the same message from the same process. A helper with a new pid (an upgrade
+ *    successor, the same key) starts a new counter.
+ * [clock] measures the launch key's life (since boot), [wallClock] the usb key's.
  */
 class HandoffNonces(
     private val store: NonceStore,
@@ -204,7 +238,7 @@ class HandoffNonces(
 
     /**
      * 写进「用电脑启动」脚本的口令。手上那枚还新(剩下的时效超过一半)就接着用,免得电脑正在跑脚本时被换掉;
-     * 否则换发一枚。和别的口令一样用掉一次就作废(见 [accept])。
+     * 否则换发一枚。和启动口令一样用掉一次就作废(见 [commit])。
      */
     @Synchronized
     fun usbNonce(): String {
@@ -214,23 +248,32 @@ class HandoffNonces(
         return random().also { store.save(s.copy(usb = it, usbAt = wallClock())) }
     }
 
+    /** Pure check of an attach. The binder is not looked at before this passes. */
     @Synchronized
-    fun matches(nonce: String?): Boolean {
-        if (nonce == null) return false
+    fun verify(proof: String?, epoch: Long, uid: Int, pid: Int): Attach {
+        if (proof == null || epoch < 1) return Attach.Refused
         val s = store.load()
-        val age = clock() - s.launchAt
-        // 启动口令只在交接等待期内有效;没用上的过期作废
-        val launch = s.launch?.takeIf { age in 0..LAUNCH_TTL_MS }
-        // 脚本里的口令等的是用户插线跑命令,给得长一些;过期或时钟倒退都不认
+        val launch = s.launch?.takeIf { clock() - s.launchAt in 0..LAUNCH_TTL_MS }
         val usb = s.usb?.takeIf { wallClock() - s.usbAt in 0..USB_TTL_MS }
-        return same(nonce, s.resume) or same(nonce, launch) or same(nonce, usb)
+        // The session key first: a paired helper reconnecting is by far the common case.
+        val candidates = listOf(s.session to false, launch to true, usb to true)
+        for ((key, start) in candidates) {
+            if (key == null || !same(proof, proof(key, epoch, uid, pid))) continue
+            // Same process as the last accepted attach: its epoch only moves forward (equal = a retry).
+            if (!start && pid == s.sessionPid && epoch < s.epoch) return Attach.Renegotiate(s.epoch)
+            return Attach.Verified(key, epoch, pid, start)
+        }
+        return Attach.Refused
     }
 
-    /** 口令对就用掉它并返回换发的新口令,不对返回 null。 */
+    /**
+     * Records an attach that [verify] passed and whose binder checked out. The start keys are used up (all of them:
+     * one helper is paired at a time), the proving key becomes the session key, and the epoch and pid are saved
+     * before the reply goes out, so a Mika killed right after still agrees with the helper.
+     */
     @Synchronized
-    fun accept(nonce: String?): String? {
-        if (!matches(nonce)) return null
-        return random().also { store.save(NonceSlots(resume = it)) }
+    fun commit(v: Attach.Verified) {
+        store.save(NonceSlots(session = v.key, sessionPid = v.pid, epoch = v.epoch))
     }
 
     private val _resets = MutableStateFlow(0)
@@ -243,8 +286,8 @@ class HandoffNonces(
         _resets.value++
     }
 
-    private fun same(a: String, b: String?) =
-        b != null && MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
+    private fun same(a: String, b: String) =
+        MessageDigest.isEqual(a.toByteArray(Charsets.UTF_8), b.toByteArray(Charsets.UTF_8))
 
     companion object {
         /** 覆盖 App 开着流等交接、引擎再等一轮交接的总时长。 */
@@ -256,5 +299,12 @@ class HandoffNonces(
         const val USB_TTL_MS = 24 * 60 * 60_000L
         private val rng = SecureRandom()
         fun randomNonce(): String = ByteArray(32).also(rng::nextBytes).joinToString("") { "%02x".format(it) }
+
+        /** The proof a helper sends: HMAC-SHA256 of `epoch|uid|pid` under [key], lowercase hex. */
+        fun proof(key: String, epoch: Long, uid: Int, pid: Int): String {
+            val mac = Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(key.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            return mac.doFinal("mika-attach|$epoch|$uid|$pid".toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+        }
     }
 }
