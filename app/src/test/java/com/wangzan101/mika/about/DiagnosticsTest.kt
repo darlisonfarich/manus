@@ -129,6 +129,17 @@ class DiagnosticsTest {
         assertTrue(rejected, rejected.contains("helper handoff rejection: StaleApk"))
     }
 
+    /** 由 App 自己读 shell 包的 INTERNAL_SYSTEM_WINDOW:三种命名结果,读不到就是 unknown。 */
+    @Test
+    fun shellWindowPermissionIsNamedInTheDiagnostics() {
+        val snap = snapshot()
+        assertTrue(Diagnostics.render(snap).contains("shell_internal_system_window: unknown"))
+        for (state in listOf("granted", "missing", "unknown")) {
+            val t = Diagnostics.render(snap.copy(phone = snap.phone.copy(shellInternalSystemWindow = state)))
+            assertTrue(t, t.contains("shell_internal_system_window: $state"))
+        }
+    }
+
     /** 扫过本机、用户填过端口:只写个数和有没有填,不写端口号。 */
     @Test
     fun connectServiceShowsScanAndManualWithoutPortNumbers() {

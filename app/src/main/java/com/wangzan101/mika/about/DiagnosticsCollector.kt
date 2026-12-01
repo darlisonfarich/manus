@@ -87,6 +87,7 @@ object DiagnosticsCollector {
                 appsAfterTask = com.wangzan101.mika.task.AppsAfterTaskEnd.lastLine,
                 helperLaunchStage = phone.shellManager.lastHelperLaunchStage,
                 helperHandoffRejection = phone.hub.lastHandoffRejection,
+                shellInternalSystemWindow = com.wangzan101.mika.cap.phone.setup.ShellPermissionProbe.read(app.packageManager),
             ),
             recovery = DiagnosticsSnapshot.Recovery(
                 consent = phone.recoverySettings.consent.value,

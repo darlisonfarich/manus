@@ -134,6 +134,17 @@ class AndroidScreen(
      */
     private val awaitApp: suspend (packageName: String, user: Int?, timeoutMs: Long, free: suspend () -> Boolean) -> AppWait =
         { _, _, _, _ -> AppWait.Unsupported },
+    /**
+     * Opening an app on the app's own screen was refused by the system (embedding / trust): asks the session to use the
+     * helper's own trusted screen from now on, and says whether it will (a helper is up and it was not already doing so).
+     * The screen is then rebuilt (`display_mode_changed`) and the opening tried once more on it.
+     */
+    private val launchRefused: () -> Boolean = { false },
+    /**
+     * Whether text may go in through keys and the clipboard (the helper's route, `completas`). Without it only
+     * ACTION_SET_TEXT through accessibility is used: a screen the app made is not trusted and gets no keyboard.
+     */
+    private val entryByKeys: () -> Boolean = { true },
 ) : ScreenPort {
     /** 屏还没建时为 -1;只在确认屏已建好之后用。 */
     private val displayId get() = display.current?.displayId ?: -1
@@ -659,7 +670,9 @@ class AndroidScreen(
         }
         val web = inWebView(field)
         // 网页编辑区要粘贴才收得到输入;密码框不经剪贴板
-        var pasteUnavailable = web && field.isPassword
+        // Without the helper's keys (a screen the app made gets no keyboard) a web field takes SET_TEXT only.
+        val byKeys = entryByKeys()
+        var pasteUnavailable = web && (field.isPassword || !byKeys)
         var inputUncertain = false
         val placeholder = ScreenReader.placeholderOf(field)
         fun writeByInput(value: String): Boolean = when (val r = inputText(field, value)) {
@@ -687,7 +700,7 @@ class AndroidScreen(
                 return writeByInput(text)
             }
             override fun retry(text: String): Boolean {
-                if (web || pasteUnavailable) return write(text)
+                if (web || pasteUnavailable || !byKeys) return write(text)
                 // 原生框第一次 SET_TEXT 没落地时,第二次改走选择加粘贴,让编辑器收到真实输入。
                 return writeByInput(text)
             }
@@ -1104,7 +1117,7 @@ class AndroidScreen(
         }
         // 打开前最上面的窗口:之后冒出来的才可能是这次打开引起的选择框(上次没选、又打开一次时还是同一个选择框)
         val before = if (hasDisplay) topWindowPackage().takeIf { it != chooserPackage } else null
-        val id = display.get().displayId
+        var id = display.get().displayId
         // 画面新鲜度从这次启动开始算:之后的截图、认字只认这之后到的帧(见 FrameFreshness)
         val startedAt = System.nanoTime()
         beforeOpen(packageName, user)
@@ -1114,6 +1127,13 @@ class AndroidScreen(
             else -> shell.startApp(id, packageName)
         }
         var code = launch()
+        // Refused on the app's own screen: the fallback is the helper's trusted screen (named in the diagnostics as
+        // display_mode=helper_owned), one more try there. Nothing else is retried this way.
+        if (code == ShellService.START_ERROR && launchRefused()) {
+            display.check()
+            id = display.get().displayId
+            code = launch()
+        }
         val retryUntil = SystemClock.uptimeMillis() + IN_USE_RETRY_MS
         while (code == ShellService.START_IN_USE_ON_MAIN && SystemClock.uptimeMillis() < retryUntil) {
             delay(IN_USE_POLL_MS)

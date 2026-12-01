@@ -284,4 +284,34 @@ class GadgetPhoneActionsTest {
         val launchErr = GadgetPhoneActions.result("phone.open_app", launch) as CommandResult.Err
         assertTrue(GadgetPhoneActions.failureLine("phone.open_app", launchErr, launch).contains("stage=launch"))
     }
+
+    @Test fun failureLineCarriesTheBuild57HandsFacts() {
+        val raw = json("""{"ok":false,"error":"launch_failed","cause":"helper_absent","stage":"helper","shell":"in_app","hands":"parciais","need":"trusted_display","display_mode":"app_owned","message":"Opening a new app needs the helper."}""")
+        val err = GadgetPhoneActions.result("phone.open_app", raw) as CommandResult.Err
+        val line = GadgetPhoneActions.failureLine("phone.open_app", err, raw)
+        assertTrue(line, line.contains("cause=helper_absent"))
+        assertTrue(line, line.contains("stage=helper"))
+        assertTrue(line, line.contains("hands=parciais"))
+        assertTrue(line, line.contains("need=trusted_display"))
+        assertTrue(line, line.contains("display_mode=app_owned"))
+    }
+
+    @Test fun failureLineNamesTheFallbackScreenWhenTheAppScreenRefusedTheOpening() {
+        val raw = json("""{"ok":false,"error":"app_not_in_front","stage":"arrive","shell":"routed","hands":"completas","display_mode":"helper_owned"}""")
+        val err = GadgetPhoneActions.result("phone.open_app", raw) as CommandResult.Err
+        val line = GadgetPhoneActions.failureLine("phone.open_app", err, raw)
+        assertTrue(line, line.contains("hands=completas"))
+        assertTrue(line, line.contains("display_mode=helper_owned"))
+    }
+
+    @Test fun failureLineDropsFactsOutsideTheVocabulary() {
+        val raw = json("""{"ok":false,"error":"launch_failed","hands":"Parciais: com.secret.App/.Main","need":"has spaces","display_mode":"x y","cause":"Bad Cause"}""")
+        val err = GadgetPhoneActions.result("phone.open_app", raw) as CommandResult.Err
+        val line = GadgetPhoneActions.failureLine("phone.open_app", err, raw)
+        assertFalse(line, line.contains("secret"))
+        assertFalse(line, line.contains("hands="))
+        assertFalse(line, line.contains("need="))
+        assertFalse(line, line.contains("display_mode="))
+        assertFalse(line, line.contains("cause="))
+    }
 }

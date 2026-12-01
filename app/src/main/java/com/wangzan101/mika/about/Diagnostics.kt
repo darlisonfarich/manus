@@ -71,6 +71,8 @@ data class DiagnosticsSnapshot(
         val helperLaunchStage: String? = null,
         /** 最近一次 Binder 交接拒绝的固定枚举;没有被拒过为 null。 */
         val helperHandoffRejection: String? = null,
+        /** `granted`, `missing` or `unknown`: the shell package's INTERNAL_SYSTEM_WINDOW, read by the app (build 57). */
+        val shellInternalSystemWindow: String = "unknown",
     )
 
     data class Recovery(
@@ -207,6 +209,10 @@ object Diagnostics {
         if (i.developerSettingsMissing) line("developer options page", "missing")
         if (i.wirelessMissing) line("wireless debugging setting", "missing")
         line("USB debugging", onOff(i.usbDebugging))
+        // Named and shown before the helper needs to rise: an update can reset the developer options. Only a warning.
+        line("debugging warning", com.wangzan101.mika.core.shell.DebuggingWarning.line(
+            com.wangzan101.mika.core.shell.DebuggingWarning.state(i.usbDebugging, i.developerOptions),
+        ))
         line("wireless debugging", p.wirelessDebuggingSetting?.let(::onOff) ?: "unreadable")
         line("accessibility", when (p.accessibility) {
             AccessibilityState.On -> "on (bound)"
@@ -234,6 +240,8 @@ object Diagnostics {
         line("last error", p.lastError?.takeIf { it.isNotBlank() }?.take(MAX_ERROR) ?: "none")
         line("helper launch stage", p.helperLaunchStage ?: "not tried in this session")
         line("helper handoff rejection", p.helperHandoffRejection ?: "none")
+        // Read from the package list by the app itself: the on-device proof of the trusted-screen hypothesis needs no cable.
+        line("shell_internal_system_window", p.shellInternalSystemWindow)
         line("adb key status", p.adbKey ?: "unknown")
         line("app copies", p.appCopies ?: "unknown")
         p.appsAfterTask?.let { line("apps after task", it) }

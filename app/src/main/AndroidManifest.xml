@@ -83,6 +83,8 @@
 
     <!-- list_apps 列出可启动的 App;解析系统权限框所在的包,用于判断「被切走」 -->
     <queries>
+        <!-- 只读:看 shell 包有没有 INTERNAL_SYSTEM_WINDOW,结果写进诊断(build 57) -->
+        <package android:name="com.android.shell" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

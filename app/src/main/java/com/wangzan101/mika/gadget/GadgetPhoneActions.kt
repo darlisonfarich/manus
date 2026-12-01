@@ -111,7 +111,7 @@ internal object GadgetPhoneActions {
      * cause, which the wire detail may have folded away (`launch_timeout_unknown` + `start_app_timeout` leave as the
      * bare `reconcile_request_id`), the stage the failure stopped at (create/launch/arrive/session — the host's own
      * field when it sent one, derived from the raw reason otherwise), the shell facts the host attached (which shell
-     * served, the display refusal kind, the ladder rung and flag set tried, the launch send and its fallback), and,
+     * served, the display refusal kind, the ladder rung and flag set tried, the hands state and what an opening needs when the helper is absent), and,
      * for an open that did not reach the front, what was in front and whether the background-launch token was
      * present. Fixed vocabulary only: every value is a plain code, a number or a package name, never screen content.
      */
@@ -145,8 +145,9 @@ internal object GadgetPhoneActions {
             word("kind")?.let { append(" kind=").append(it) }
             word("rung")?.let { append(" rung=").append(it) }
             num("set")?.let { append(" set=").append(it) }
-            word("send")?.let { append(" send=").append(it) }
-            word("fallback")?.let { append(" fallback=").append(it) }
+            word("hands")?.let { append(" hands=").append(it) }
+            word("display_mode")?.let { append(" display_mode=").append(it) }
+            word("need")?.let { append(" need=").append(it) }
             if ("Nothing came to the foreground" in message) append(" front=none")
             else if (front != null) append(" front=").append(front)
             if (BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN in message) append(" bal=1")

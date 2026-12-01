@@ -8,18 +8,30 @@ import android.os.RemoteException
 import android.util.Log
 import android.view.Surface
 import com.wangzan101.mika.gadget.GadgetLink
+import com.wangzan101.mika.core.shell.DisplayHealth
 import com.wangzan101.mika.core.shell.DisplayLedger
+import com.wangzan101.mika.core.shell.DisplayMode
+import com.wangzan101.mika.core.shell.Hands
 import com.wangzan101.mika.core.shell.HelperlessRouting
+import com.wangzan101.mika.core.shell.OpenGate
+import com.wangzan101.mika.core.shell.ScreenWish
 import com.wangzan101.mika.core.shell.ShellOwner
 import com.wangzan101.mika.shell.IMikaShell
 
 /**
- * The one shell a gadget session talks to. The helper is an accelerator, not a requirement: while it is alive every
- * call goes through it exactly as before (trusted virtual display, real key injection); when it is not, the same
- * calls are answered by [inApp] with the app's own APIs. Who answers is decided by [HelperlessRouting].
+ * The one shell a gadget session talks to. The APP makes and owns the virtual screen (build 57), and apps are opened ON
+ * that screen: the helper (shell uid) is an accelerator that, once it has taken the screen over, launches apps on it and
+ * injects input. If opening an app on the app's screen is refused (embedding / trust), [fallBackToHelperScreen] makes the
+ * next screen the helper's own trusted one instead, and [displayMode] says which of the two is in use (`app_owned` or
+ * `helper_owned`) so a try on a device reads without ambiguity. That fallback screen dies with its helper.
  *
- * A display belongs to whoever created it. If the helper that made a display dies, [isCurrent] turns false so the
- * session is rebuilt (on an app-owned display) instead of talking to a screen that no longer exists.
+ *  - helper up and screen taken over: every call goes through the helper (`completas`).
+ *  - no helper, or one not yet re-attached: the app answers with its own routes (`parciais`): tap, read and capture on
+ *    the screen's id through accessibility, the app's own capture; opening a NEW app is refused at once (see [OpenGate]).
+ *  - the screen itself is gone: `ausentes`, and the session builds a new one (the light path).
+ *
+ * The screen survives the helper's death, so nothing is orphaned; when a helper comes back (a new connection) [reattach]
+ * hands the same screen to it, with nobody doing anything and nothing being stopped.
  */
 class RoutedShell(
     private val helper: () -> IMikaShell?,
@@ -28,9 +40,7 @@ class RoutedShell(
     private val note: (String) -> Unit = { GadgetLink.log(it) },
 ) : IMikaShell.Stub() {
     private val ledger = DisplayLedger()
-
-    /** False once a display made by the helper outlived that helper (it died or a new process took over). */
-    fun isCurrent(): Boolean = !ledger.orphaned(helper())
+    private val wish = ScreenWish()
 
     /** True while the helper answers calls (the optional accelerator is up). */
     fun helperUp(): Boolean = helper() != null
@@ -38,8 +48,83 @@ class RoutedShell(
     /** BACK can reach the agent display without the helper right now (see [InAppShell.canGoBack]). */
     fun canGoBackWithoutHelper(displayId: Int): Boolean = inApp.canGoBack(displayId)
 
-    /** Who answers calls on [displayId] right now: its creator, or the app when that creator (the helper) is gone. */
-    fun ownerOf(displayId: Int): ShellOwner = HelperlessRouting.displayOwner(ledger, displayId, helper() != null)
+    /** Who answers calls on [displayId] right now: the helper once it took the screen over, else the app. */
+    fun ownerOf(displayId: Int): ShellOwner = HelperlessRouting.displayOwner(ledger, displayId, helper())
+
+    /**
+     * How much of the hands the link has on [displayId] (`completas`, `parciais`, `ausentes`). With a helper in hand
+     * that has not taken the screen over, this first tries to hand it over, so the answer is the real one.
+     */
+    fun hands(displayId: Int): Hands {
+        reattach()
+        val h = helper()
+        return Hands.of(helperUp = h != null, adopted = ledger.adoptedBy(displayId, h), screenAlive = displayHealth(displayId) == null)
+    }
+
+    /** How [displayId] was made (`app_owned` / `helper_owned`), as the word the diagnostics show; null when unknown. */
+    fun displayMode(displayId: Int): String? = ledger.modeOf(displayId)?.word
+
+    /**
+     * Opening an app on the app's screen was refused and a helper is up: from now on the screen is the helper's own
+     * trusted one (the next screen made, see [displayHealth]'s `display_mode_changed`). True when the choice changed; the
+     * change is written to the link log by name, never silently. False when there is no helper to fall back to, or the
+     * helper's screen is already the one in use.
+     */
+    fun fallBackToHelperScreen(): Boolean {
+        if (!wish.fallBack(helperUp())) return false
+        note("shell: display_mode helper_owned cause=launch_refused")
+        return true
+    }
+
+    /** Why an opening of a new app cannot go ahead on [displayId] now (see [OpenGate]); null when it can. */
+    fun openRefusal(displayId: Int): String? {
+        reattach()
+        val h = helper()
+        return OpenGate.refusal(helperUp = h != null, adopted = ledger.adoptedBy(displayId, h))
+    }
+
+    /**
+     * Reconnects the hands: the helper in hand takes over every screen of this session it does not hold yet. Called when
+     * a screen is made, on every maintenance pass and before any call on a screen, so a helper that returns (a new
+     * connection) is attached by itself within a pass, with no one in the loop. A screen the helper refuses stays the
+     * app's; it is tried again on the next pass. Returns how many screens it took over this time.
+     */
+    fun reattach(): Int {
+        val h = helper() ?: return 0
+        var taken = 0
+        for (id in ledger.pending(h)) {
+            if (!inApp.holds(id)) continue
+            val ok = try { h.adoptDisplay(id) } catch (e: RemoteException) { false }
+            if (ok) {
+                ledger.adopt(id, h)
+                taken++
+            } else {
+                note("shell: helper_adopt_refused")
+            }
+        }
+        if (taken > 0) note("shell: helper took over the screen")
+        return taken
+    }
+
+    /**
+     * Null while [displayId] can still be used; otherwise one fixed word for why it cannot (`display_not_owned`,
+     * `display_gone`, `display_unknown`). The session replaces such a display by itself.
+     */
+    fun displayHealth(displayId: Int): String? {
+        val mode = ledger.modeOf(displayId)
+        val held = when (mode) {
+            DisplayMode.HelperOwned -> ledger.adoptedBy(displayId, helper())
+            else -> inApp.holds(displayId)
+        }
+        // The helper's own screen died with its helper: the next one is the app's again.
+        if (mode == DisplayMode.HelperOwned && !held) wish.lost()
+        val wanted = if (helperUp()) wish.mode else DisplayMode.AppOwned
+        return DisplayHealth.verdict(
+            recorded = ledger.known(displayId), mode = mode, held = held, wanted = wanted,
+            // Only the app's own screens are visible to the app's display manager.
+            systemKnows = if (mode == DisplayMode.AppOwned) inApp.listed(displayId) else null,
+        )
+    }
 
     /** Why the last display creation was refused, as a fixed word, for the `unavailable` answer. */
     fun createRefusal(): String = inApp.lastCreateRefusal ?: "display_create_failed"
@@ -47,10 +132,7 @@ class RoutedShell(
     /** The app-owned creation's diagnostic fields (`kind`, `rung`, `set`), for the host's failure fields. */
     fun createDiagnostics(): Map<String, String> = inApp.createDiagnostics()
 
-    /** The app-owned launch's diagnostic fields (`send`, `fallback`), for the host's failure fields. */
-    fun launchDiagnostics(): Map<String, String> = inApp.launchDiagnostics()
-
-    /** Releases only the displays this app created. The helper's are its own, and the helper is shared with tasks. */
+    /** Releases the displays this app created (all of this session's screens). */
     fun releaseOwn() = inApp.releaseAll()
 
     /**
@@ -71,41 +153,56 @@ class RoutedShell(
 
     private fun on(displayId: Int): IMikaShell {
         val h = helper()
-        return when (HelperlessRouting.displayOwner(ledger, displayId, h != null)) {
-            ShellOwner.Helper -> h ?: inApp
+        // A helper that came back and has not taken this screen yet gets it now, before the call is routed.
+        if (h != null && !ledger.adoptedBy(displayId, h)) reattach()
+        return when (HelperlessRouting.displayOwner(ledger, displayId, helper())) {
+            ShellOwner.Helper -> helper() ?: inApp
             ShellOwner.InApp -> inApp
         }
     }
 
     // ---- display lifecycle ----
 
+    /**
+     * The app makes the screen (`app_owned`); the helper, if it is up, takes it over right away, and if not, when it comes.
+     * After a refused opening the wish is the helper's own screen (`helper_owned`); if the helper cannot make it, the wish
+     * goes back to the app's and the app's screen is made instead.
+     */
     override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
         val h = helper()
-        if (h != null && HelperlessRouting.newDisplayOwner(helperUp = true) == ShellOwner.Helper) {
-            val id = runCatching { h.createDisplay(surface, width, height, dpi) }.getOrDefault(-1)
+        if (h != null && wish.mode == DisplayMode.HelperOwned) {
+            val id = try { h.createDisplay(surface, width, height, dpi) } catch (e: RemoteException) { -1 }
             if (id >= 0) {
-                ledger.record(id, ShellOwner.Helper, h)
+                ledger.recordHelperOwned(id, h)
+                note("shell: display_mode helper_owned")
                 return id
             }
-            Log.w(TAG, "helper could not create the display; using the app's own")
-            note("shell: helper_display_failed, using_app_display")
+            wish.lost()
+            note("shell: display_mode app_owned cause=helper_display_refused")
         }
         val id = inApp.createDisplay(surface, width, height, dpi)
-        if (id >= 0) ledger.record(id, ShellOwner.InApp)
-        else note(
+        if (id >= 0) {
+            ledger.record(id)
+            reattach()
+        } else note(
             "shell: app_display_refused ${inApp.lastCreateRefusal ?: "unknown"}" +
                 inApp.createDiagnostics().entries.joinToString("") { " ${it.key}=${it.value}" },
         )
         return id
     }
 
+    override fun adoptDisplay(displayId: Int): Boolean = false
+
     override fun releaseDisplay(displayId: Int) {
-        runCatching { on(displayId).releaseDisplay(displayId) }
+        // A screen the app made is the app's to release (the helper only forgets it); a helper owned one is the helper's.
+        if (ledger.adoptedBy(displayId, helper())) runCatching { helper()?.releaseDisplay(displayId) }
+        if (ledger.modeOf(displayId) != DisplayMode.HelperOwned) runCatching { inApp.releaseDisplay(displayId) }
         ledger.forget(displayId)
     }
 
     override fun finishDisplay(displayId: Int, keep: Array<String>?, close: Array<String>?): Bundle? {
         val result = runCatching { on(displayId).finishDisplay(displayId, keep, close) }.getOrNull()
+        if (ledger.modeOf(displayId) != DisplayMode.HelperOwned) runCatching { inApp.releaseDisplay(displayId) }
         ledger.forget(displayId)
         return result
     }

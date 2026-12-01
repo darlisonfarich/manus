@@ -130,6 +130,11 @@ interface IMikaShell {
     // system would only bring that task forward there. 0=started, 2=no launchable entry, 3=error, 7=open on a Mika display.
     int startAppOnMain(String packageName) = 53;
 
+    // 第 57 版:虚拟屏由 App 自己建、自己持有。App 把这块屏交给助手:此后助手可以往上面启动 App、注入输入。
+    // 只收虚拟屏(从不收主屏)且创建者就是 Mika 自己的 uid 的屏,别的返回 false;屏随 App 放,助手这边只是「不再动手」,
+    // 助手进程死了屏不受影响,新的助手来了再交一次
+    boolean adoptDisplay(int displayId) = 54;
+
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
 }

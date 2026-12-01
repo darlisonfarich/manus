@@ -20,7 +20,11 @@ import com.wangzan101.mika.cap.phone.shell.RoutedShell
 import com.wangzan101.mika.cap.phone.shell.ShellService
 import com.wangzan101.mika.cap.phone.shell.VirtualWindowProtection
 import com.wangzan101.mika.core.action.ActionExecutor
+import com.wangzan101.mika.cap.phone.setup.DeveloperSettings
+import com.wangzan101.mika.core.shell.DebuggingWarning
+import com.wangzan101.mika.core.shell.Hands
 import com.wangzan101.mika.core.shell.HelperlessRouting
+import com.wangzan101.mika.core.shell.OpenGate
 import com.wangzan101.mika.core.shell.PhoneState
 import com.wangzan101.mika.core.shell.SessionReadiness
 import com.wangzan101.mika.core.shell.ShellOwner
@@ -48,6 +52,7 @@ import com.wangzan101.mika.core.uistate.bindPhoneTarget
 import com.wangzan101.mika.core.uistate.ScreenJson
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
+import com.wangzan101.mika.gadget.GadgetLink
 import com.wangzan101.mika.gadget.GadgetPhoneAccess
 import com.wangzan101.mika.settings.McpSettings
 import com.wangzan101.mika.task.GerIntentAttempt
@@ -117,6 +122,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val captureVirtualPng: suspend () -> VirtualScreenshot,
         val releaseBinding: () -> Unit,
         @Volatile var lastUsed: Long,
+        /** The last hands state written to the link log (see noteHands). */
+        @Volatile var lastHands: String? = null,
+        /** The last debugging warning state written to the link log (see noteDebugging). */
+        @Volatile var lastDebugging: String? = null,
     ) {
         val readScope = UUID.randomUUID().toString()
         var passiveTarget: PassiveTarget? = null
@@ -239,6 +248,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             val now = System.currentTimeMillis()
             val session = sessions[link.owner] ?: create(link.owner, now, link).also { sessions[link.owner] = it }
             session.lastUsed = now
+            replaceDeadDisplay(session)
+            // Reconnect the hands: a helper that came back takes the existing screen over, with nobody doing anything.
+            noteHands(session, session.shell.reattach())
             gadgetSession(link) != null
         } finally {
             if (!sessions.containsKey(link.owner)) {
@@ -734,7 +746,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             val scheduler = app.resources
             val sessionOwner = directOwner(owner)
             fun claimKey(pkg: String, user: Int?) = if (user == null) pkg else "$pkg@$user"
-            val display = LazyAgentDisplay(metrics.widthPixels, metrics.heightPixels) {
+            // A display that died under the session (its helper is gone, the system dropped it, the shell no longer
+            // holds it) is dropped and rebuilt on the next opening, instead of leaving the session stuck on it.
+            val display = LazyAgentDisplay(
+                metrics.widthPixels, metrics.heightPixels,
+                unhealthy = { shell.displayHealth(it.displayId) },
+                dispose = { runCatching { it.release() } },
+            ) {
                 AgentDisplay(shell, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
                     context.getSystemService(DisplayManager::class.java))
             }
@@ -757,6 +775,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                             scheduler.appFree(claimKey(pkg, user), sessionOwner, scheduler.ger::isActiveOwner, { true })
                     },
                     appAccess = app.appAccess,
+                    // Refused on the app's own screen: the helper's trusted screen is the fallback (display_mode in the log).
+                    launchRefused = { shell.fallBackToHelperScreen() },
+                    // Keys and the clipboard are the helper's route; without it text goes in by ACTION_SET_TEXT only.
+                    entryByKeys = { display.current?.displayId?.let { id -> shell.hands(id) == Hands.Complete } ?: shell.helperUp() },
                 ).also { physical = it }
             }
             val safe = AppAccessScreenPort(lazy, app.appAccess,
@@ -793,14 +815,79 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 safe.checkAppAccess()
                 result
             }
-            return Session(owner, shell, link, { shell.isCurrent() && ScreenAccessibility.instance.value === a11y }, { physical }, display, safe, tools, executor, captureVirtualPng, services.sharedShell::release, now)
+            return Session(owner, shell, link, { ScreenAccessibility.instance.value === a11y }, { physical }, display, safe, tools, executor, captureVirtualPng, services.sharedShell::release, now)
         } catch (e: Exception) {
             services.sharedShell.release()
             throw e
         }
     }
 
-    private suspend fun sensitive(s: Session): Boolean = DirectPhoneReads.sensitive(s.screen)
+    /**
+     * Drops the session's virtual display when it is dead (see [LazyAgentDisplay.check]) and says so in the link log.
+     * A screen nobody owns reads as an "unknown" window verdict, which used to turn every command into `needs_user`
+     * until the session was torn down by hand; now the next opening builds a new one.
+     */
+    private fun replaceDeadDisplay(s: Session) {
+        val cause = s.display.check() ?: return
+        runCatching { GadgetLink.log("link: virtual screen replaced cause=$cause") }
+    }
+
+    /** The hands the session has on its screen: `completas`, `parciais`, or `ausentes` when there is no screen standing. */
+    private fun handsOf(s: Session): Hands {
+        val id = s.display.current?.displayId ?: return Hands.Absent
+        return s.shell.hands(id)
+    }
+
+    /**
+     * Writes the hands state to the link log when it changes (and when the helper took the screen over just now), with
+     * the screen's `display_mode` (`app_owned` / `helper_owned`) so a try on a device reads without ambiguity, and the
+     * debugging warning when USB debugging is off (the helper could not rise again; only the person can switch it on).
+     */
+    private fun noteHands(s: Session, reattached: Int) {
+        noteDebugging(s)
+        val hands = handsOf(s).word
+        val mode = s.display.current?.displayId?.let { s.shell.displayMode(it) }
+        val now = if (mode == null) hands else "$hands display_mode=$mode"
+        if (now == s.lastHands && reattached == 0) return
+        s.lastHands = now
+        runCatching { GadgetLink.log("link: hands $now" + if (reattached > 0) " reattached=$reattached" else "") }
+    }
+
+    /** Logs the debugging warning state once per change; read from the settings, before the helper needs to rise. */
+    private fun noteDebugging(s: Session) {
+        val state = DebuggingWarning.state(
+            usbDebugging = runCatching { DeveloperSettings.usbDebugging(context.contentResolver) }.getOrNull(),
+            developerOptions = runCatching { DeveloperSettings.developerOptions(context.contentResolver) }.getOrNull(),
+        )
+        if (state == s.lastDebugging) return
+        s.lastDebugging = state
+        runCatching { GadgetLink.log("link: debugging ${DebuggingWarning.line(state)}") }
+    }
+
+    /**
+     * An opening on the agent screen needs the helper (the screen is not a trusted display, and Android only starts another
+     * app's activity on such a screen with the helper's permissions). Without it the answer is immediate and by name:
+     * `phone_unavailable` with cause `helper_absent` (or `display_not_adopted` while a returning helper is being
+     * re-attached), `stage=helper`, `hands`, and `need=trusted_display`; tap, read and capture on apps already open keep
+     * working. Nothing has been journaled yet, so the request id stays usable. Null when the opening can go ahead.
+     */
+    private fun openRefusal(s: Session): JsonObject? {
+        val id = s.display.current?.displayId
+        if (id == null && !s.shell.helperUp()) return refusalOf(Hands.Absent, OpenGate.HELPER_ABSENT)
+        if (id == null) return null
+        val refusal = s.shell.openRefusal(id) ?: return null
+        return refusalOf(s.shell.hands(id), refusal, s.shell.displayMode(id))
+    }
+
+    private fun refusalOf(hands: Hands, refusal: String, mode: String? = null): JsonObject = buildJsonObject {
+        put("ok", false); put("error", "phone_unavailable"); put("executed", false)
+        for ((key, value) in OpenGate.fields(hands, refusal, mode)) put(key, value)
+    }
+
+    private suspend fun sensitive(s: Session): Boolean {
+        replaceDeadDisplay(s)
+        return DirectPhoneReads.sensitive(s.screen)
+    }
 
     private suspend fun screenshot(s: Session): JsonObject {
         if (sensitive(s)) return fail("needs_user")
@@ -989,9 +1076,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // The display is made BEFORE the journal marker for an opening on it: if the system refuses to create it, the
         // caller gets `unavailable` naming that, and the request_id stays usable (nothing has been committed).
         if (external == "phone_launch_app" && launchTarget == DirectPhoneMainLaunch.Target.Virtual) {
+            // No helper: refuse now and by name, before anything is built or journaled (see [openRefusal]).
+            if (s.display.current == null) openRefusal(s)?.let { return GerIntentAttempt.Done(it) }
             try { s.display.get() }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { return GerIntentAttempt.Done(displayCreateFailure(s)) }
+            openRefusal(s)?.let { return GerIntentAttempt.Done(it) }
         }
         // GER PR-6: a presented chat approval token is gate input, not an
         // action argument — strip it (and request_id) from what executes and
@@ -1156,9 +1246,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     }
 
     /**
-     * Names the stage of a failed opening on an app-owned virtual display and attaches the shell's
-     * launch facts (`send`, `fallback`), so the diagnostic line can tell a refused send from a start
-     * that silently never arrived. Helper-owned displays and successful openings pass through as-is.
+     * Names the stage of a failed opening on the agent screen (the helper launched it, so the shell is `helper` and the hands
+     * are `completas`): `launch` when the start was refused, `arrive` when it never reached the screen.
      */
     private fun withLaunchDiagnostics(
         s: Session,
@@ -1172,12 +1261,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             "app_not_in_front" -> "arrive"
             else -> return value
         }
-        val display = s.display.current ?: return value
-        if (s.shell.ownerOf(display.displayId) != ShellOwner.InApp) return value
         return JsonObject(value + buildMap<String, JsonElement> {
             put("stage", JsonPrimitive(stage))
-            put("shell", JsonPrimitive("in_app"))
-            for ((key, field) in s.shell.launchDiagnostics()) put(key, JsonPrimitive(field))
+            put("shell", JsonPrimitive("helper"))
+            put("hands", JsonPrimitive(handsOf(s).word))
+            s.display.current?.displayId?.let { s.shell.displayMode(it) }?.let { put("display_mode", JsonPrimitive(it)) }
         })
     }
 

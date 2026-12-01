@@ -1,7 +1,6 @@
 package com.wangzan101.mika.cap.phone.shell
 
 import android.accessibilityservice.AccessibilityService
-import android.app.ActivityOptions
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -61,14 +60,6 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
     @Volatile var lastCreateReport: CreateReport? = null
         private set
 
-    /** Fixed word for the last [launch] send on an app-owned display: `ok` or a [RefusalWord]. */
-    @Volatile var lastLaunchSend: String? = null
-        private set
-
-    /** The direct-start fallback of the last [launch]: `none` (not tried), `ok` or a [RefusalWord]. */
-    @Volatile var lastLaunchFallback: String = "none"
-        private set
-
     /** The create facts as diagnostic fields (`kind`, `rung`, `set`), fixed vocabulary only. */
     fun createDiagnostics(): Map<String, String> = buildMap {
         val report = lastCreateReport ?: return@buildMap
@@ -77,12 +68,25 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
         if (report.lastAttempt > 0) put("set", report.lastAttempt.toString())
     }
 
-    /** The launch facts as diagnostic fields (`send`, `fallback`); empty before any launch ran. */
-    fun launchDiagnostics(): Map<String, String> = buildMap {
-        val send = lastLaunchSend ?: return@buildMap
-        put("send", send)
-        put("fallback", lastLaunchFallback)
+    /** The app made [displayId] and still holds it. */
+    fun holds(displayId: Int): Boolean = own(displayId)
+
+    /**
+     * Whether the display manager still lists a display this shell holds (`null` = could not ask). A screen the system
+     * dropped (the user's own display reset, a vendor policy) is still in [displays] until released, so the session asks.
+     * One "not listed" answer is not enough to call it gone: the list can lag right after creation or a configuration
+     * change, so the verdict needs two in a row (see [misses]).
+     */
+    fun listed(displayId: Int): Boolean? {
+        val manager = context.getSystemService(DisplayManager::class.java) ?: return null
+        val present = runCatching { manager.displays.any { it.displayId == displayId } }.getOrNull() ?: return null
+        val gone = synchronized(misses) {
+            if (present) { misses.remove(displayId); false } else (misses.merge(displayId, 1, Int::plus) ?: 1) >= 2
+        }
+        return if (gone) false else true
     }
+
+    private val misses = HashMap<Int, Int>()
 
     override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
         lastCreateRefusal = null
@@ -129,6 +133,9 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
         return win?.displayId ?: -1
     }
 
+    /** The app keeps its own screens; only the helper takes screens over. */
+    override fun adoptDisplay(displayId: Int): Boolean = false
+
     override fun releaseDisplay(displayId: Int) {
         val vd = synchronized(displays) { displays.remove(displayId) } ?: return
         runCatching { vd.release() }
@@ -167,60 +174,15 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
         else -> startApp(displayId, packageName)
     }
 
-    private fun launch(displayId: Int, packageName: String, cold: Boolean): Int {
-        if (!own(displayId)) return ShellService.START_ERROR
-        if (visibleOnMainScreen(packageName, myUser)) return ShellService.START_IN_USE_ON_MAIN
-        val elsewhere = displayOfPackage(packageName)
-        if (elsewhere >= 0 && elsewhere != displayId) return ShellService.START_IN_USE_BY_OTHER
-        val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return ShellService.START_NOT_FOUND
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        BackgroundLaunchTrace.note(context)
-        lastLaunchSend = null
-        lastLaunchFallback = "none"
-        return try {
-            // This path is called by the foreground link service, including immediately after boot when no Activity
-            // has ever run in this process. A direct Context.startActivity is denied by BAL for a target-35 app in
-            // that state. Delegate the launch through a PendingIntent and explicitly grant the creator's BAL
-            // privilege (Android 15+) while preserving the requested virtual display.
-            val launch = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
-            if (Build.VERSION.SDK_INT >= 34) {
-                launch.pendingIntentBackgroundActivityStartMode = ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-            }
-            if (Build.VERSION.SDK_INT >= 35) {
-                launch.pendingIntentCreatorBackgroundActivityStartMode = ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-            }
-            val pending = PendingIntent.getActivity(
-                context,
-                0,
-                intent,
-                PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                launch.toBundle(),
-            )
-            try {
-                pending.send(launch.toBundle())
-                lastLaunchSend = "ok"
-            } catch (sendError: Throwable) {
-                lastLaunchSend = RefusalWord.of("launch_refused", sendError.javaClass.simpleName)
-                // The send was refused before anything started, so nothing can double-launch: the
-                // owner of this display starts the app directly on it (build 55, launch reserve).
-                // A send that returns normally but is silently discarded by the system never reaches
-                // this branch — that case is named at the arrive stage instead.
-                try {
-                    context.startActivity(intent, launch.toBundle())
-                    lastLaunchFallback = "ok"
-                    return ShellService.START_OK
-                } catch (directError: Throwable) {
-                    lastLaunchFallback = RefusalWord.of("launch_refused", directError.javaClass.simpleName)
-                    Log.w(TAG, "direct start on display $displayId failed: ${directError.javaClass.simpleName} cold=$cold")
-                    throw directError
-                }
-            }
-            ShellService.START_OK
-        } catch (t: Throwable) {
-            Log.w(TAG, "startActivity on display $displayId failed: ${t.javaClass.simpleName} cold=$cold")
-            ShellService.START_ERROR
-        }
-    }
+    /**
+     * Opening an app on the app's own virtual screen is not possible without the helper: the screen is not a trusted
+     * display, so Android only lets an activity of another app start on it when that app declared it can be embedded
+     * (or the caller holds ACTIVITY_EMBEDDING, which an ordinary app cannot). Build 56 tried PendingIntent and direct
+     * starts anyway and never arrived; build 57 stops trying. The host answers an opening without the helper at once
+     * (`helper_absent`) before it ever gets here; this is only the safety net.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    private fun launch(displayId: Int, packageName: String, cold: Boolean): Int = ShellService.START_ERROR
 
     override fun startAppOnMain(packageName: String): Int {
         if (displayOfPackage(packageName) >= 0) return START_OPEN_ON_AGENT_DISPLAY

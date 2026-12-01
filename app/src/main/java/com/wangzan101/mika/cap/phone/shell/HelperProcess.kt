@@ -15,6 +15,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.Process
 import android.util.Log
+import com.wangzan101.mika.core.shell.HandoffNonces
 import com.wangzan101.mika.core.shell.HelperHandoff
 import com.wangzan101.mika.core.shell.HelperRestorePolicy
 import com.wangzan101.mika.core.shell.PermissionCommands
@@ -40,17 +41,17 @@ object HelperProcess {
     @JvmStatic
     fun main(args: Array<String>) {
         if (args.size < 3) {
-            Log.e(TAG, "usage: HelperMain <package> <uid> <cert-sha256> (nonce on stdin)")
+            Log.e(TAG, "usage: HelperMain <package> <uid> <cert-sha256> (key on stdin)")
             exitProcess(2)
         }
         val packageName = args[0]
         val appUid = args[1].toIntOrNull() ?: exitProcess(2)
         val certPin = args[2]
         // 读完就关:标准输入只用来递口令
-        val launchNonce = runCatching { System.`in`.bufferedReader().readLine()?.trim() }.getOrNull()
+        val launchKey = runCatching { System.`in`.bufferedReader().readLine()?.trim() }.getOrNull()
         runCatching { System.`in`.close() }
-        if (launchNonce.isNullOrEmpty()) {
-            Log.e(TAG, "no nonce on stdin")
+        if (launchKey.isNullOrEmpty()) {
+            Log.e(TAG, "no key on stdin")
             exitProcess(2)
         }
         // ShellContext 自建 ActivityThread 时要有主线程 Looper
@@ -59,7 +60,7 @@ object HelperProcess {
         // 上次在静音中被杀、没来得及恢复的 App,先把声音还回去
         service.recoverMuted()
         val helper = Helper(service, packageName, appUid, certPin)
-        helper.start(launchNonce)
+        helper.start(launchKey)
         Looper.loop()
     }
 
@@ -74,8 +75,13 @@ object HelperProcess {
         private val userId = appUid / PER_USER_RANGE
         /** 交接、Mika 死亡处理都排在这一条线程上,彼此不交错,也不堵主线程。 */
         private val worker = Handler(HandlerThread("helper-handoff").apply { start() }.looper)
-        /** 下次交接用的口令(Mika 上次收下时换发的)。 */
-        private var nonce: String? = null
+        /**
+         * The key this helper was started with (it came on stdin): it proves every handoff and never changes while this process
+         * lives, so a lost answer or a restarted Mika never leaves the two disagreeing. It is never sent, only the proof is.
+         */
+        private var key: String? = null
+        /** The session epoch last agreed with Mika; each (re)connection proposes the next one. */
+        private var epoch = 0L
         /** Mika 进程交给我们的令牌;为 null 表示 Mika 现在不在。 */
         private var appToken: IBinder? = null
         private var retrying = false
@@ -97,14 +103,15 @@ object HelperProcess {
             }
         }
 
-        fun start(launchNonce: String) = worker.post {
-            when (deliver(launchNonce)) {
+        fun start(launchKey: String) = worker.post {
+            key = launchKey
+            when (deliver()) {
                 Outcome.Accepted -> {
                     // Mika 收下了这一个:之前起的(或残留的)助手实例都该走了
                     killOtherInstances()
                     watchUid()
                 }
-                Outcome.Stale -> upgrade(launchNonce)
+                Outcome.Stale -> upgrade(launchKey)
                 Outcome.Rejected -> exitProcess(0)
                 Outcome.Failed -> exitProcess(1)
             }
@@ -116,9 +123,9 @@ object HelperProcess {
         /**
          * Self-upgrade after an app update. This process already holds the shell UID, so it starts its
          * successor from the APK the PackageManager reports now, with the same arguments and the handoff
-         * nonce that Mika has not consumed (a StaleApk rejection happens before the nonce check).
+         * key (a StaleApk rejection happens before the proof is looked at, so a start key is still unused).
          * No adbd, root or debugging setting is involved. The successor passes the same checks as any
-         * helper (shell UID, current APK, nonce, certificate pin) and stops this process once accepted.
+         * helper (shell UID, current APK, proof of the key, certificate pin) and stops this process once accepted.
          */
         private fun upgrade(n: String?) {
             // One successor per update: later uid-importance callbacks must not start another one.
@@ -133,7 +140,7 @@ object HelperProcess {
             try {
                 val p = ProcessBuilder("/system/bin/sh", "-c", HelperHandoff.command(current, packageName, appUid, certPin))
                     .redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
-                // The nonce goes through stdin, never the command line (see HelperHandoff.command).
+                // The key goes through stdin, never the command line (see HelperHandoff.command).
                 p.outputStream.use { it.write(HelperHandoff.stdinLine(n)) }
                 p.waitFor()
                 Log.i(TAG, "started a helper from the updated APK")
@@ -162,8 +169,8 @@ object HelperProcess {
 
         /** 经 ActivityManager 拿 Mika 的 provider(同 `content call` 的做法),把 Binder 和自报的 uid/pid 交过去。 */
         @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
-        private fun deliver(n: String?): Outcome {
-            if (n == null) return Outcome.Rejected
+        private fun deliver(): Outcome {
+            val k = key ?: return Outcome.Rejected
             // 包名和 uid 可能被重装的别的 App 占用:签名对不上就不交 Binder,撤掉改动退出
             if (!signedAsPinned()) {
                 Log.e(TAG, "$packageName is missing or not signed with the pinned certificate; exiting")
@@ -189,30 +196,47 @@ object HelperProcess {
                     return Outcome.Rejected
                 }
                 val provider = holder.javaClass.getField("provider").get(holder)!!
-                val extras = Bundle().apply {
-                    putString(HelperHandoff.KEY_NONCE, n)
-                    putBinder(HelperHandoff.KEY_BINDER, service)
-                    putInt(HelperHandoff.KEY_UID, Process.myUid())
-                    putInt(HelperHandoff.KEY_PID, Process.myPid())
-                    putString(HelperHandoff.KEY_APK, System.getProperty("java.class.path"))
-                    restorePolicy.report(System.currentTimeMillis()).takeUnless { it.empty }?.let { r ->
-                        putLong(HelperHandoff.KEY_RESTORED_AT, r.lastRestoredAtMs)
-                        putInt(HelperHandoff.KEY_RESTORES, r.recent)
-                        putLong(HelperHandoff.KEY_GAVE_UP_AT, r.gaveUpAtMs)
-                    }
-                }
                 val call = provider.javaClass.methods.first {
                     it.name == "call" && it.parameterTypes.size == 5 && it.parameterTypes[0] == AttributionSource::class.java
                 }
                 val caller = AttributionSource.Builder(Process.myUid()).setPackageName(ShellContext.SHELL_PACKAGE).build()
-                val result = call.invoke(provider, caller, authority, HelperHandoff.METHOD_ATTACH, null, extras) as Bundle?
+                // Each (re)connection proposes the next epoch; Mika agrees, or names the minimum (renegotiate, once).
+                var proposed = epoch + 1
+                var renegotiated = false
+                val result: Bundle? = run {
+                    var answer: Bundle? = null
+                    while (true) {
+                        val extras = Bundle().apply {
+                            putString(HelperHandoff.KEY_PROOF, HandoffNonces.proof(k, proposed, Process.myUid(), Process.myPid()))
+                            putLong(HelperHandoff.KEY_EPOCH, proposed)
+                            putBinder(HelperHandoff.KEY_BINDER, service)
+                            putInt(HelperHandoff.KEY_UID, Process.myUid())
+                            putInt(HelperHandoff.KEY_PID, Process.myPid())
+                            putString(HelperHandoff.KEY_APK, System.getProperty("java.class.path"))
+                            restorePolicy.report(System.currentTimeMillis()).takeUnless { it.empty }?.let { r ->
+                                putLong(HelperHandoff.KEY_RESTORED_AT, r.lastRestoredAtMs)
+                                putInt(HelperHandoff.KEY_RESTORES, r.recent)
+                                putLong(HelperHandoff.KEY_GAVE_UP_AT, r.gaveUpAtMs)
+                            }
+                        }
+                        answer = call.invoke(provider, caller, authority, HelperHandoff.METHOD_ATTACH, null, extras) as Bundle?
+                        val behind = answer
+                        if (behind?.getBoolean(HelperHandoff.KEY_RENEGOTIATE) == true && !renegotiated) {
+                            renegotiated = true
+                            proposed = maxOf(proposed, behind.getLong(HelperHandoff.KEY_AGREED_EPOCH))
+                            continue
+                        }
+                        break
+                    }
+                    answer
+                }
                 if (result?.getBoolean(HelperHandoff.KEY_ACCEPTED) != true) {
                     val reason = result?.getString(HelperHandoff.KEY_REASON)
                     Log.w(TAG, "handoff rejected: $reason")
                     return if (reason == HelperHandoff.Reject.StaleApk.name) Outcome.Stale else Outcome.Rejected
                 }
                 val appBinder = result.getBinder(HelperHandoff.KEY_TOKEN) ?: return Outcome.Rejected
-                nonce = result.getString(HelperHandoff.KEY_NEXT)
+                epoch = result.getLong(HelperHandoff.KEY_AGREED_EPOCH, proposed)
                 appToken = appBinder
                 try {
                     appBinder.linkToDeath({ worker.post { onAppDied(appBinder) } }, 0)
@@ -337,10 +361,10 @@ object HelperProcess {
         /** 重新交接;provider 暂时不可用时隔一会儿再试几次,还不行就等下一次 Mika 起来。 */
         private fun redeliver(attempt: Int) {
             if (appToken != null) return
-            when (deliver(nonce)) {
+            when (deliver()) {
                 Outcome.Accepted -> retrying = false
                 // Mika 更新过:从新的 APK 起一个接班的助手
-                Outcome.Stale -> upgrade(nonce)
+                Outcome.Stale -> upgrade(key)
                 // Mika 不认这个助手了(重装过、解除了配对、或者已经换了新的):退出
                 Outcome.Rejected -> exitProcess(0)
                 Outcome.Failed -> {

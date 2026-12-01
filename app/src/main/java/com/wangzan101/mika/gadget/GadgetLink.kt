@@ -288,13 +288,24 @@ object GadgetLink {
             "usb debugging now" to runCatching {
                 if (com.wangzan101.mika.cap.phone.setup.DeveloperSettings.usbDebugging(context.contentResolver)) "on" else "off"
             }.getOrDefault("unknown"),
+            // Read from the settings, so the warning is there BEFORE the helper needs to rise (an update can reset them).
+            "debugging warning" to com.wangzan101.mika.core.shell.DebuggingWarning.line(
+                com.wangzan101.mika.core.shell.DebuggingWarning.state(
+                    runCatching { com.wangzan101.mika.cap.phone.setup.DeveloperSettings.usbDebugging(context.contentResolver) }.getOrNull(),
+                    runCatching { com.wangzan101.mika.cap.phone.setup.DeveloperSettings.developerOptions(context.contentResolver) }.getOrNull(),
+                ),
+            ),
             "wireless debugging now" to runCatching {
                 if (com.wangzan101.mika.cap.phone.setup.DeveloperSettings.wirelessDebugging(context.contentResolver)) "on" else "off"
             }.getOrDefault("unknown"),
             "helper" to if (phone.hub.shell.value != null) "running" else "not running",
             "helper status" to manager.engine.status.value.toString(),
             "helper launch stage" to (manager.lastHelperLaunchStage ?: "none"),
-            "helper handoff rejection" to (phone.hub.lastHandoffRejection ?: "none"),
+            "helper handoff rejection" to com.wangzan101.mika.core.shell.HandoffStatus.describe(
+                phone.hub.rejectionState(), android.os.SystemClock.elapsedRealtime(), phone.hub.shell.value != null,
+            ),
+            "helper session epoch" to phone.hub.epoch.toString(),
+            "shell_internal_system_window" to com.wangzan101.mika.cap.phone.setup.ShellPermissionProbe.read(context.packageManager),
             "helper last error" to (manager.engine.lastError?.substringBefore(':')?.substringBefore('(') ?: "none"),
             "wireless debugging after launch" to (manager.wirelessAutoOn.lastOff.value?.name ?: "none"),
         ) + phone.hub.lifecycleLines { stamp.format(Date(it)) } + backgroundLines(context)

@@ -10,7 +10,9 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import com.wangzan101.mika.cap.phone.PhoneServices
+import com.wangzan101.mika.core.shell.Attach
 import com.wangzan101.mika.core.shell.HandoffNonces
+import com.wangzan101.mika.core.shell.HandoffRejectionState
 import com.wangzan101.mika.core.shell.HelperHandoff
 import com.wangzan101.mika.core.shell.HelperRestoreReport
 import com.wangzan101.mika.core.shell.NonceSlots
@@ -41,6 +43,20 @@ class HelperHub(context: Context) {
     /** 最近一次交接拒绝的固定枚举;不含口令、Binder、包路径或调用方数据。 */
     @Volatile var lastHandoffRejection: String? = null
         private set
+
+    /** The session epoch agreed with the helper in hand (0 before any); shown in the diagnostics. */
+    @Volatile var epoch: Long = 0L
+        private set
+
+    @Volatile private var rejectedAt = 0L
+    @Volatile private var rejections = 0
+    @Volatile private var acceptedAt = 0L
+
+    /**
+     * The last rejection with its age and a running count (see [com.wangzan101.mika.core.shell.HandoffStatus]):
+     * the bare reason used to stay in the log for ever and read like a current fault.
+     */
+    fun rejectionState() = HandoffRejectionState(lastHandoffRejection, rejectedAt, rejections, acceptedAt)
 
     /** [SystemClock.elapsedRealtime] of the last StaleApk refusal; 0 when none. Such a helper may be upgrading itself. */
     @Volatile var staleRejectedAt: Long = 0L
@@ -87,22 +103,39 @@ class HelperHub(context: Context) {
             hasBinder = binder != null,
         )?.let { return reject(it) }
         val gate = nonces
-        val nonce = extras?.getString(HelperHandoff.KEY_NONCE)
-        // 口令不对就不碰对方给的 Binder
-        if (!gate.matches(nonce)) return reject(HelperHandoff.Reject.BadNonce)
+        // The key never crosses the wire: the helper proves it holds it, for this epoch and this process (see [HandoffNonces]).
+        val verdict = gate.verify(
+            proof = extras?.getString(HelperHandoff.KEY_PROOF),
+            epoch = extras?.getLong(HelperHandoff.KEY_EPOCH, 0L) ?: 0L,
+            uid = callingUid, pid = callingPid,
+        )
+        // Behind this pairing's epoch: not a rejection, a renegotiation. The helper retries once with the minimum.
+        if (verdict is Attach.Renegotiate) {
+            Log.i(TAG, "helper pid $callingPid asked to renegotiate the epoch")
+            return Bundle().apply {
+                putBoolean(HelperHandoff.KEY_ACCEPTED, false)
+                putBoolean(HelperHandoff.KEY_RENEGOTIATE, true)
+                putLong(HelperHandoff.KEY_AGREED_EPOCH, verdict.minEpoch)
+            }
+        }
+        // A proof that fits no valid key: the binder the other side hands over is not touched
+        if (verdict !is Attach.Verified) return reject(HelperHandoff.Reject.BadProof)
         val shell = IMikaShell.Stub.asInterface(binder!!)
         val ids = runCatching { shell.identity() }.getOrNull()
         if (ids == null || ids.size < 2 || ids[0] != callingUid || ids[1] != callingPid) {
             return reject(HelperHandoff.Reject.BinderElsewhere)
         }
-        val next = gate.accept(nonce) ?: return reject(HelperHandoff.Reject.BadNonce)
         try {
             binder.linkToDeath({ if (_shell.compareAndSet(shell, null)) recordLoss() }, 0)
         } catch (e: Exception) {
             return reject(HelperHandoff.Reject.NoBinder)
         }
+        // The epoch is saved before the answer leaves: a Mika killed right after still agrees with the helper.
+        gate.commit(verdict)
+        epoch = verdict.epoch
         // 换了新的助手:旧的随后会被新的结束,它的死亡通知因为不是当前这个而被忽略
         lastHandoffRejection = null
+        acceptedAt = SystemClock.elapsedRealtime()
         _shell.value = shell
         runCatching { app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong(KEY_HANDED_OFF_AT, System.currentTimeMillis()).apply() }
         if (extras?.containsKey(HelperHandoff.KEY_RESTORED_AT) == true) {
@@ -113,7 +146,7 @@ class HelperHub(context: Context) {
         Log.i(TAG, "helper pid $callingPid handed off")
         return Bundle().apply {
             putBoolean(HelperHandoff.KEY_ACCEPTED, true)
-            putString(HelperHandoff.KEY_NEXT, next)
+            putLong(HelperHandoff.KEY_AGREED_EPOCH, verdict.epoch)
             putBinder(HelperHandoff.KEY_TOKEN, token)
         }
     }
@@ -151,6 +184,8 @@ class HelperHub(context: Context) {
 
     private fun reject(why: HelperHandoff.Reject): Bundle {
         lastHandoffRejection = why.name
+        rejectedAt = SystemClock.elapsedRealtime()
+        rejections++
         if (why == HelperHandoff.Reject.StaleApk) staleRejectedAt = SystemClock.elapsedRealtime()
         Log.w(TAG, "helper handoff rejected: $why")
         return Bundle().apply {
@@ -172,13 +207,15 @@ class HelperHub(context: Context) {
     private class PrefsNonceStore(context: Context) : NonceStore {
         private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         override fun load() = NonceSlots(
-            prefs.getString("resume", null), prefs.getString("launch", null), prefs.getLong("launchAt", 0),
+            prefs.getString("session", null), prefs.getString("launch", null), prefs.getLong("launchAt", 0),
             prefs.getString("usb", null), prefs.getLong("usbAt", 0),
+            prefs.getInt("sessionPid", 0), prefs.getLong("epoch", 0),
         )
-        // 同步写:助手拿到新口令后 Mika 可能马上被杀,新进程要认得它
+        // 同步写:助手拿到纪元后 Mika 可能马上被杀,新进程要认得它
         override fun save(slots: NonceSlots) {
-            prefs.edit().putString("resume", slots.resume).putString("launch", slots.launch).putLong("launchAt", slots.launchAt)
-                .putString("usb", slots.usb).putLong("usbAt", slots.usbAt).commit()
+            prefs.edit().putString("session", slots.session).putString("launch", slots.launch).putLong("launchAt", slots.launchAt)
+                .putString("usb", slots.usb).putLong("usbAt", slots.usbAt)
+                .putInt("sessionPid", slots.sessionPid).putLong("epoch", slots.epoch).remove("resume").commit()
         }
     }
 }

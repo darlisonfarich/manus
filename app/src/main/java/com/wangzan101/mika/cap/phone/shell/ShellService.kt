@@ -64,6 +64,11 @@ class ShellService(
 ) : IMikaShell.Stub() {
     private val context: Context = ShellContext.create()
     private val displays = HashMap<Int, VirtualDisplay>()
+    /**
+     * Virtual displays the APP made and owns (build 57: the app owns its screen; this process only launches apps on it and
+     * injects input). A screen is listed here only after [adoptDisplay] checked who made it. Guarded by [displays].
+     */
+    private val adopted = HashSet<Int>()
     private var orientationWatch: DisplayOrientationWatch? = null
     private val requestedOrientations = ConcurrentHashMap<Int, Int>()
     /** 被静音的包 → 静音前的 PLAY_AUDIO 模式("default" 表示原先未设置),落在 [stateDir] 里,进程被杀后下次启动接着恢复。 */
@@ -162,13 +167,45 @@ class ShellService(
     }.getOrNull()
 
     /** 只往这个服务自己建的虚拟屏上启动,调用方传错屏号(比如主屏)也不会打扰用户。 */
-    private fun ownDisplay(displayId: Int): Boolean = synchronized(displays) { displayId in displays }
+    private fun ownDisplay(displayId: Int): Boolean = synchronized(displays) { displayId in displays || displayId in adopted }
+
+    /** Every screen this process acts on: the ones it made and the ones it was handed by the app. */
+    private fun actedDisplays(): Set<Int> = synchronized(displays) { displays.keys + adopted }
+
+    /**
+     * The app made this virtual display and hands it over: this process may now launch apps on it and inject input into it.
+     * Only a virtual display (never the main one) whose creator is the app's own uid is taken; anything else is refused,
+     * so the app cannot make this process act on the user's screen or on another app's display.
+     */
+    override fun adoptDisplay(displayId: Int): Boolean {
+        if (displayId <= Display.DEFAULT_DISPLAY) return false
+        val info = displayInfo(displayId) ?: return false
+        val type = runCatching { info.javaClass.getField("type").getInt(info) }.getOrNull()
+        val owner = runCatching { info.javaClass.getField("ownerUid").getInt(info) }.getOrNull()
+        if (type != Display.TYPE_VIRTUAL || owner != allowedUid) {
+            Log.w(TAG, "adoptDisplay refused: not a virtual display of the app")
+            return false
+        }
+        synchronized(displays) { adopted += displayId }
+        val group = displayGroup(displayId)
+        // A screen of its own display group is kept awake by whoever can poke the power manager: this process.
+        if (DisplayAwake.needed(FLAG_OWN_DISPLAY_GROUP, FLAG_OWN_DISPLAY_GROUP, group)) awake.start(displayId)
+        ensureOrientationWatch()
+        return true
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun displayInfo(displayId: Int): Any? = runCatching {
+        val global = Class.forName("android.hardware.display.DisplayManagerGlobal").getMethod("getInstance").invoke(null)!!
+        global.javaClass.getMethod("getDisplayInfo", Int::class.java).invoke(global, displayId)
+    }.getOrNull()
 
     override fun releaseDisplay(displayId: Int) {
         awake.stop(displayId)
-        // 锁里只摘下来,关监听(binder)和放屏在锁外做
+        // 锁里只摘下来,关监听(binder)和放屏在锁外做。交来的屏(adopted)只是不再代它动手:屏是 App 的,由 App 放
         val (vd, watch) = synchronized(displays) {
-            displays.remove(displayId) to (if (displays.isEmpty()) orientationWatch.also { orientationWatch = null } else null)
+            adopted.remove(displayId)
+            displays.remove(displayId) to (if (displays.isEmpty() && adopted.isEmpty()) orientationWatch.also { orientationWatch = null } else null)
         }
         watch?.close()
         if (watch != null) requestedOrientations.clear()
@@ -185,14 +222,14 @@ class ShellService(
         val watch = runCatching {
             DisplayOrientationWatch(
                 taskManager,
-                active = { synchronized(displays) { displays.isNotEmpty() } },
+                active = { synchronized(displays) { displays.isNotEmpty() || adopted.isNotEmpty() } },
                 onRequestedOrientation = { taskId, orientation -> requestedOrientations[taskId] = orientation },
                 onTaskRemoved = { taskId -> requestedOrientations.remove(taskId) },
                 sync = ::syncDisplayOrientations,
             )
         }.onFailure { Log.w(TAG, "display orientation watcher unavailable", it) }.getOrNull() ?: return
         val spare = synchronized(displays) {
-            if (orientationWatch == null && displays.isNotEmpty()) { orientationWatch = watch; null } else watch
+            if (orientationWatch == null && (displays.isNotEmpty() || adopted.isNotEmpty())) { orientationWatch = watch; null } else watch
         }
         spare?.close()
     }
@@ -333,7 +370,7 @@ class ShellService(
 
     /** 这些包里有在 Mika 另一块屏(不是 [displayId])上的任务:那是别的任务正在用的 App。[userId] 不为空时只看那份用户里的。 */
     private fun onOtherOwnDisplay(packages: Collection<String>, displayId: Int, userId: Int? = null): Boolean {
-        val others = synchronized(displays) { displays.keys.toSet() } - displayId
+        val others = actedDisplays() - displayId
         if (others.isEmpty()) return false
         val displayField = TASK_INFO.getField("displayId")
         return allTasks().any { t -> displayField.getInt(t) in others && packages.any { isCopy(t, it, userId) } }
@@ -670,7 +707,7 @@ class ShellService(
     }
 
     override fun displayOfPackage(packageName: String): Int = try {
-        val ours = synchronized(displays) { displays.keys.toSet() }
+        val ours = actedDisplays()
         val displayField = TASK_INFO.getField("displayId")
         allTasks().filter { packageName in packagesOf(it) }.map { displayField.getInt(it) }.firstOrNull { it in ours } ?: -1
     } catch (t: Throwable) {
@@ -679,7 +716,7 @@ class ShellService(
     }
 
     override fun displayOfPackageInUser(packageName: String, userId: Int): Int = try {
-        val ours = synchronized(displays) { displays.keys.toSet() }
+        val ours = actedDisplays()
         val displayField = TASK_INFO.getField("displayId")
         allTasks().filter { isCopy(it, packageName, userId) }.map { displayField.getInt(it) }.firstOrNull { it in ours } ?: -1
     } catch (t: Throwable) {
@@ -1592,6 +1629,8 @@ class ShellService(
         }
         awake.stopAll()
         val (all, watch) = synchronized(displays) {
+            // 交来的屏只是忘掉:App 的屏不归这里放
+            adopted.clear()
             displays.values.toList().also { displays.clear() } to orientationWatch.also { orientationWatch = null }
         }
         watch?.close()
