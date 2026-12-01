@@ -439,4 +439,49 @@ class HelperlessRecoveryTest {
         assertEquals(false, watch.listed(11, present = false, nowMs = 65_000))
         assertFalse(watch.capped)
     }
+
+    // ---- R3: both policies are called from several threads (build 57, re-review R3) ----
+
+    /** Runs [work] on [threads] threads released together; returns the first failure any of them threw. */
+    private fun hammer(threads: Int, work: (Int) -> Unit): Throwable? {
+        val start = java.util.concurrent.CountDownLatch(1)
+        val failures = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+        val pool = (0 until threads).map { n ->
+            Thread {
+                start.await()
+                try { work(n) } catch (t: Throwable) { failures.add(t) }
+            }.also { it.start() }
+        }
+        start.countDown()
+        pool.forEach { it.join() }
+        return failures.firstOrNull()
+    }
+
+    @Test fun adoptPolicySurvivesConcurrentCallers() {
+        val policy = AdoptPolicy(maxRefusals = 1_000_000)
+        val helper = Any()
+        val failure = hammer(threads = 8) { n ->
+            for (i in 0 until 20_000) {
+                val id = (n * 31 + i) % 64
+                policy.shouldTry(helper, id, i.toLong())
+                policy.noteRefusal(helper, id, i.toLong())
+                policy.refusals(helper, id)
+                if (i % 7 == 0) policy.forget(id)
+                if (i % 11 == 0) policy.noteAccepted(helper, id)
+            }
+        }
+        assertNull("concurrent AdoptPolicy use must not throw: $failure", failure)
+    }
+
+    @Test fun displayListingWatchSurvivesConcurrentCallers() {
+        val watch = DisplayListingWatch(maxRebuilds = 1_000_000)
+        val failure = hammer(threads = 8) { n ->
+            for (i in 0 until 20_000) {
+                val id = (n * 31 + i) % 64
+                watch.listed(id, present = i % 3 == 0, nowMs = i.toLong() * 100)
+                if (i % 7 == 0) watch.forget(id)
+            }
+        }
+        assertNull("concurrent DisplayListingWatch use must not throw: $failure", failure)
+    }
 }

@@ -230,7 +230,8 @@ object HandoffStatus {
  * [MAX_REFUSALS] in a row for the same helper and screen the answer stops being "try again later" — the caller falls
  * back to the helper's own screen (`helper_owned`, cause [CAUSE]: degraded hands beat wedged hands) and this policy
  * goes quiet for that screen. A helper that takes the screen, or a different helper, resets the count. Pure: the
- * caller supplies the time and acts on the answers.
+ * caller supplies the time and acts on the answers. Called from several threads (session passes, link upkeep, reattach):
+ * every public method is [Synchronized].
  */
 class AdoptPolicy(
     private val maxRefusals: Int = MAX_REFUSALS,
@@ -251,6 +252,7 @@ class AdoptPolicy(
     }
 
     /** The adoption of [displayId] may be tried now (not in backoff, fallback not already fired for it). */
+    @Synchronized
     fun shouldTry(helper: Any, displayId: Int, nowMs: Long): Boolean {
         val s = state(helper, displayId)
         return !s.fallbackFired && nowMs >= s.nextTryAt
@@ -261,6 +263,7 @@ class AdoptPolicy(
      * caller should fire the named fallback. The refusal count stays readable via [refusals] so the caller can log
      * the first refusal only (the log brake).
      */
+    @Synchronized
     fun noteRefusal(helper: Any, displayId: Int, nowMs: Long): Boolean {
         val s = state(helper, displayId)
         s.refusals++
@@ -273,6 +276,7 @@ class AdoptPolicy(
     }
 
     /** The helper took the screen: the refusal history for it is over. */
+    @Synchronized
     fun noteAccepted(helper: Any, displayId: Int) {
         val s = state(helper, displayId)
         s.refusals = 0
@@ -281,9 +285,11 @@ class AdoptPolicy(
     }
 
     /** Consecutive refusals so far for this helper and screen. */
+    @Synchronized
     fun refusals(helper: Any, displayId: Int): Int = state(helper, displayId).refusals
 
     /** The screen is gone: drop its state. */
+    @Synchronized
     fun forget(displayId: Int) {
         states.remove(displayId)
     }
@@ -307,7 +313,8 @@ class AdoptPolicy(
  *    declaring screens gone — the current one is kept, however unlisted — and [capped] says so ([CAPPED]), until the
  *    window slides past. On a system that never lists the app's own screens this turns a display-destroying loop
  *    into a kept screen plus one named state.
- * Pure: the caller supplies monotonic times and the listing fact.
+ * Pure: the caller supplies monotonic times and the listing fact. Called from several threads: every public method is
+ * [Synchronized].
  */
 class DisplayListingWatch(
     private val goneAfterMs: Long = GONE_AFTER_MS,
@@ -326,6 +333,7 @@ class DisplayListingWatch(
      * The listing verdict for [displayId]: true = listed or not proven gone (keep), false = gone (the caller drops
      * and rebuilds it), null = could not ask. [present] is the raw listing fact (null = could not ask).
      */
+    @Synchronized
     fun listed(displayId: Int, present: Boolean?, nowMs: Long): Boolean? {
         if (present == null) return null
         if (present) {
@@ -346,6 +354,7 @@ class DisplayListingWatch(
     }
 
     /** The screen was released: forget its miss state. */
+    @Synchronized
     fun forget(displayId: Int) {
         missingSince.remove(displayId)
     }
