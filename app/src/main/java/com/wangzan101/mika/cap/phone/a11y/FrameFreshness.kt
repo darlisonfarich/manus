@@ -30,4 +30,10 @@ internal object FrameFreshness {
     }
 
     enum class Serve { Fresh, Guarded }
+
+    /**
+     * 最新帧有多旧(毫秒);[nowNanos] 与 [frameAt] 须是同一单调时钟。没有帧为 null。
+     * 只用于诊断:静止的屏不会产生新帧,旧帧(包括黑帧)会一直留着。
+     */
+    fun ageMs(nowNanos: Long, frameAt: Long?): Long? = frameAt?.let { (nowNanos - it).coerceAtLeast(0L) / 1_000_000L }
 }

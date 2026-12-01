@@ -72,4 +72,12 @@ class FrameFreshnessTest {
         val newer = FrameFreshness.serve({ 1_001L }, since = 1_000L)
         assertEquals(FrameFreshness.Serve.Fresh, newer)
     }
+
+    @Test fun ageIsMillisecondsOnTheSameClockAndNullWithoutAFrame() {
+        assertEquals(null, FrameFreshness.ageMs(nowNanos = 5_000_000_000L, frameAt = null))
+        // A frame from three minutes ago on a screen that never redrew: the stale-frame case the log must show.
+        assertEquals(180_000L, FrameFreshness.ageMs(nowNanos = 200_000_000_000L, frameAt = 20_000_000_000L))
+        // A producer timestamp a hair ahead of our read is a fresh frame, never a negative age.
+        assertEquals(0L, FrameFreshness.ageMs(nowNanos = 1_000L, frameAt = 2_000L))
+    }
 }
