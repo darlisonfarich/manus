@@ -2,6 +2,8 @@ package com.wangzan101.mika.gadget
 
 import com.darlisonfarich.gadgetlink.commands.CommandCatalog
 import com.darlisonfarich.gadgetlink.commands.CommandDispatcher
+import com.darlisonfarich.gadgetlink.commands.CommandException
+import com.darlisonfarich.gadgetlink.commands.ErrorCode
 import com.darlisonfarich.gadgetlink.commands.LocalGate
 import com.darlisonfarich.gadgetlink.noise.LinkWire
 import com.wangzan101.mika.cap.phone.a11y.LazyPhoneScreen
@@ -49,6 +51,7 @@ class GadgetPhoneReadCommandsTest {
 
     private class TestPhone {
         val peeks = AtomicInteger()
+        val notes = java.util.concurrent.CopyOnWriteArrayList<String>()
         val captures = AtomicInteger()
         @Volatile var scope: String? = "configured-owner-session"
         @Volatile var denied: String? = null
@@ -78,7 +81,7 @@ class GadgetPhoneReadCommandsTest {
         }
 
         fun makeDispatcher(read: suspend (Boolean, Boolean) -> JsonObject) = CommandDispatcher(
-            CommandCatalog.museManus(readCommands = GadgetPhoneReadCommands.specs({ scope }, read)),
+            CommandCatalog.museManus(readCommands = GadgetPhoneReadCommands.specs({ scope }, note = { notes += it }, read = read)),
             LocalGate { denied },
         )
     }
@@ -166,7 +169,24 @@ class GadgetPhoneReadCommandsTest {
                 assertFalse(result.toString().contains("frame text"))
             }
             assertEquals(0, phone.captures.get())
+            // The refused reads leave a link line with the reason (the dispatcher's own line keeps only the outcome).
+            assertEquals(listOf(
+                "phone: phone.get_tree local_gate_denied detail=display_capture_unavailable",
+                "phone: phone.get_screenshot local_gate_denied detail=display_capture_unavailable",
+            ), phone.notes.toList())
         }
+    }
+
+    @Test fun readFailureLineCarriesOnlyFixedCodes() {
+        assertEquals("phone: phone.get_tree local_gate_denied detail=needs_user", GadgetPhoneReadCommands.failureLine(
+            "phone.get_tree", CommandException(ErrorCode.LOCAL_GATE_DENIED, "needs_user")))
+        assertEquals("phone: phone.get_tree stale_snapshot detail=retries_3", GadgetPhoneReadCommands.failureLine(
+            "phone.get_tree", CommandException(ErrorCode.STALE_SNAPSHOT, "retries_3")))
+        // Anything that is not a plain code (it could echo the screen) is left out, the code still says what happened.
+        assertEquals("phone: phone.get_tree executor_error", GadgetPhoneReadCommands.failureLine(
+            "phone.get_tree", CommandException(ErrorCode.EXECUTOR_ERROR, "Saldo R$ 1.234")))
+        assertEquals("phone: phone.get_screenshot unavailable", GadgetPhoneReadCommands.failureLine(
+            "phone.get_screenshot", CommandException(ErrorCode.UNAVAILABLE)))
     }
 
     @Test fun passwordOutranksBlackFrame() {
