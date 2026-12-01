@@ -2,6 +2,8 @@ package com.wangzan101.mika.gadget
 
 import com.darlisonfarich.gadgetlink.commands.CommandCatalog
 import com.darlisonfarich.gadgetlink.commands.CommandDispatcher
+import com.darlisonfarich.gadgetlink.commands.CommandException
+import com.darlisonfarich.gadgetlink.commands.ErrorCode
 import com.darlisonfarich.gadgetlink.commands.LocalGate
 import com.darlisonfarich.gadgetlink.noise.LinkWire
 import com.wangzan101.mika.cap.phone.a11y.LazyPhoneScreen
@@ -10,6 +12,7 @@ import com.wangzan101.mika.cap.phone.shell.VirtualWindowProtection
 import com.wangzan101.mika.core.access.AppAccessPolicy
 import com.wangzan101.mika.core.access.AppAccessState
 import com.wangzan101.mika.core.uistate.AppAccessScreenPort
+import com.wangzan101.mika.core.uistate.ScreenDiagnosis
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.uistate.UiElement
@@ -48,6 +51,7 @@ class GadgetPhoneReadCommandsTest {
 
     private class TestPhone {
         val peeks = AtomicInteger()
+        val notes = java.util.concurrent.CopyOnWriteArrayList<String>()
         val captures = AtomicInteger()
         @Volatile var scope: String? = "configured-owner-session"
         @Volatile var denied: String? = null
@@ -77,7 +81,7 @@ class GadgetPhoneReadCommandsTest {
         }
 
         fun makeDispatcher(read: suspend (Boolean, Boolean) -> JsonObject) = CommandDispatcher(
-            CommandCatalog.museManus(readCommands = GadgetPhoneReadCommands.specs({ scope }, read)),
+            CommandCatalog.museManus(readCommands = GadgetPhoneReadCommands.specs({ scope }, note = { notes += it }, read = read)),
             LocalGate { denied },
         )
     }
@@ -148,6 +152,49 @@ class GadgetPhoneReadCommandsTest {
             assertEquals("unavailable", dispatcher.invoke("id-2", "phone.get_screenshot").error())
             assertEquals(0, attempts.get())
             assertEquals(0, phone.captures.get())
+        }
+    }
+
+    @Test fun blackFrameIsNamedAsCaptureUnavailableNotAsNeedsUser() {
+        // Black frame with no other sign: still refused (it is the only secure-window signal without the helper),
+        // but by its own name, and nothing from the screen goes out.
+        val phone = TestPhone().apply {
+            snapshot = { sample("frame text").copy(captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) }
+        }
+        phone.dispatcher().withDispatcher { dispatcher ->
+            for ((id, command) in listOf("black-tree" to "phone.get_tree", "black-shot" to "phone.get_screenshot")) {
+                val result = dispatcher.invoke(id, command)
+                assertEquals("local_gate_denied", result.error())
+                assertEquals("display_capture_unavailable", result.detail())
+                assertFalse(result.toString().contains("frame text"))
+            }
+            assertEquals(0, phone.captures.get())
+            // The refused reads leave a link line with the reason (the dispatcher's own line keeps only the outcome).
+            assertEquals(listOf(
+                "phone: phone.get_tree local_gate_denied detail=display_capture_unavailable",
+                "phone: phone.get_screenshot local_gate_denied detail=display_capture_unavailable",
+            ), phone.notes.toList())
+        }
+    }
+
+    @Test fun readFailureLineCarriesOnlyFixedCodes() {
+        assertEquals("phone: phone.get_tree local_gate_denied detail=needs_user", GadgetPhoneReadCommands.failureLine(
+            "phone.get_tree", CommandException(ErrorCode.LOCAL_GATE_DENIED, "needs_user")))
+        assertEquals("phone: phone.get_tree stale_snapshot detail=retries_3", GadgetPhoneReadCommands.failureLine(
+            "phone.get_tree", CommandException(ErrorCode.STALE_SNAPSHOT, "retries_3")))
+        // Anything that is not a plain code (it could echo the screen) is left out, the code still says what happened.
+        assertEquals("phone: phone.get_tree executor_error", GadgetPhoneReadCommands.failureLine(
+            "phone.get_tree", CommandException(ErrorCode.EXECUTOR_ERROR, "Saldo R$ 1.234")))
+        assertEquals("phone: phone.get_screenshot unavailable", GadgetPhoneReadCommands.failureLine(
+            "phone.get_screenshot", CommandException(ErrorCode.UNAVAILABLE)))
+    }
+
+    @Test fun passwordOutranksBlackFrame() {
+        val phone = TestPhone().apply {
+            snapshot = { sample("OTP 827364", password = true).copy(captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) }
+        }
+        phone.dispatcher().withDispatcher { dispatcher ->
+            assertEquals("needs_user", dispatcher.invoke("both", "phone.get_tree").detail())
         }
     }
 

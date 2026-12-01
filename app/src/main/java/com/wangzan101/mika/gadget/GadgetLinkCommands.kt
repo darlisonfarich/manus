@@ -45,7 +45,9 @@ object GadgetLinkCommands {
         val scope = { host.gadgetReadScope(lease) }
         return CommandCatalog.museManus(
             includeStubs = measureStubs(context),
-            readCommands = GadgetPhoneReadCommands.specs(scope) { screenshot, full -> host.readForGadget(lease, screenshot, full) },
+            readCommands = GadgetPhoneReadCommands.specs(scope, note = { GadgetLink.log(it) }) { screenshot, full ->
+                host.readForGadget(lease, screenshot, full)
+            },
             controlCommands = GadgetPhoneActions.specs(
                 lease::scope,
                 // A auditoria do despachante só guarda o desfecho ("unavailable"); a linha de falha do

@@ -10,35 +10,55 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonPrimitive
 
 internal object GadgetPhoneReadCommands {
+    /** Only plain fixed codes reach the log line, never screen content. */
+    private val SAFE_DETAIL = Regex("[a-z0-9_]{1,40}")
+
+    /**
+     * The link log line for a refused read, the same shape as the actions' (`phone: <command> <code> detail=<code>`).
+     * The dispatcher's own `link: invoke` line keeps only the outcome by design; without this, a read refused as
+     * `local_gate_denied` left no trace of why.
+     */
+    internal fun failureLine(name: String, e: CommandException): String =
+        "phone: $name ${e.code.wire}" + (e.detail?.takeIf { SAFE_DETAIL.matches(it) }?.let { " detail=$it" } ?: "")
+
     fun specs(
         replayScope: () -> String?,
+        note: (String) -> Unit = {},
         read: suspend (screenshot: Boolean, full: Boolean) -> JsonObject,
-    ) = listOf(
-        CommandSpec(
-            name = "phone.get_tree",
-            description = "Passively read sanitized accessibility elements on the existing phone session's virtual display.",
-            optional = mapOf("detail" to PhoneCatalog.TREE_DETAIL),
-            timeoutMs = 30_000,
-            writes = false,
-            implemented = true,
-            replayScope = replayScope,
-        ) { params ->
-            val full = when (params["detail"]?.jsonPrimitive?.content ?: "elements") {
-                "elements" -> false
-                "full" -> true
-                else -> throw CommandException(ErrorCode.EXECUTOR_ERROR, "detail must be elements or full")
-            }
-            CommandResult.Ok(runBlocking { read(false, full) })
-        },
-        CommandSpec(
-            name = "phone.get_screenshot",
-            description = "Capture a privacy-checked frame of the existing phone session's virtual display.",
-            timeoutMs = 30_000,
-            writes = false,
-            implemented = true,
-            replayScope = replayScope,
-        ) {
-            CommandResult.Ok(runBlocking { read(true, false) })
-        },
-    )
+    ): List<CommandSpec> {
+        fun noted(name: String, block: () -> JsonObject): JsonObject = try {
+            block()
+        } catch (e: CommandException) {
+            runCatching { note(failureLine(name, e)) }
+            throw e
+        }
+        return listOf(
+            CommandSpec(
+                name = "phone.get_tree",
+                description = "Passively read sanitized accessibility elements on the existing phone session's virtual display.",
+                optional = mapOf("detail" to PhoneCatalog.TREE_DETAIL),
+                timeoutMs = 30_000,
+                writes = false,
+                implemented = true,
+                replayScope = replayScope,
+            ) { params ->
+                val full = when (params["detail"]?.jsonPrimitive?.content ?: "elements") {
+                    "elements" -> false
+                    "full" -> true
+                    else -> throw CommandException(ErrorCode.EXECUTOR_ERROR, "detail must be elements or full")
+                }
+                CommandResult.Ok(noted("phone.get_tree") { runBlocking { read(false, full) } })
+            },
+            CommandSpec(
+                name = "phone.get_screenshot",
+                description = "Capture a privacy-checked frame of the existing phone session's virtual display.",
+                timeoutMs = 30_000,
+                writes = false,
+                implemented = true,
+                replayScope = replayScope,
+            ) {
+                CommandResult.Ok(noted("phone.get_screenshot") { runBlocking { read(true, false) } })
+            },
+        )
+    }
 }

@@ -50,6 +50,7 @@ import com.wangzan101.mika.core.run.RunProvenance
 import com.wangzan101.mika.core.tool.ToolDispatcher
 import com.wangzan101.mika.core.uistate.AppAccessScreenPort
 import com.wangzan101.mika.core.uistate.bindPhoneTarget
+import com.wangzan101.mika.core.uistate.ScreenDiagnosis
 import com.wangzan101.mika.core.uistate.ScreenJson
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
@@ -335,7 +336,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val guarded = app.appAccess.sensitiveUi
         val reader = reader(session)
         val generation = ScreenAccessibility.windowGeneration()
-        val result = if (screenshot) reader.screenshot() else reader.tree(full)
+        val result = try {
+            if (screenshot) reader.screenshot() else reader.tree(full)
+        } catch (e: CommandException) {
+            if (e.detail == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) noteCaptureRefusal(session)
+            throw e
+        }
         if (gadgetSession(link) !== session) throw CommandException(ErrorCode.UNAVAILABLE, "session_replaced")
         if (app.appAccess.current() != access || app.appAccess.sensitiveUi != guarded)
             throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "app_access_changed")
@@ -523,17 +529,15 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     // Only actions require an unlocked, interactive physical phone.
                     if (DirectPhoneScreenPolicy.requiresInteractivePhysicalScreen(name) && !ready(s))
                         return@attempt GerIntentAttempt.Done(fail("needs_user", phoneStateCause()))
-                    if (sensitive(s)) return@attempt GerIntentAttempt.Done(fail("needs_user"))
+                    refusal(s)?.let { return@attempt GerIntentAttempt.Done(refused(it)) }
                     when (name) {
                         "phone_observe", "phone_list_apps" -> {
-                            if (sensitive(s)) GerIntentAttempt.Done(fail("needs_user"))
+                            val before = refusal(s)
+                            if (before != null) GerIntentAttempt.Done(refused(before))
                             else {
                                 val observed = s.tools.executeRead(Part.ToolCall(UUID.randomUUID().toString(), name, "{}")).content
-                                when {
-                                    !scheduler.ger.canUseSlot(sessionOwner) -> GerIntentAttempt.Blocked("task_running")
-                                    sensitive(s) -> GerIntentAttempt.Done(fail("needs_user"))
-                                    else -> GerIntentAttempt.Done(observed)
-                                }
+                                if (!scheduler.ger.canUseSlot(sessionOwner)) GerIntentAttempt.Blocked("task_running")
+                                else refusal(s)?.let { GerIntentAttempt.Done(refused(it)) } ?: GerIntentAttempt.Done(observed)
                             }
                         }
                         "phone_screenshot" -> {
@@ -916,15 +920,31 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         for ((key, value) in OpenGate.fields(hands, refusal, mode)) put(key, value)
     }
 
-    private suspend fun sensitive(s: Session): Boolean {
+    /** Why the session's screen refuses a read or an action right now (see [DirectPhoneReads.refusal]), or null. */
+    private suspend fun refusal(s: Session): String? {
         replaceDeadDisplay(s)
-        return DirectPhoneReads.sensitive(s.screen)
+        val reason = DirectPhoneReads.refusal(s.screen) ?: return null
+        if (reason == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) noteCaptureRefusal(s)
+        return reason
+    }
+
+    /** The answer for a [refusal]: `needs_user` as it always was, with a black frame named as its cause. */
+    private fun refused(reason: String) = fail(DirectPhoneReads.NEEDS_USER, reason.takeUnless { it == DirectPhoneReads.NEEDS_USER })
+
+    /**
+     * One link line per refusal on a black frame: how old the cached frame is and whether the freshness guard was on.
+     * A frame minutes old on a screen that did not redraw is the stale-frame lockout; a fresh one is a real black
+     * screen. Behaviour does not change here; this only makes the next occurrence tell the two apart. No screen content.
+     */
+    private fun noteCaptureRefusal(s: Session) {
+        val frame = runCatching { s.androidScreen()?.frameDiagnostics() }.getOrNull() ?: "screen=none"
+        runCatching { GadgetLink.log("link: capture refused $frame hands=${handsOf(s).word}") }
     }
 
     private suspend fun screenshot(s: Session): JsonObject {
-        if (sensitive(s)) return fail("needs_user")
+        refusal(s)?.let { return refused(it) }
         val png = s.screen.screenshotPng() ?: return fail("screenshot_unavailable")
-        if (sensitive(s)) return fail("needs_user")
+        refusal(s)?.let { return refused(it) }
         return when (val encoded = compressPhoneScreenshot(png, DirectPhoneReads.MCP_SCREENSHOT_BYTES)) {
             null -> fail("screenshot_unavailable")
             EncodedPhoneScreenshot.TooLarge -> fail("payload_too_large")
@@ -994,7 +1014,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             val name = (cmd["name"] as? JsonPrimitive)?.contentOrNull ?: return GerIntentAttempt.Done(fail("invalid_commands"))
             if (name !in ACTIONS) return GerIntentAttempt.Done(fail("invalid_commands"))
             val params = cmd["arguments"] as? JsonObject ?: JsonObject(emptyMap())
-            if (!ready(s) || sensitive(s)) return GerIntentAttempt.Done(fail("needs_user"))
+            DirectPhonePreflight.first(
+                opening = name == "phone_launch_app" && DirectPhoneMainLaunch.target(params) == DirectPhoneMainLaunch.Target.Virtual,
+                notReady = { if (ready(s)) null else fail("needs_user") },
+                openRefusal = { openRefusal(s) },
+                screenRefusal = { refusal(s)?.let(::refused) },
+            )?.let { return GerIntentAttempt.Done(it) }
             launchBlocker(s, name, params)?.let { return GerIntentAttempt.Blocked(it) }
             // A deterministic ID per step makes a completed step non-replayable,
             // even if the MCP connection dies after step N and before the reply.
@@ -1087,8 +1112,14 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (keyNeedsMissingHelper(s, external, args)) return GerIntentAttempt.Done(fail("helper_required"))
         if (busy() || !app.resources.ger.canUseSlot(directOwner(s.owner)))
             return GerIntentAttempt.Blocked("task_running")
-        if (!ready(s)) return GerIntentAttempt.Done(fail("needs_user", phoneStateCause()))
-        if (sensitive(s)) return GerIntentAttempt.Done(fail("needs_user"))
+        // Phone, then helper, then screen (see [DirectPhonePreflight]); the opening check is repeated below once
+        // the screen exists.
+        DirectPhonePreflight.first(
+            opening = external == "phone_launch_app" && launchTarget == DirectPhoneMainLaunch.Target.Virtual,
+            notReady = { if (ready(s)) null else fail("needs_user", phoneStateCause()) },
+            openRefusal = { openRefusal(s) },
+            screenRefusal = { refusal(s)?.let(::refused) },
+        )?.let { return GerIntentAttempt.Done(it) }
         val actionArgs = if (s.link != null) {
             if (gadgetSession(s.link) !== s) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
             // Nothing has executed for this step yet: report the refusal as this step's result

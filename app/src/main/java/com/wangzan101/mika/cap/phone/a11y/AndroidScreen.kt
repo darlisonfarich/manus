@@ -2327,6 +2327,16 @@ class AndroidScreen(
         return runCatching { FrameMath.lumaGrid(bmp.width, bmp.height, bmp::getPixel) }.getOrNull()
     }
 
+    /**
+     * 黑帧拒绝时写进链路日志的一行:缓存帧多旧、新鲜度保护开没开、它是不是黑的。没有画面内容。
+     * 帧只在虚拟屏重绘时才来,静止的屏会一直留着上一帧;帧龄能分出「卡住的旧黑帧」和「真黑屏」。
+     */
+    internal fun frameDiagnostics(): String {
+        val current = display.current ?: return "frame=no_display"
+        val age = FrameFreshness.ageMs(System.nanoTime(), current.lastFrameAt()) ?: return "frame=none"
+        return "frame_age_ms=$age guard=${if (frameGuardSince != null) "on" else "off"} black=${frameBlack() ?: "unknown"}"
+    }
+
     /** 画面是否全黑;安全窗口和虚拟屏合成失败都可能产生这种帧,不能单靠它判原因。 */
     private fun frameBlack(): Boolean? {
         val bmp = display.current?.frames?.value ?: return null

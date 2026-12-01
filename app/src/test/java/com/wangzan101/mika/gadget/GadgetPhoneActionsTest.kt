@@ -61,6 +61,19 @@ class GadgetPhoneActionsTest {
         assertNull(code("""{"ok":false,"error":"private user content"}""").detail)
     }
 
+    @Test fun aBlackFrameRefusalKeepsItsNameOnTheWire() {
+        fun err(raw: String) = GadgetPhoneActions.result("phone.tap", json(raw)) as CommandResult.Err
+        // The host refuses with the stable `needs_user` and names the black frame as the cause; the link says which.
+        val black = err("""{"ok":false,"error":"needs_user","cause":"display_capture_unavailable","executed":false}""")
+        assertEquals(ErrorCode.LOCAL_GATE_DENIED, black.code)
+        assertEquals("display_capture_unavailable", black.detail)
+        val batch = (GadgetPhoneActions.result("phone.run_batch",
+            json("""{"ok":false,"results":[{"ok":false,"error":"needs_user","cause":"display_capture_unavailable"}]}""")) as CommandResult.Err)
+        assertEquals("display_capture_unavailable", batch.detail)
+        // A real protected surface still says needs_user.
+        assertEquals("needs_user", err("""{"ok":false,"error":"needs_user"}""").detail)
+    }
+
     @Test fun aMissingPreconditionIsAnImmediateUnavailableThatNamesTheReason() {
         fun err(raw: String) = GadgetPhoneActions.result("phone.tap", json(raw)) as CommandResult.Err
         // No session in time: not a slow command. The caller learns it is unavailable, and why.
