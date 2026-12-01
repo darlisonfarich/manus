@@ -305,4 +305,138 @@ class HelperlessRecoveryTest {
         }
         assertEquals("com.android.shell", ShellWindowPermission.PACKAGE)
     }
+
+    // ---- B1: the list reading is cross-checked with the per-uid answer (build 57, review B1) ----
+
+    @Test fun theUidAnswerGrantsWhatTheListMissed() {
+        // The false negative the review names: the shared shell uid holds the permission, the package's own list
+        // does not show it granted. dumpsys on the real device (2026-12-01) says granted=true.
+        assertEquals("granted", ShellWindowPermission.resolve(byList = false, byUid = true))
+    }
+
+    @Test fun missingIsOnlyDeclaredWhenBothReadingsAgree() {
+        assertEquals("missing", ShellWindowPermission.resolve(byList = false, byUid = false))
+        assertEquals("missing", ShellWindowPermission.resolve(byList = null, byUid = false))
+    }
+
+    @Test fun anUnconfirmedListMissReadsUnknown() {
+        assertEquals("unknown", ShellWindowPermission.resolve(byList = false, byUid = null))
+        assertEquals("unknown", ShellWindowPermission.resolve(byList = null, byUid = null))
+    }
+
+    @Test fun aListGrantTheUidDeniesReadsUnknownNotGranted() {
+        assertEquals("unknown", ShellWindowPermission.resolve(byList = true, byUid = false))
+    }
+
+    @Test fun anUncontestedGrantReadsGrantedEitherWay() {
+        assertEquals("granted", ShellWindowPermission.resolve(byList = true, byUid = true))
+        assertEquals("granted", ShellWindowPermission.resolve(byList = true, byUid = null))
+        assertEquals("granted", ShellWindowPermission.resolve(byList = null, byUid = true))
+    }
+
+    // ---- B2: the mode switch must not flash hands=ausentes (build 57, review B2) ----
+
+    @Test fun aScreenOfTheWrongKindStillCountsAsStandingForTheHands() {
+        assertTrue(DisplayHealth.screenAlive(null))
+        assertTrue(DisplayHealth.screenAlive(DisplayHealth.MODE_CHANGED))
+        assertEquals(Hands.Partial, Hands.of(helperUp = false, adopted = false, screenAlive = DisplayHealth.screenAlive(DisplayHealth.MODE_CHANGED)))
+        assertEquals(Hands.Complete, Hands.of(helperUp = true, adopted = true, screenAlive = DisplayHealth.screenAlive(DisplayHealth.MODE_CHANGED)))
+    }
+
+    @Test fun aScreenReallyLostDoesNotCountAsStanding() {
+        assertFalse(DisplayHealth.screenAlive(DisplayHealth.GONE))
+        assertFalse(DisplayHealth.screenAlive(DisplayHealth.NOT_OWNED))
+        assertFalse(DisplayHealth.screenAlive(DisplayHealth.UNKNOWN))
+        assertEquals(Hands.Absent, Hands.of(helperUp = true, adopted = true, screenAlive = DisplayHealth.screenAlive(DisplayHealth.GONE)))
+    }
+
+    // ---- M2: adoption refusals back off, then fall back by name (build 57, review M2) ----
+
+    @Test fun adoptionRefusalsBackOffAndFireTheFallbackOnce() {
+        val policy = AdoptPolicy()
+        val helper = Any()
+        assertTrue(policy.shouldTry(helper, 7, nowMs = 0))
+        assertFalse(policy.noteRefusal(helper, 7, nowMs = 0))
+        assertEquals(1, policy.refusals(helper, 7))
+        assertFalse(policy.shouldTry(helper, 7, nowMs = 1_999)) // first backoff: 2 s
+        assertTrue(policy.shouldTry(helper, 7, nowMs = 2_000))
+        assertFalse(policy.noteRefusal(helper, 7, nowMs = 2_000))
+        assertFalse(policy.shouldTry(helper, 7, nowMs = 5_999)) // second backoff: 4 s
+        assertTrue(policy.noteRefusal(helper, 7, nowMs = 6_000)) // third refusal: the fallback fires
+        assertFalse(policy.shouldTry(helper, 7, nowMs = 1_000_000)) // and stays quiet for this screen
+        assertFalse(policy.noteRefusal(helper, 7, nowMs = 1_000_000)) // the fallback never fires twice
+    }
+
+    @Test fun anAcceptedAdoptionResetsTheRefusalHistory() {
+        val policy = AdoptPolicy()
+        val helper = Any()
+        policy.noteRefusal(helper, 7, nowMs = 0)
+        policy.noteRefusal(helper, 7, nowMs = 2_000)
+        policy.noteAccepted(helper, 7)
+        assertEquals(0, policy.refusals(helper, 7))
+        assertTrue(policy.shouldTry(helper, 7, nowMs = 2_001))
+    }
+
+    @Test fun aNewHelperStartsWithACleanRefusalCount() {
+        val policy = AdoptPolicy()
+        val first = Any()
+        val second = Any()
+        repeat(3) { policy.noteRefusal(first, 7, nowMs = it * 10_000L) }
+        assertFalse(policy.shouldTry(first, 7, nowMs = 100_000))
+        assertTrue(policy.shouldTry(second, 7, nowMs = 100_000))
+        assertEquals(0, policy.refusals(second, 7))
+    }
+
+    @Test fun refusalStateIsPerScreenAndForgettable() {
+        val policy = AdoptPolicy()
+        val helper = Any()
+        policy.noteRefusal(helper, 7, nowMs = 0)
+        assertTrue(policy.shouldTry(helper, 8, nowMs = 0))
+        policy.forget(7)
+        assertEquals(0, policy.refusals(helper, 7))
+        assertTrue(safeWord.matches(AdoptPolicy.CAUSE))
+    }
+
+    // ---- M3: a screen is gone by time, and rebuilds are budgeted (build 57, review M3) ----
+
+    @Test fun aScreenMissingForLessThanTheGraceIsKept() {
+        val watch = DisplayListingWatch()
+        assertEquals(true, watch.listed(7, present = false, nowMs = 0))
+        assertEquals(true, watch.listed(7, present = false, nowMs = 1_999))
+        assertEquals(false, watch.listed(7, present = false, nowMs = 2_000))
+    }
+
+    @Test fun aScreenThatReappearsRestartsItsGrace() {
+        val watch = DisplayListingWatch()
+        watch.listed(7, present = false, nowMs = 0)
+        assertEquals(true, watch.listed(7, present = true, nowMs = 1_500))
+        assertEquals(true, watch.listed(7, present = false, nowMs = 1_600))
+        assertEquals(true, watch.listed(7, present = false, nowMs = 3_599))
+        assertEquals(false, watch.listed(7, present = false, nowMs = 3_600))
+    }
+
+    @Test fun anUnanswerableListingAsksNothingOfTheWatch() {
+        val watch = DisplayListingWatch()
+        assertNull(watch.listed(7, present = null, nowMs = 0))
+        assertEquals(true, watch.listed(7, present = false, nowMs = 0))
+    }
+
+    @Test fun theRebuildBudgetCapsAndThenTheWindowSlides() {
+        val watch = DisplayListingWatch()
+        // Three screens go missing for good inside the window: three rebuilds are spent.
+        for (id in 7..9) {
+            watch.listed(id, present = false, nowMs = 0)
+            assertEquals(false, watch.listed(id, present = false, nowMs = 2_000))
+        }
+        assertFalse(watch.capped)
+        // The fourth one would loop forever on a system that never lists the app's screens: it is kept, by name.
+        watch.listed(10, present = false, nowMs = 3_000)
+        assertEquals(true, watch.listed(10, present = false, nowMs = 5_000))
+        assertTrue(watch.capped)
+        assertTrue(safeWord.matches(DisplayListingWatch.CAPPED))
+        // After the window the budget is back.
+        watch.listed(11, present = false, nowMs = 63_000)
+        assertEquals(false, watch.listed(11, present = false, nowMs = 65_000))
+        assertFalse(watch.capped)
+    }
 }

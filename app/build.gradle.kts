@@ -50,6 +50,14 @@ android {
         targetCompatibility = JavaVersion.VERSION_17
     }
 
+    // Unit tests run against the SDK stubs, where every framework method throws "not mocked". Returning default
+    // values lets JVM tests instantiate framework-backed classes (e.g. RoutedShell, an AIDL Stub whose constructor
+    // calls Binder.attachInterface) without Robolectric; tests that need a real framework behaviour belong in
+    // androidTest. (build 57, RoutedShellTest.)
+    testOptions {
+        unitTests.isReturnDefaultValues = true
+    }
+
     // 评测任务集(仓库根目录 eval/tasks)打进测试包的 assets,真机评测跑器从那里读题
     sourceSets.getByName("androidTest").assets.srcDir(rootProject.file("eval/tasks"))
 
