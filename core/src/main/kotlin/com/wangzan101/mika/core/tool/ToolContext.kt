@@ -47,6 +47,11 @@ internal class ToolConfig(
     val runRecords: com.wangzan101.mika.core.record.RunRecords? = null,
     /** 用户配置并启用的网页搜索;为空时不提供 web_search。 */
     val webSearch: com.wangzan101.mika.core.search.WebSearch? = null,
+    /**
+     * 动作前后看界面判实际效果(见 ScreenSession.withEffect)。远端代理的会话(Gadget Link)不要结果里的效果,
+     * 关掉就省下动作前一眼、动作后一眼和没变时的重看(build 61,提速)。
+     */
+    val reportEffects: Boolean = true,
 )
 
 /**

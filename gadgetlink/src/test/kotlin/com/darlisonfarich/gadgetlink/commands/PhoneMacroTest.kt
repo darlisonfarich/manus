@@ -308,6 +308,20 @@ class PhoneMacroTest {
     }
 
     @Test
+    fun aVolumeStepSetsTheLevelInOneAction() {
+        // Build 61: the volume is one phone.volume with the level, never a run of single steps.
+        val phone = FakePhone(screen = "playing")
+        ok(run(phone, json("""{"request_id": "r8", "steps": [{"op": "media", "action": "next"}, {"op": "volume", "level": 35}]}""")))
+        assertEquals(listOf("phone.media", "phone.volume"), phone.acts.map { it.first })
+        assertEquals(35, phone.acts[1].second["level"]!!.jsonPrimitive.content.toInt())
+        for (bad in listOf("""{"op":"volume","level":101}""", """{"op":"volume","level":"35"}""", """{"op":"volume"}""",
+            """{"op":"volume","level":35,"direction":"up"}""")) {
+            val r = err(run(FakePhone(), json("""{"request_id":"b","steps":[$bad]}""")))
+            assertTrue(r.detail, r.detail!!.startsWith("invalid_macro step=1"))
+        }
+    }
+
+    @Test
     fun selectorsMatchExactContainsPrefixRoleAndIndexTopToBottom() {
         val phone = FakePhone(screen = "ytm_results")
         val s = PhoneMacro.screen(phone.tree())
@@ -377,7 +391,7 @@ class PhoneMacroTest {
         assertTrue(catalog.find(PhoneMacro.NAME)!!.writes)
         assertEquals(null, catalog.find("phone.tap"))
         assertEquals(CommandCatalog.museManus().announced.size + 1, catalog.announced.size)
-        assertEquals(29, CommandCatalog.museManus(emptyList(), includeStubs = true, extraCommands = listOf(macro)).announcedStubs)
+        assertEquals(PhoneCatalog.stubs().size, CommandCatalog.museManus(emptyList(), includeStubs = true, extraCommands = listOf(macro)).announcedStubs)
     }
 
     @Test

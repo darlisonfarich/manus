@@ -32,6 +32,9 @@ internal object GadgetPhoneActions {
         "phone.cancel" to setOf("closed", "cancelledIntents", "closePending"),
         // Build 61: Show taps and Pointer location through the helper (TouchOverlays); not a screen action, never a batch step.
         "phone.touch_overlays" to setOf("show_touches", "pointer_location"),
+        // Build 61: the level the phone now has (read back), and the media key that was sent.
+        "phone.volume" to setOf("level", "index", "max", "muted"),
+        "phone.media" to setOf("action"),
     )
 
     /**

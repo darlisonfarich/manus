@@ -54,7 +54,7 @@ object PhoneMacro {
     private const val MAX_ROW = 4
     private const val MAX_REPORT = 3
 
-    val OPS = setOf("open_app", "tap_text", "tap_desc", "type_text", "wait_text", "media", "key", "wait_ms")
+    val OPS = setOf("open_app", "tap_text", "tap_desc", "type_text", "wait_text", "media", "volume", "key", "wait_ms")
     private val MEDIA = setOf("next", "previous", "play_pause")
     private val KEYS = setOf("back", "home", "enter")
     private val MATCHES = setOf("exact", "contains", "prefix")
@@ -77,6 +77,8 @@ object PhoneMacro {
         class Type(val text: String, val field: Selector?, val enter: Boolean, val timeoutMs: Long) : Step("type_text")
         class WaitText(val selector: Selector, val timeoutMs: Long) : Step("wait_text")
         class Media(val action: String) : Step("media")
+        /** Build 61: o volume de mídia do celular direto no nível (phone.volume level), sem tela. */
+        class Volume(val level: Int) : Step("volume")
         class Key(val key: String) : Step("key")
         class WaitMs(val ms: Long) : Step("wait_ms")
     }
@@ -96,7 +98,7 @@ object PhoneMacro {
             "each through the same checked read and gated action path as the single phone.* commands (no round trip " +
             "between steps). Ops: open_app{package,cold?,target?}, tap_text/tap_desc{text|any,match?,role?,index?,timeout_ms?}, " +
             "type_text{text,field?,field_match?,enter?,timeout_ms?}, wait_text{text|any,match?,role?,timeout_ms?}, " +
-            "media{action: next|previous|play_pause}, key{key: back|home|enter}, wait_ms{ms}. match: exact (default), " +
+            "media{action: next|previous|play_pause}, volume{level: 0-100}, key{key: back|home|enter}, wait_ms{ms}. match: exact (default), " +
             "contains or prefix, case-insensitive; the first match is the topmost on screen. \"{{name}}\" in any text is " +
             "replaced by vars.name. Stops at the first failing step; the error detail names the step, op, completed " +
             "count and reason. Success returns per-step results, the last tapped element and its row, and the optional report.",
@@ -189,6 +191,12 @@ object PhoneMacro {
             "media" -> {
                 checkKeys(where, o, setOf("op", "action"))
                 Step.Media(str(where, o, "action")?.takeIf { it in MEDIA } ?: throw Invalid("invalid_macro $where field=action"))
+            }
+            "volume" -> {
+                checkKeys(where, o, setOf("op", "level"))
+                val level = (o["level"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+                    ?.takeIf { it in 0..100 } ?: throw Invalid("invalid_macro $where field=level")
+                Step.Volume(level)
             }
             "key" -> {
                 checkKeys(where, o, setOf("op", "key"))
@@ -390,6 +398,7 @@ object PhoneMacro {
                 emptyMap()
             }
             is Step.Media -> { act("phone.media", mapOf("action" to JsonPrimitive(step.action))); emptyMap() }
+            is Step.Volume -> { act("phone.volume", mapOf("level" to JsonPrimitive(step.level))); emptyMap() }
             is Step.Key -> {
                 when (step.key) {
                     "back" -> act("phone.press_back", emptyMap())

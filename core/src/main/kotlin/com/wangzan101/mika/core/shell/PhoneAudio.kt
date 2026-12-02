@@ -1,0 +1,70 @@
+package com.wangzan101.mika.core.shell
+
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
+import kotlin.math.roundToInt
+
+/**
+ * Volume e mídia do celular numa chamada (build 61, velocidade).
+ *
+ * Antes o `phone_volume` andava um passo de tecla por chamada, numa tela do agente, atrás da fila de ações e com o celular
+ * desbloqueado: um ajuste virava dezenas de chamadas (a rajada de 15 em paralelo deu 6 timeouts). E o `phone_media` falhava
+ * sem um app aberto na janela do agente, embora tecla de mídia seja global no Android. Agora os dois são do aparelho, não da
+ * tela: `level` (0–100 % do volume de mídia) põe o volume direto; `direction` ainda anda um passo; a mídia vai para o
+ * player ativo do celular. Puro: o app aplica com o AudioManager.
+ */
+object PhoneAudio {
+    enum class Direction { UP, DOWN, MUTE }
+
+    sealed interface Plan {
+        data class SetLevel(val percent: Int) : Plan
+        data class Step(val direction: Direction) : Plan
+        data class Media(val keyCode: Int, val action: String) : Plan
+        data class Invalid(val error: String) : Plan
+    }
+
+    /** KeyEvent.KEYCODE_MEDIA_*: o mesmo número no Android. */
+    private val MEDIA = mapOf("play_pause" to 85, "stop" to 86, "next" to 87, "previous" to 88)
+
+    /** Exatamente um de `level` (inteiro 0–100) e `direction` (up, down, mute). */
+    fun volume(args: JsonObject): Plan {
+        val bad = Plan.Invalid("invalid_volume")
+        val levelArg = args["level"] as? JsonPrimitive
+        val directionArg = (args["direction"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        if ((levelArg == null) == (directionArg == null)) return bad
+        if (levelArg != null) {
+            if (levelArg.isString) return bad
+            val level = levelArg.content.toIntOrNull() ?: return bad
+            return if (level in 0..100) Plan.SetLevel(level) else bad
+        }
+        return when (directionArg) {
+            "up" -> Plan.Step(Direction.UP)
+            "down" -> Plan.Step(Direction.DOWN)
+            "mute" -> Plan.Step(Direction.MUTE)
+            else -> bad
+        }
+    }
+
+    fun media(args: JsonObject): Plan {
+        val action = (args["action"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        val code = action?.let(MEDIA::get) ?: return Plan.Invalid("invalid_media_action")
+        return Plan.Media(code, action)
+    }
+
+    /** O índice do aparelho para [percent] na faixa [min]..[max] do stream. */
+    fun index(percent: Int, min: Int, max: Int): Int =
+        (min + (percent.coerceIn(0, 100) * (max - min) / 100.0)).roundToInt().coerceIn(min, max)
+
+    /** O percentual que o índice [index] representa na faixa [min]..[max]. */
+    fun percent(index: Int, min: Int, max: Int): Int =
+        if (max <= min) 0 else ((index - min) * 100.0 / (max - min)).roundToInt().coerceIn(0, 100)
+
+    /** O que vai para o diário: só o pedido, em vocabulário fixo. */
+    fun audited(plan: Plan): String = when (plan) {
+        is Plan.SetLevel -> "level=${plan.percent}"
+        is Plan.Step -> "direction=${plan.direction.name.lowercase()}"
+        is Plan.Media -> "action=${plan.action}"
+        is Plan.Invalid -> "invalid"
+    }
+}
