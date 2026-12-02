@@ -52,8 +52,12 @@ data class Identity(val mac: String) {
     }
 }
 
-/** O diretório de estado, igual ao do SDK: identity.json, pairing.json e sdk_token. */
-class GadgetState(val dir: File) {
+/**
+ * O diretório de estado, igual ao do SDK: identity.json, pairing.json e sdk_token.
+ * [onChange] é chamado depois de cada gravação ou remoção (a cópia de resgate, build 58); falha nele nunca derruba
+ * a gravação.
+ */
+class GadgetState(val dir: File, private val onChange: () -> Unit = {}) {
     companion object {
         const val IDENTITY_FILE = "identity.json"
         const val PAIRING_FILE = "pairing.json"
@@ -83,11 +87,19 @@ class GadgetState(val dir: File) {
 
     /** Grava atômico: quem cair no meio deixa o arquivo velho ou o novo, nunca metade. */
     @Synchronized
-    fun saveJson(name: String, data: JsonObject) = writeAtomic(name, pretty.encodeToString(JsonObject.serializer(), data) + "\n")
+    fun saveJson(name: String, data: JsonObject) {
+        writeAtomic(name, pretty.encodeToString(JsonObject.serializer(), data) + "\n")
+        changed()
+    }
 
     @Synchronized
     fun delete(name: String) {
         File(dir, name).delete()
+        changed()
+    }
+
+    private fun changed() {
+        runCatching(onChange)
     }
 
     fun loadOrCreateIdentity(randomBytes: ((Int) -> ByteArray)? = null): Identity {
@@ -113,6 +125,7 @@ class GadgetState(val dir: File) {
         val trimmed = token.trim()
         require(isValidSdkToken(trimmed)) { "the SDK token is not valid; copy it again from gadgets.muse.ai" }
         writeAtomic(SDK_TOKEN_FILE, trimmed)
+        changed()
     }
 
     fun pairing(): JsonObject? = loadJson(PAIRING_FILE)
