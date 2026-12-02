@@ -103,6 +103,7 @@ class LinkGateMatrixTest {
         "phone.wake", "phone.unlock", "phone.approval_issue", "phone.open_app", "phone.tap",
         "phone.type_text", "phone.scroll", "phone.swipe", "phone.gesture", "phone.press_key",
         "phone.volume", "phone.media", "phone.press_back", "phone.run_batch", "phone.cancel",
+        "phone.touch_overlays",
     )
 
     private fun dispatcher(state: LinkGateState): CommandDispatcher =

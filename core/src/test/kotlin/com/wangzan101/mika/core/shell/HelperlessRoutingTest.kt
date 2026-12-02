@@ -11,63 +11,81 @@ class HelperlessRoutingTest {
     private val helperA = Any()
     private val helperB = Any()
 
-    @Test fun newDisplayKeepsTheTrustedHelperDisplayWhileTheHelperLivesAndFallsToTheAppWithout() {
-        assertEquals(ShellOwner.Helper, HelperlessRouting.newDisplayOwner(helperUp = true))
-        assertEquals(ShellOwner.InApp, HelperlessRouting.newDisplayOwner(helperUp = false))
-    }
-
     @Test fun callsWithoutADisplayGoToTheHelperOnlyWhenItIsAlive() {
         assertEquals(ShellOwner.Helper, HelperlessRouting.globalOwner(true))
         assertEquals(ShellOwner.InApp, HelperlessRouting.globalOwner(false))
     }
 
-    @Test fun aDisplayIsAnsweredByWhoeverMadeIt() {
+    @Test fun anAppScreenIsAnsweredByTheAppUntilTheHelperTakesItOver() {
         val ledger = DisplayLedger()
-        ledger.record(7, ShellOwner.Helper, helperA)
-        ledger.record(9, ShellOwner.InApp)
-        assertEquals(ShellOwner.Helper, HelperlessRouting.displayOwner(ledger, 7, helperUp = true))
-        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 9, helperUp = true))
-        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 9, helperUp = false))
+        ledger.record(9)
+        // Helper up but the screen not taken over yet: the app answers (tap/read/capture through accessibility).
+        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 9, helperA))
+        ledger.adopt(9, helperA)
+        assertEquals(ShellOwner.Helper, HelperlessRouting.displayOwner(ledger, 9, helperA))
     }
 
-    @Test fun aHelperDisplayWhoseHelperDiedIsNotSentToTheDeadHelper() {
+    @Test fun theScreenSurvivesTheHelperAndIsAnsweredByTheAppWhileItIsGone() {
         val ledger = DisplayLedger()
-        ledger.record(7, ShellOwner.Helper, helperA)
-        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 7, helperUp = false))
+        ledger.record(9)
+        ledger.adopt(9, helperA)
+        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 9, null))
+        assertTrue("the screen is still the session's", ledger.known(9))
+        assertEquals(DisplayMode.AppOwned, ledger.modeOf(9))
     }
 
-    @Test fun anUnknownDisplayFallsBackToTheGlobalRule() {
+    @Test fun aReturningHelperIsHandedTheSameScreenWithNothingRebuilt() {
         val ledger = DisplayLedger()
-        assertEquals(ShellOwner.Helper, HelperlessRouting.displayOwner(ledger, 3, helperUp = true))
-        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 3, helperUp = false))
+        ledger.record(9)
+        ledger.adopt(9, helperA)
+        // helperA died; helperB is a new process (a new connection): the old identity no longer counts.
+        assertFalse(ledger.adoptedBy(9, helperB))
+        assertEquals(listOf(9), ledger.pending(helperB))
+        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 9, helperB))
+        ledger.adopt(9, helperB)
+        assertTrue(ledger.pending(helperB).isEmpty())
+        assertEquals(ShellOwner.Helper, HelperlessRouting.displayOwner(ledger, 9, helperB))
+        assertTrue(ledger.known(9))
     }
 
-    @Test fun orphanedMeansAHelperDisplayOutlivedItsHelper() {
+    @Test fun nothingIsPendingWithoutAHelper() {
         val ledger = DisplayLedger()
-        assertFalse(ledger.orphaned(null))
-        ledger.record(7, ShellOwner.Helper, helperA)
-        assertFalse(ledger.orphaned(helperA))
-        assertTrue("helper gone", ledger.orphaned(null))
-        assertTrue("helper replaced by a new process", ledger.orphaned(helperB))
+        ledger.record(1)
+        ledger.record(2)
+        assertTrue(ledger.pending(null).isEmpty())
+        assertEquals(listOf(1, 2), ledger.pending(helperA))
     }
 
-    @Test fun anAppDisplayIsNeverOrphanedByTheHelper() {
+    @Test fun aHelperScreenIsHeldByTheHelperThatMadeItAndByNobodyAfter() {
         val ledger = DisplayLedger()
-        ledger.record(9, ShellOwner.InApp, helperToken = helperA)
-        assertFalse(ledger.orphaned(null))
-        assertFalse(ledger.orphaned(helperB))
+        ledger.recordHelperOwned(7, helperA)
+        assertEquals(DisplayMode.HelperOwned, ledger.modeOf(7))
+        assertEquals(ShellOwner.Helper, HelperlessRouting.displayOwner(ledger, 7, helperA))
+        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 7, null))
+        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 7, helperB))
+        // A helper screen is never "pending": a new helper cannot take another helper's screen over.
+        assertTrue(ledger.pending(helperB).isEmpty())
+        // ...and adopt() does not turn it into an app screen.
+        ledger.adopt(7, helperB)
+        assertFalse(ledger.adoptedBy(7, helperB))
+    }
+
+    @Test fun anUnknownDisplayIsAnsweredByTheApp() {
+        val ledger = DisplayLedger()
+        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 3, helperA))
+        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 3, null))
+        assertNull(ledger.modeOf(3))
     }
 
     @Test fun forgetAndClearDropEntries() {
         val ledger = DisplayLedger()
-        ledger.record(1, ShellOwner.InApp)
-        ledger.record(2, ShellOwner.Helper, helperA)
+        ledger.record(1)
+        ledger.recordHelperOwned(2, helperA)
         ledger.forget(1)
-        assertNull(ledger.ownerOf(1))
+        assertFalse(ledger.known(1))
         assertEquals(setOf(2), ledger.ids())
         ledger.clear()
         assertTrue(ledger.ids().isEmpty())
-        assertFalse(ledger.orphaned(null))
     }
 
     @Test fun withTheHelperAliveEveryKeyKeepsGoingThroughIt() {
@@ -90,30 +108,52 @@ class HelperlessRoutingTest {
     }
 
     @Test fun theOwnerOfTheDisplayDecidesWhetherAKeyNeedsTheMissingHelperNotWhetherAHelperIsUpNow() {
-        // M1: a display the app made keeps being answered by the app even after a helper appears.
+        // A screen the helper has not taken over is still answered by the app, even with a helper process up.
         val ledger = DisplayLedger()
-        ledger.record(5, ShellOwner.InApp)
-        ledger.record(6, ShellOwner.Helper, helperA)
-        val appOwner = HelperlessRouting.displayOwner(ledger, 5, helperUp = true)
-        val helperOwner = HelperlessRouting.displayOwner(ledger, 6, helperUp = true)
-        assertEquals(ShellOwner.InApp, appOwner)
-        assertEquals(ShellOwner.Helper, helperOwner)
-        for (home in listOf(66, 67, 61)) {
-            assertTrue("key $home on the app's display, helper up", HelperlessRouting.keyNeedsMissingHelper(appOwner, home))
-            assertFalse("key $home on the helper's display", HelperlessRouting.keyNeedsMissingHelper(helperOwner, home))
+        ledger.record(5)
+        ledger.record(6)
+        ledger.adopt(6, helperA)
+        val untaken = HelperlessRouting.displayOwner(ledger, 5, helperA)
+        val taken = HelperlessRouting.displayOwner(ledger, 6, helperA)
+        assertEquals(ShellOwner.InApp, untaken)
+        assertEquals(ShellOwner.Helper, taken)
+        for (home in listOf(67, 61)) {
+            assertTrue("key $home on a screen the helper has not taken over", HelperlessRouting.keyNeedsMissingHelper(untaken, home))
+            assertFalse("key $home on a screen the helper holds", HelperlessRouting.keyNeedsMissingHelper(taken, home))
         }
-        // Keys the app can deliver are never refused on its own display.
-        for (ok in listOf(24, 85, 4)) assertFalse(HelperlessRouting.keyNeedsMissingHelper(appOwner, ok))
-        assertFalse(HelperlessRouting.keyNeedsMissingHelper(appOwner, 23, sdk = 34))
-        assertTrue(HelperlessRouting.keyNeedsMissingHelper(appOwner, 23, sdk = 30))
-        // A helper display whose helper died falls to the app, and then asks for the helper like any app display.
-        val orphan = HelperlessRouting.displayOwner(ledger, 6, helperUp = false)
-        assertEquals(ShellOwner.InApp, orphan)
-        assertTrue(HelperlessRouting.keyNeedsMissingHelper(orphan, 66))
+        // Keys the app can deliver are never refused on its own route.
+        for (ok in listOf(24, 85, 4)) assertFalse(HelperlessRouting.keyNeedsMissingHelper(untaken, ok))
+        assertFalse(HelperlessRouting.keyNeedsMissingHelper(untaken, 23, sdk = 34))
+        assertTrue(HelperlessRouting.keyNeedsMissingHelper(untaken, 23, sdk = 30))
+        // The helper died: the same screen is the app's again, and keys that need the helper say so.
+        val afterDeath = HelperlessRouting.displayOwner(ledger, 6, null)
+        assertEquals(ShellOwner.InApp, afterDeath)
+        assertTrue(HelperlessRouting.keyNeedsMissingHelper(afterDeath, 67))
+    }
+
+    @Test fun editingKeysGoThroughTheAccessibilityInputMethodFromAndroid13() {
+        for (code in listOf(67, 112, 61, 62, 111, 122, 123, 92, 93)) {
+            assertEquals("key $code", KeyPath.AppImeKey, HelperlessRouting.keyPath(code, helperUp = false, sdk = 33))
+            assertEquals("key $code on Android 12", KeyPath.NeedsHelper, HelperlessRouting.keyPath(code, helperUp = false, sdk = 32))
+            assertFalse(HelperlessRouting.keyNeedsMissingHelper(ShellOwner.InApp, code, sdk = 35))
+        }
+        // MENU has no route without the helper.
+        assertEquals(KeyPath.NeedsHelper, HelperlessRouting.keyPath(82, helperUp = false, sdk = 35))
+    }
+
+    @Test fun enterIsTheFocusedFieldsKeyboardActionWithoutTheHelper() {
+        // Build 58: ACTION_IME_ENTER (Android 11+) presses the keyboard's action on the focused field.
+        for (code in listOf(66, 160)) {
+            assertEquals("key $code", KeyPath.AppImeEnter, HelperlessRouting.keyPath(code, helperUp = false, sdk = 30))
+            assertFalse(HelperlessRouting.keyNeedsMissingHelper(ShellOwner.InApp, code, sdk = 35))
+            assertTrue(HelperlessRouting.keyWorksWithoutHelper(code, sdk = 30))
+        }
+        assertEquals(KeyPath.NeedsHelper, HelperlessRouting.keyPath(66, helperUp = false, sdk = 29))
+        assertEquals(KeyPath.Helper, HelperlessRouting.keyPath(66, helperUp = true, sdk = 35))
     }
 
     @Test fun withoutTheHelperOnlyKeysWithNoAccessibilityOrAppRouteAreRefused() {
-        for (code in listOf(66, 67, 61, 82, 111)) {
+        for (code in listOf(67, 61, 82, 111)) {
             assertEquals("key $code", KeyPath.NeedsHelper, HelperlessRouting.keyPath(code, helperUp = false))
             assertFalse(HelperlessRouting.keyWorksWithoutHelper(code))
         }
@@ -205,24 +245,18 @@ class HelperlessRoutingTest {
     }
 
     /**
-     * Cold start (build 51): no display, no owner, a cold service. The first opening must find a session that is not
-     * orphaned and a route for the display it is about to create; nothing may need an earlier opening of the app.
+     * Cold start (build 51): no display, no owner, a cold service. The first opening finds nothing recorded and a route
+     * for the display it is about to create; nothing may need an earlier opening of the app.
      */
-    @Test fun aColdStartHasNoDisplayNoOwnerAndStillRoutesTheFirstOpeningToTheApp() {
+    @Test fun aColdStartHasNoDisplayNoModeAndStillRoutesTheFirstOpeningToTheApp() {
         val ledger = DisplayLedger()
         assertTrue("nothing recorded yet", ledger.ids().isEmpty())
-        assertNull(ledger.ownerOf(1))
-        assertFalse("a cold session is current before any display exists", ledger.orphaned(null))
-        // This is the first open after boot: display creation has to choose a creator without a prior Activity/session UI.
-        val owner = HelperlessRouting.newDisplayOwner(helperUp = false)
-        assertEquals(ShellOwner.InApp, owner)
-        // Before the ledger record is visible, routing the newly allocated ID still has a safe app-owned default.
-        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 12, helperUp = false))
-        ledger.record(12, owner)
-        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 12, helperUp = false))
-        // The first app launch can now run on that display; it does not need another open to warm the executor.
-        assertFalse("an app display never makes the session stale", ledger.orphaned(null))
-        assertFalse(ledger.orphaned(helperA))
+        assertNull(ledger.modeOf(1))
+        // Before the record is visible, routing the newly allocated id still has a safe app default.
+        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 12, null))
+        ledger.record(12)
+        assertEquals(ShellOwner.InApp, HelperlessRouting.displayOwner(ledger, 12, null))
+        assertEquals(DisplayMode.AppOwned, ledger.modeOf(12))
     }
 
     @Test fun aNamedColdOpeningFailureIsTheFixedBackgroundTokenOnlyWhenTheStartWasInTheBackground() {

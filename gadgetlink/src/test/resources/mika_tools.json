@@ -841,5 +841,29 @@
    "destructiveHint": true,
    "openWorldHint": false
   }
+ },
+ {
+  "name": "phone_touch_overlays",
+  "description": "Turn the Show taps and Pointer location developer overlays on or off through the helper, and answer the state the phone now has; without arguments, only read it. Only these two settings are reachable: never USB debugging or any other developer option. Needs the helper.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "show_touches": {
+     "type": "boolean",
+     "description": "Show taps: true turns it on, false turns it off."
+    },
+    "pointer_location": {
+     "type": "boolean",
+     "description": "Pointer location: true turns it on, false turns it off."
+    }
+   },
+   "required": [],
+   "additionalProperties": false
+  },
+  "annotations": {
+   "readOnlyHint": false,
+   "destructiveHint": true,
+   "openWorldHint": false
+  }
  }
 ]

@@ -64,6 +64,24 @@ class McpDirectPhoneToolsTest {
         assertFalse(tools.tools.first { it.name == "phone_media" }.readOnly)
     }
 
+    @Test fun theTouchOverlaysToolSwitchesOnlyTheTwoSettingsAndIsAWrite() = runTest {
+        // Build 61: Show taps and Pointer location through the helper, nothing else of Developer options.
+        val host = FakeHost()
+        val tools = McpTaskTools(com.wangzan101.mika.core.remote.RemoteTaskService(FakeRemoteTasks()), directPhone = host, phoneOwner = "owner-a")
+        val tool = tools.tools.single { it.name == McpPhoneTools.TOUCH_OVERLAYS }
+        assertEquals("phone_touch_overlays", tool.name)
+        assertFalse(tool.readOnly)
+        val schema = tools.definitions().single { it.jsonObject["name"]!!.jsonPrimitive.content == "phone_touch_overlays" }
+            .jsonObject["inputSchema"]!!.jsonObject
+        val props = schema["properties"]!!.jsonObject
+        assertEquals(setOf("show_touches", "pointer_location"), props.keys)
+        for ((_, p) in props) assertEquals("boolean", p.jsonObject["type"]!!.jsonPrimitive.content)
+        assertEquals("[]", schema["required"].toString())
+        assertEquals("false", schema["additionalProperties"].toString())
+        tools.call("phone_touch_overlays", buildJsonObject { put("show_touches", false); put("pointer_location", false) })
+        assertEquals(listOf("owner-a" to "phone_touch_overlays"), host.calls)
+    }
+
     @Test fun noArbitraryCommandsAreExported() {
         val tools = McpTaskTools(com.wangzan101.mika.core.remote.RemoteTaskService(FakeRemoteTasks()), directPhone = FakeHost(), phoneOwner = "a")
         val names = tools.definitions().map { it.jsonObject["name"]!!.jsonPrimitive.content }.toSet()

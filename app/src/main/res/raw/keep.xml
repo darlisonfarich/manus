@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Os sons dos canais de notificação são lidos pelo nome numa URI (TaskService.CHANNEL_SOUND), não por R.raw:
+     se o encolhimento de recursos for ligado um dia, sem esta linha eles sumiriam em silêncio. -->
+<resources xmlns:tools="http://schemas.android.com/tools"
+    tools:keep="@raw/muse_done,@raw/muse_confirm" />

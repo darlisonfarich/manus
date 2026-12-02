@@ -58,7 +58,11 @@ object GadgetLink {
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.ROOT)
 
     fun stateDir(context: Context) = File(context.applicationContext.filesDir, "gadgetlink/state")
-    fun state(context: Context) = GadgetState(stateDir(context))
+    /** O estado do link; cada gravação ou remoção regrava a cópia de resgate do pareamento ([PairingRescue.mirror]). */
+    fun state(context: Context): GadgetState {
+        val app = context.applicationContext
+        return GadgetState(stateDir(app)) { PairingRescue.mirror(app) }
+    }
 
     /** Android 12+: anunciar e servir GATT são runtime ("Dispositivos próximos"). SCAN não é usado. */
     fun requiredPermissions(): Array<String> =
@@ -189,6 +193,20 @@ object GadgetLink {
     }
 
     /** Texto da Diagnostics e da notificação; nunca leva token nem dado da conta. */
+    /**
+     * As três linhas de estado da Diagnostics (build 58). `link` é o estado real da conexão com o Muse; antes era a fase
+     * do pareamento por Bluetooth, que fica "off" o tempo todo depois de pareado e fazia um link de pé parecer caído.
+     * A fase do Bluetooth tem linha própria (`link ble setup`); `link to Muse` continua igual para quem já lê essa linha.
+     */
+    internal fun stateLines(
+        phase: Phase, phaseError: String?, link: SupervisorState?, detail: String, linkError: String?,
+    ): List<Pair<String, String>> {
+        val real = linkLabel(link, detail) + (linkError?.let { " — error: $it" } ?: "")
+        val ble = (if (phase == Phase.OFF) "idle (only used to pair)" else phase.label) +
+            (phaseError?.let { " — last error: $it" } ?: "")
+        return listOf("link" to real, "link to Muse" to real, "link ble setup" to ble)
+    }
+
     fun linkLabel(state: SupervisorState?, detail: String): String = when (state) {
         null, SupervisorState.STOPPED -> "off"
         SupervisorState.IDLE -> "starting"
@@ -247,8 +265,7 @@ object GadgetLink {
     fun diagnosticsLines(context: Context): List<Pair<String, String>> {
         val lines = mutableListOf<Pair<String, String>>()
         val state = state(context)
-        lines += "link" to (_phase.value.label + (lastError?.let { " — last error: $it" } ?: ""))
-        lines += "link to Muse" to (linkLabel(_link.value, linkDetail) + (linkError?.let { " — error: $it" } ?: ""))
+        lines += stateLines(_phase.value, lastError, _link.value, linkDetail, linkError)
         runCatching { state.loadJson(GadgetState.IDENTITY_FILE) }.getOrNull()
             ?.let { (it["mac"] as? JsonPrimitive)?.content }
             ?.takeIf { com.darlisonfarich.gadgetlink.Identity.isValidMac(it) }
@@ -288,13 +305,24 @@ object GadgetLink {
             "usb debugging now" to runCatching {
                 if (com.wangzan101.mika.cap.phone.setup.DeveloperSettings.usbDebugging(context.contentResolver)) "on" else "off"
             }.getOrDefault("unknown"),
+            // Read from the settings, so the warning is there BEFORE the helper needs to rise (an update can reset them).
+            "debugging warning" to com.wangzan101.mika.core.shell.DebuggingWarning.line(
+                com.wangzan101.mika.core.shell.DebuggingWarning.state(
+                    runCatching { com.wangzan101.mika.cap.phone.setup.DeveloperSettings.usbDebugging(context.contentResolver) }.getOrNull(),
+                    runCatching { com.wangzan101.mika.cap.phone.setup.DeveloperSettings.developerOptions(context.contentResolver) }.getOrNull(),
+                ),
+            ),
             "wireless debugging now" to runCatching {
                 if (com.wangzan101.mika.cap.phone.setup.DeveloperSettings.wirelessDebugging(context.contentResolver)) "on" else "off"
             }.getOrDefault("unknown"),
             "helper" to if (phone.hub.shell.value != null) "running" else "not running",
             "helper status" to manager.engine.status.value.toString(),
             "helper launch stage" to (manager.lastHelperLaunchStage ?: "none"),
-            "helper handoff rejection" to (phone.hub.lastHandoffRejection ?: "none"),
+            "helper handoff rejection" to com.wangzan101.mika.core.shell.HandoffStatus.describe(
+                phone.hub.rejectionState(), android.os.SystemClock.elapsedRealtime(), phone.hub.shell.value != null,
+            ),
+            "helper session epoch" to phone.hub.epoch.toString(),
+            "shell_internal_system_window" to com.wangzan101.mika.cap.phone.setup.ShellPermissionProbe.read(context.packageManager),
             "helper last error" to (manager.engine.lastError?.substringBefore(':')?.substringBefore('(') ?: "none"),
             "wireless debugging after launch" to (manager.wirelessAutoOn.lastOff.value?.name ?: "none"),
         ) + phone.hub.lifecycleLines { stamp.format(Date(it)) } + backgroundLines(context)

@@ -2,6 +2,8 @@ package com.wangzan101.mika.gadget
 
 import com.darlisonfarich.gadgetlink.commands.CommandCatalog
 import com.darlisonfarich.gadgetlink.commands.CommandDispatcher
+import com.darlisonfarich.gadgetlink.commands.CommandException
+import com.darlisonfarich.gadgetlink.commands.ErrorCode
 import com.darlisonfarich.gadgetlink.commands.LocalGate
 import com.darlisonfarich.gadgetlink.noise.LinkWire
 import com.wangzan101.mika.cap.phone.a11y.LazyPhoneScreen
@@ -10,6 +12,7 @@ import com.wangzan101.mika.cap.phone.shell.VirtualWindowProtection
 import com.wangzan101.mika.core.access.AppAccessPolicy
 import com.wangzan101.mika.core.access.AppAccessState
 import com.wangzan101.mika.core.uistate.AppAccessScreenPort
+import com.wangzan101.mika.core.uistate.ScreenDiagnosis
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.uistate.UiElement
@@ -48,6 +51,8 @@ class GadgetPhoneReadCommandsTest {
 
     private class TestPhone {
         val peeks = AtomicInteger()
+        val notes = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val causes = java.util.concurrent.CopyOnWriteArrayList<String>()
         val captures = AtomicInteger()
         @Volatile var scope: String? = "configured-owner-session"
         @Volatile var denied: String? = null
@@ -70,6 +75,7 @@ class GadgetPhoneReadCommandsTest {
             port, { generation() }, { protection() }, { occupied },
             { captures.incrementAndGet(); capture() },
             { data, limit -> encode(data, limit) },
+            onRefusal = { causes += it },
         )
 
         fun dispatcher(reader: DirectPhoneReads = reads()) = makeDispatcher { screenshot, full ->
@@ -77,7 +83,7 @@ class GadgetPhoneReadCommandsTest {
         }
 
         fun makeDispatcher(read: suspend (Boolean, Boolean) -> JsonObject) = CommandDispatcher(
-            CommandCatalog.museManus(readCommands = GadgetPhoneReadCommands.specs({ scope }, read)),
+            CommandCatalog.museManus(readCommands = GadgetPhoneReadCommands.specs({ scope }, note = { notes += it }, read = read)),
             LocalGate { denied },
         )
     }
@@ -110,11 +116,13 @@ class GadgetPhoneReadCommandsTest {
         val catalog = CommandCatalog.museManus(readCommands = reads)
         assertEquals(listOf("phone.get_tree", "phone.get_screenshot"),
             catalog.announced.filter { it.name.startsWith("phone.") }.map { it.name })
-        assertEquals(setOf("detail"), catalog.find("phone.get_tree")!!.optional.keys)
+        // Build 60: both reads name the screen they look at (agent window by default, main only on the owner's order).
+        assertEquals(setOf("detail", "screen"), catalog.find("phone.get_tree")!!.optional.keys)
+        assertEquals(setOf("screen"), catalog.find("phone.get_screenshot")!!.optional.keys)
         assertTrue(reads.all { it.implemented && !it.writes && it.timeoutMs == 30_000L })
         assertNull(catalog.find("phone.tap"))
         val measured = CommandCatalog.museManus(includeStubs = true, readCommands = reads)
-        assertEquals(27, measured.announcedStubs)
+        assertEquals(28, measured.announcedStubs) // 30 phone stubs (build 61 adds phone.touch_overlays) minus the 2 reads
         assertTrue(measured.find("phone.tap")!!.writes)
         assertFalse(measured.find("phone.tap")!!.implemented)
     }
@@ -148,6 +156,102 @@ class GadgetPhoneReadCommandsTest {
             assertEquals("unavailable", dispatcher.invoke("id-2", "phone.get_screenshot").error())
             assertEquals(0, attempts.get())
             assertEquals(0, phone.captures.get())
+        }
+    }
+
+    @Test fun blackFrameIsNamedAsCaptureUnavailableNotAsNeedsUser() {
+        // Black frame with no other sign: still refused (it is the only secure-window signal without the helper),
+        // but by its own name, and nothing from the screen goes out.
+        val phone = TestPhone().apply {
+            snapshot = { sample("frame text").copy(captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) }
+        }
+        phone.dispatcher().withDispatcher { dispatcher ->
+            for ((id, command) in listOf("black-tree" to "phone.get_tree", "black-shot" to "phone.get_screenshot")) {
+                val result = dispatcher.invoke(id, command)
+                assertEquals("local_gate_denied", result.error())
+                assertEquals("display_capture_unavailable", result.detail())
+                assertFalse(result.toString().contains("frame text"))
+            }
+            assertEquals(0, phone.captures.get())
+            // The refused reads leave a link line with the reason (the dispatcher's own line keeps only the outcome).
+            assertEquals(listOf(
+                "phone: phone.get_tree local_gate_denied detail=display_capture_unavailable",
+                "phone: phone.get_screenshot local_gate_denied detail=display_capture_unavailable",
+            ), phone.notes.toList())
+        }
+    }
+
+    @Test fun readFailureLineCarriesOnlyFixedCodes() {
+        assertEquals("phone: phone.get_tree local_gate_denied detail=needs_user", GadgetPhoneReadCommands.failureLine(
+            "phone.get_tree", CommandException(ErrorCode.LOCAL_GATE_DENIED, "needs_user")))
+        assertEquals("phone: phone.get_tree stale_snapshot detail=retries_3", GadgetPhoneReadCommands.failureLine(
+            "phone.get_tree", CommandException(ErrorCode.STALE_SNAPSHOT, "retries_3")))
+        // Anything that is not a plain code (it could echo the screen) is left out, the code still says what happened.
+        assertEquals("phone: phone.get_tree executor_error", GadgetPhoneReadCommands.failureLine(
+            "phone.get_tree", CommandException(ErrorCode.EXECUTOR_ERROR, "Saldo R$ 1.234")))
+        assertEquals("phone: phone.get_screenshot unavailable", GadgetPhoneReadCommands.failureLine(
+            "phone.get_screenshot", CommandException(ErrorCode.UNAVAILABLE)))
+    }
+
+    @Test fun eachRefusalNamesItsSignalForTheLogWhileTheWireStaysTheSame() {
+        val phone = TestPhone().apply { snapshot = { sample("OTP 827364", password = true) } }
+        phone.dispatcher().withDispatcher { dispatcher ->
+            assertEquals("needs_user", dispatcher.invoke("pw", "phone.get_tree").detail())
+            phone.protection = { VirtualWindowProtection.Secure }
+            assertEquals("needs_user", dispatcher.invoke("secure", "phone.get_tree").detail())
+            phone.protection = { VirtualWindowProtection.Clear }
+            phone.snapshot = { sample("dark page").copy(captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) }
+            assertEquals("display_capture_unavailable", dispatcher.invoke("black", "phone.get_tree").detail())
+        }
+        assertEquals(listOf(DirectPhoneReads.CAUSE_PASSWORD, DirectPhoneReads.CAUSE_WINDOW_SECURE,
+            ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE), phone.causes.toList())
+        assertEquals("needs_user", DirectPhoneReads.wire(DirectPhoneReads.CAUSE_PASSWORD))
+        assertEquals("needs_user", DirectPhoneReads.wire(DirectPhoneReads.CAUSE_WINDOW_SECURE))
+    }
+
+    @Test fun aRepeatedRefusalIsLoggedOncePerMinuteSoItsCauseStaysInTheLog() {
+        val key = "display_capture_unavailable ime=main hands=parciais"
+        assertTrue(DirectPhoneReads.refusalWorthLogging(null, 0, key, 1_000))
+        assertFalse(DirectPhoneReads.refusalWorthLogging(key, 1_000, key, 30_000))
+        assertTrue(DirectPhoneReads.refusalWorthLogging(key, 1_000, key, 61_000))
+        // Anything that changes (the keyboard closed, the helper came back) is logged at once.
+        assertTrue(DirectPhoneReads.refusalWorthLogging(key, 1_000, "display_capture_unavailable ime=none hands=parciais", 2_000))
+    }
+
+    @Test fun aReadNamingTheMainScreenGoesThereAndOnlyThere() {
+        fun reply(where: String) = buildJsonObject { put("ok", true); put("where", where) }
+        fun dispatcherWith(readMain: (suspend (Boolean, Boolean) -> JsonObject)?) = CommandDispatcher(
+            CommandCatalog.museManus(readCommands = GadgetPhoneReadCommands.specs({ "scope" }, readMain = readMain) { _, _ -> reply("agent") }),
+            LocalGate { null },
+        )
+        fun CommandDispatcher.read(id: String, command: String, screen: String?): JsonObject {
+            val replies = LinkedBlockingQueue<JsonObject>()
+            onInvokeFromSession("noise-1", buildJsonObject {
+                put("method", "link.invoke"); put("id", id); put("command", command)
+                put("params", buildJsonObject { screen?.let { put("screen", it) } })
+            }) { replies.offer(it) }
+            return checkNotNull(replies.poll(5, TimeUnit.SECONDS))
+        }
+        dispatcherWith { _, _ -> reply("main") }.withDispatcher { d ->
+            assertEquals("agent", d.read("a", "phone.get_tree", null).payload()["where"]!!.jsonPrimitive.content)
+            assertEquals("agent", d.read("b", "phone.get_screenshot", "agent").payload()["where"]!!.jsonPrimitive.content)
+            assertEquals("main", d.read("c", "phone.get_tree", "main").payload()["where"]!!.jsonPrimitive.content)
+            assertEquals("main", d.read("d", "phone.get_screenshot", "main").payload()["where"]!!.jsonPrimitive.content)
+        }
+        // Not offered: refused by name, never answered from the agent's window as if it were the main screen.
+        dispatcherWith(null).withDispatcher { d ->
+            val refused = d.read("e", "phone.get_tree", "main")
+            assertEquals("unavailable", refused.error())
+            assertEquals("screen_main_unavailable", refused.detail())
+        }
+    }
+
+    @Test fun passwordOutranksBlackFrame() {
+        val phone = TestPhone().apply {
+            snapshot = { sample("OTP 827364", password = true).copy(captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) }
+        }
+        phone.dispatcher().withDispatcher { dispatcher ->
+            assertEquals("needs_user", dispatcher.invoke("both", "phone.get_tree").detail())
         }
     }
 
@@ -195,6 +299,10 @@ class GadgetPhoneReadCommandsTest {
             phone.occupied = false
             phone.protection = { VirtualWindowProtection.Unknown }
             assertEquals("executor_error", dispatcher.invoke("unknown").error())
+            // Build 61: the window check that could not decide says so, apart from an unreadable window.
+            assertEquals(DirectPhoneReads.WINDOW_CHECK_FAILED, dispatcher.invoke("unknown-tree").detail())
+            assertEquals(DirectPhoneReads.WINDOW_CHECK_FAILED, dispatcher.invoke("unknown-shot", "phone.get_screenshot").detail())
+            assertEquals("window_check_failed", DirectPhoneReads.WINDOW_CHECK_FAILED)
             phone.protection = { VirtualWindowProtection.Clear }
             phone.capture = { VirtualScreenshot.Stale }
             assertEquals("stale_snapshot", dispatcher.invoke("stale", "phone.get_screenshot").error())

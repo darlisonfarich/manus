@@ -6,6 +6,7 @@ import com.wangzan101.mika.cap.phone.a11y.VirtualScreenshot
 import com.wangzan101.mika.cap.phone.shell.VirtualWindowProtection
 import com.wangzan101.mika.core.access.AppAccessDenied
 import com.wangzan101.mika.core.uistate.OtpRedaction
+import com.wangzan101.mika.core.uistate.ScreenDiagnosis
 import com.wangzan101.mika.core.uistate.ScreenJson
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
@@ -22,6 +23,8 @@ internal class DirectPhoneReads(
     private val inUseByUser: suspend (ScreenSnapshot) -> Boolean,
     private val capture: suspend () -> VirtualScreenshot,
     private val compress: (ByteArray, Int) -> EncodedPhoneScreenshot?,
+    /** Told the internal cause word of each refusal (see [refusalCause]) before it is thrown; for the link log only. */
+    private val onRefusal: (String) -> Unit = {},
 ) {
     suspend fun tree(full: Boolean): JsonObject = guarded { snapshot, protection ->
         requireReadable(snapshot, protection)
@@ -75,12 +78,19 @@ internal class DirectPhoneReads(
     private suspend fun checkedPeek(): Pair<ScreenSnapshot, VirtualWindowProtection> {
         val protection = windowProtection()
         when (protection) {
-            VirtualWindowProtection.Secure -> throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "needs_user")
-            VirtualWindowProtection.Unknown -> throw CommandException(ErrorCode.EXECUTOR_ERROR)
+            VirtualWindowProtection.Secure -> {
+                runCatching { onRefusal(CAUSE_WINDOW_SECURE) }
+                throw CommandException(ErrorCode.LOCAL_GATE_DENIED, NEEDS_USER)
+            }
+            // Fail closed, but named (build 61): a bare executor_error could not be told apart from an unreadable window.
+            VirtualWindowProtection.Unknown -> throw CommandException(ErrorCode.EXECUTOR_ERROR, WINDOW_CHECK_FAILED)
             else -> Unit
         }
         val snapshot = screen.peek()
-        if (sensitive(screen, snapshot)) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "needs_user")
+        refusalCause(screen, snapshot)?.let {
+            runCatching { onRefusal(it) }
+            throw CommandException(ErrorCode.LOCAL_GATE_DENIED, wire(it))
+        }
         if (inUseByUser(snapshot)) throw CommandException(ErrorCode.APP_IN_USE_BY_USER)
         if (snapshot.changedDuringRead || protection == VirtualWindowProtection.Empty &&
             (snapshot.hasWindow || snapshot.unreadableApp != null || snapshot.windows.isNotEmpty())
@@ -92,10 +102,50 @@ internal class DirectPhoneReads(
         const val GADGET_SCREENSHOT_BYTES = 170 * 1024
         const val MCP_SCREENSHOT_BYTES = 600_000
 
-        suspend fun sensitive(screen: ScreenPort): Boolean = sensitive(screen, screen.peek())
+        const val NEEDS_USER = "needs_user"
+
+        /**
+         * Why the screen cannot be read or acted on now, or null: [NEEDS_USER] for a protected surface or a password
+         * field, [ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE] for a black frame with no other sign. Without the helper
+         * the black frame is the only signal left of a secure window, so it still refuses; it is only named apart,
+         * because it may also be a frame left over from the screen's last redraw (see `AndroidScreen` captureError).
+         */
+        suspend fun refusal(screen: ScreenPort): String? = refusalCause(screen)?.let(::wire)
+
+        /**
+         * Which signal refused, for the link log: [CAUSE_PROTECTED], [CAUSE_PASSWORD] or
+         * [ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE] ([CAUSE_WINDOW_SECURE] comes from the helper's window verdict).
+         * On the wire the first two are both [NEEDS_USER] ([wire]); the split only says which one fired.
+         */
+        suspend fun refusalCause(screen: ScreenPort): String? = refusalCause(screen, screen.peek())
+
+        const val CAUSE_PROTECTED = "surface_protected"
+        const val CAUSE_PASSWORD = "password_field"
+        const val CAUSE_WINDOW_SECURE = "window_secure"
+
+        /** A repeated refusal (same cause, keyboard and hands) is logged again only after this long. */
+        const val REFUSAL_REPEAT_MS = 60_000L
+
+        /**
+         * Whether a refusal goes to the link log: a new combination always, the same one at most once a
+         * [REFUSAL_REPEAT_MS]. The log keeps few events, and a lock repeating one refusal must not push out its cause.
+         */
+        fun refusalWorthLogging(lastKey: String?, lastAtMs: Long, key: String, nowMs: Long): Boolean =
+            key != lastKey || nowMs - lastAtMs >= REFUSAL_REPEAT_MS
+
+        /** The wire word of a cause: everything but the black frame stays the old `needs_user`. */
+        fun wire(cause: String): String =
+            if (cause == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) cause else NEEDS_USER
 
         /** Detail of the `stale_snapshot` raised for, and of the final error about, a window that cannot be read. */
         const val WINDOW_UNREADABLE = "window_unreadable"
+
+        /**
+         * Detail of the `executor_error` when the window manager's verdict on the agent's window could not be had (the
+         * helper's dump timed out, failed or had a shape the reader does not know): the read is refused, since a secure
+         * window cannot be ruled out, and says why, apart from [WINDOW_UNREADABLE].
+         */
+        const val WINDOW_CHECK_FAILED = "window_check_failed"
 
         /**
          * True when the window manager shows windows on the display (a clear verdict), accessibility enumerates an
@@ -106,9 +156,13 @@ internal class DirectPhoneReads(
             protection == VirtualWindowProtection.Clear && snapshot.hasWindow &&
                 snapshot.packageName == null && snapshot.elements.isEmpty()
 
-        private suspend fun sensitive(screen: ScreenPort, snapshot: ScreenSnapshot): Boolean =
-            snapshot.protected || snapshot.captureError != null ||
-                OtpRedaction.hasPasswordField(snapshot) || screen.isProtected()
+        private suspend fun refusalCause(screen: ScreenPort, snapshot: ScreenSnapshot): String? = when {
+            snapshot.protected -> CAUSE_PROTECTED
+            OtpRedaction.hasPasswordField(snapshot) -> CAUSE_PASSWORD
+            screen.isProtected() -> CAUSE_PROTECTED
+            snapshot.captureError != null -> ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE
+            else -> null
+        }
     }
 }
 

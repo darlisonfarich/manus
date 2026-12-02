@@ -30,9 +30,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           cache-provider: basic
-      - name: CI Gradle distribution (official SHA-256 pinned)
-        run: |
-          sed -i 's#^distributionUrl=.*#distributionUrl=https\\://mirrors.aliyun.com/gradle/distributions/v8.11.1/gradle-8.11.1-bin.zip#' gradle/wrapper/gradle-wrapper.properties
       - name: Bootstrap checksum-verified Kotlin compiler
         run: bash tools/ci/bootstrap-kotlin-compiler.sh
       - name: Unit tests
@@ -64,9 +61,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           cache-provider: basic
-      - name: CI Gradle distribution (official SHA-256 pinned)
-        run: |
-          sed -i 's#^distributionUrl=.*#distributionUrl=https\\://mirrors.aliyun.com/gradle/distributions/v8.11.1/gradle-8.11.1-bin.zip#' gradle/wrapper/gradle-wrapper.properties
       - name: Bootstrap checksum-verified Kotlin compiler
         run: bash tools/ci/bootstrap-kotlin-compiler.sh
       # cliTest 先跑 cliContractTest（经真实子进程调 Python CLI），再跑 tools/mika/tests 下的 unittest。
@@ -106,9 +100,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           cache-provider: basic
-      - name: CI Gradle distribution (official SHA-256 pinned)
-        run: |
-          sed -i 's#^distributionUrl=.*#distributionUrl=https\\://mirrors.aliyun.com/gradle/distributions/v8.11.1/gradle-8.11.1-bin.zip#' gradle/wrapper/gradle-wrapper.properties
       - name: Bootstrap checksum-verified Kotlin compiler
         run: bash tools/ci/bootstrap-kotlin-compiler.sh
       # assembleDebug validates packaging; assembleDebugAndroidTest compiles instrumented tests, catching removed adapters.
@@ -196,9 +187,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v6
         with:
           cache-provider: basic
-      - name: CI Gradle distribution (official SHA-256 pinned)
-        run: |
-          sed -i 's#^distributionUrl=.*#distributionUrl=https\\://mirrors.aliyun.com/gradle/distributions/v8.11.1/gradle-8.11.1-bin.zip#' gradle/wrapper/gradle-wrapper.properties
       - name: Bootstrap checksum-verified Kotlin compiler
         run: bash tools/ci/bootstrap-kotlin-compiler.sh
       # relayTest 会先 go build 出真实网关，再在回环上跑 Kotlin→网关→隧道全链路。

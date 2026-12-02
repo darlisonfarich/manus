@@ -18,8 +18,8 @@ android {
         applicationId = "com.darlisonfarich.musemanus"
         minSdk = 30
         targetSdk = 35
-        versionCode = providers.gradleProperty("museManusVersionCode").orNull?.toInt() ?: 56
-        versionName = "0.1.55"
+        versionCode = providers.gradleProperty("museManusVersionCode").orNull?.toInt() ?: 61
+        versionName = "0.1.60"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
         // 关于页版本号后的 Beta 标记;出正式版时改成 false
@@ -48,6 +48,14 @@ android {
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    // Unit tests run against the SDK stubs, where every framework method throws "not mocked". Returning default
+    // values lets JVM tests instantiate framework-backed classes (e.g. RoutedShell, an AIDL Stub whose constructor
+    // calls Binder.attachInterface) without Robolectric; tests that need a real framework behaviour belong in
+    // androidTest. (build 57, RoutedShellTest.)
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 
     // 评测任务集(仓库根目录 eval/tasks)打进测试包的 assets,真机评测跑器从那里读题
@@ -99,6 +107,8 @@ kotlin {
 dependencies {
     implementation(project(":core"))
     implementation(project(":gadgetlink"))
+    // Build 58: cópia de resgate do pareamento do link (sobrevive a desinstalar). Sem Google Play services, só não há cópia.
+    implementation(libs.play.services.blockstore)
     implementation(libs.protobuf.lite)
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

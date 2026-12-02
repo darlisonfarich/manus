@@ -57,7 +57,7 @@ import com.wangzan101.mika.core.uistate.typeAndVerify
 import com.wangzan101.mika.core.uistate.relocate
 import com.wangzan101.mika.core.uistate.RELOCATE_MAX_SHIFT
 import com.wangzan101.mika.cap.phone.display.FrameMath
-import com.wangzan101.mika.cap.phone.display.LazyAgentDisplay
+import com.wangzan101.mika.cap.phone.display.AgentScreenSlot
 import com.wangzan101.mika.shell.IMikaShell
 import com.wangzan101.mika.cap.phone.shell.MainScreenWatch
 import com.wangzan101.mika.cap.phone.shell.ShellService
@@ -102,7 +102,7 @@ import kotlin.math.roundToInt
 class AndroidScreen(
     private val a11y: ScreenAccessibility,
     private val shell: IMikaShell,
-    private val display: LazyAgentDisplay,
+    private val display: AgentScreenSlot,
     /** 剪贴板暂时换成 Mika 的文字时为 true,还原后为 false;任务服务据此记下,进程意外结束后下次启动还原。 */
     private val clipHeld: (Boolean) -> Unit = {},
     /** 剪贴板是全局的:几个任务同时跑时粘贴兜底共用一把锁。 */
@@ -134,6 +134,17 @@ class AndroidScreen(
      */
     private val awaitApp: suspend (packageName: String, user: Int?, timeoutMs: Long, free: suspend () -> Boolean) -> AppWait =
         { _, _, _, _ -> AppWait.Unsupported },
+    /**
+     * Opening an app on the app's own screen was refused by the system (embedding / trust): asks the session to use the
+     * helper's own trusted screen from now on, and says whether it will (a helper is up and it was not already doing so).
+     * The screen is then rebuilt (`display_mode_changed`) and the opening tried once more on it.
+     */
+    private val launchRefused: () -> Boolean = { false },
+    /**
+     * Whether text may go in through keys and the clipboard (the helper's route, `completas`). Without it only
+     * ACTION_SET_TEXT through accessibility is used: a screen the app made is not trusted and gets no keyboard.
+     */
+    private val entryByKeys: () -> Boolean = { true },
 ) : ScreenPort {
     /** 屏还没建时为 -1;只在确认屏已建好之后用。 */
     private val displayId get() = display.current?.displayId ?: -1
@@ -272,9 +283,12 @@ class AndroidScreen(
         (captureVirtualPng() as? VirtualScreenshot.Png)?.bytes
 
     internal suspend fun captureVirtualPng(): VirtualScreenshot = withContext(Dispatchers.IO) {
+        val generation = ScreenAccessibility.windowGeneration()
+        // The phone's own screen is looked at on demand (build 58): the picture must be taken after this request,
+        // not be the last look from before an action. The agent's virtual display streams frames: no wait.
+        if (display.current?.awaitFrameSince(System.nanoTime(), FRESH_FRAME_WAIT_MS) == false) return@withContext VirtualScreenshot.Stale
         if (!frameServable()) return@withContext VirtualScreenshot.Stale
         if (frameBlack() == true) return@withContext VirtualScreenshot.Failed
-        val generation = ScreenAccessibility.windowGeneration()
         val before = read()
         val raw = display.current?.latestFrameBitmap() ?: return@withContext VirtualScreenshot.Failed
         try {
@@ -659,7 +673,10 @@ class AndroidScreen(
         }
         val web = inWebView(field)
         // 网页编辑区要粘贴才收得到输入;密码框不经剪贴板
-        var pasteUnavailable = web && field.isPassword
+        // Without the helper's keys (a screen the app made gets no keyboard) a web field takes SET_TEXT only.
+        val byKeys = entryByKeys()
+        // The accessibility input method (Android 13+) types into a web field too, helper or not (see [imeCommit]).
+        var pasteUnavailable = web && (field.isPassword || (!byKeys && a11y.inputConnection() == null))
         var inputUncertain = false
         val placeholder = ScreenReader.placeholderOf(field)
         fun writeByInput(value: String): Boolean = when (val r = inputText(field, value)) {
@@ -687,7 +704,7 @@ class AndroidScreen(
                 return writeByInput(text)
             }
             override fun retry(text: String): Boolean {
-                if (web || pasteUnavailable) return write(text)
+                if (web || pasteUnavailable || !byKeys) return write(text)
                 // 原生框第一次 SET_TEXT 没落地时,第二次改走选择加粘贴,让编辑器收到真实输入。
                 return writeByInput(text)
             }
@@ -890,8 +907,7 @@ class AndroidScreen(
      * 什么都没动。按键结果沿用 [AsciiTextKeys] 三态;只有正文按下确定没投递才是 NOT_SENT。
      * 标准粘贴动作存在时只调它一次,返回 false 也按不确定处理,不再补发 Ctrl+V。
      */
-    private fun pasteUnseen(text: String): Int? =
-        withClipboardText(text) {
+    private fun pasteUnseen(text: String): Int? = imeCommit(null, text) ?: withClipboardText(text) {
             when (ctrlKey(KeyEvent.KEYCODE_A)) {
                 AsciiTextKeys.NOT_SENT -> return@withClipboardText AsciiTextKeys.NOT_SENT
                 AsciiTextKeys.UNCONFIRMED -> return@withClipboardText AsciiTextKeys.UNCONFIRMED
@@ -1031,6 +1047,8 @@ class AndroidScreen(
     /** 和 [typeUnseen] 同样的前提;全选确认投递后才按删除,不确定时停止,不换路径重试。 */
     private suspend fun clearUnseen(atPoint: Boolean = false): ActionResult {
         val keyboardUp = imeBox() != null
+        // Without the helper's keys: select all and commit nothing through the accessibility input method (build 58).
+        if (imeCommit(null, "") == AsciiTextKeys.DISPATCHED) return UnseenField.cleared(verified { true }, keyboardUp, atPoint)
         when (ctrlKey(KeyEvent.KEYCODE_A)) {
             AsciiTextKeys.NOT_SENT -> return ActionResult.Failed(
                 INPUT_NOT_SENT, "The select-all key-down was not delivered; delete was not sent.",
@@ -1104,7 +1122,7 @@ class AndroidScreen(
         }
         // 打开前最上面的窗口:之后冒出来的才可能是这次打开引起的选择框(上次没选、又打开一次时还是同一个选择框)
         val before = if (hasDisplay) topWindowPackage().takeIf { it != chooserPackage } else null
-        val id = display.get().displayId
+        var id = display.get().displayId
         // 画面新鲜度从这次启动开始算:之后的截图、认字只认这之后到的帧(见 FrameFreshness)
         val startedAt = System.nanoTime()
         beforeOpen(packageName, user)
@@ -1114,6 +1132,16 @@ class AndroidScreen(
             else -> shell.startApp(id, packageName)
         }
         var code = launch()
+        // Refused BY the app's own screen (START_DISPLAY_REFUSED: the untrusted display will not host another app's
+        // activity — the embedding/trust refusal, build 57 review M1): the fallback is the helper's trusted screen
+        // (named in the diagnostics as display_mode=helper_owned), one more try there. A generic START_ERROR never
+        // triggers the switch: it can be a transient or a failure on the helper's own screen, where switching would
+        // only destroy the app's screen and its apps for nothing.
+        if (code == ShellService.START_DISPLAY_REFUSED && launchRefused()) {
+            display.check()
+            id = display.get().displayId
+            code = launch()
+        }
         val retryUntil = SystemClock.uptimeMillis() + IN_USE_RETRY_MS
         while (code == ShellService.START_IN_USE_ON_MAIN && SystemClock.uptimeMillis() < retryUntil) {
             delay(IN_USE_POLL_MS)
@@ -1145,10 +1173,17 @@ class AndroidScreen(
             if (!reserve(packageName)) return@withContext IN_USE_BY_OTHER
         }
         val before = if (hasDisplay) topWindowPackage().takeIf { it != chooserPackage } else null
-        val id = display.get().displayId
+        var id = display.get().displayId
         val startedAt = System.nanoTime()
         beforeOpen(packageName, null)
-        val code = runCatching { shell.startShare(id, packageName, text) }.getOrDefault(ShellService.START_ERROR)
+        // The app's own screen refused the share (embedding/trust, build 57 review C2): the same named fallback as
+        // open() — one more try on the helper's trusted screen, the app's screen and its apps left standing.
+        var code = runCatching { shell.startShare(id, packageName, text) }.getOrDefault(ShellService.START_ERROR)
+        if (code == ShellService.START_DISPLAY_REFUSED && launchRefused()) {
+            display.check()
+            id = display.get().displayId
+            code = runCatching { shell.startShare(id, packageName, text) }.getOrDefault(ShellService.START_ERROR)
+        }
         if (code != ShellService.START_OK) notOpened(packageName, null)
         when (code) {
             ShellService.START_OK -> Unit
@@ -1316,7 +1351,7 @@ class AndroidScreen(
     override suspend fun openLink(action: String?, uri: String?, packageName: String?): ActionResult = withContext(Dispatchers.IO) {
         // 指定了 App 的由应用访问边界看过;没指定的,名单非空时在这里挑一个没被禁用的接手
         val pinned = packageName ?: allowedLinkHandler(action, uri)
-        val id = display.get().displayId
+        var id = display.get().displayId
         val expected = pinned ?: settingsPackage.takeIf { action != null }
         if (checkOtherTasks && expected != null && !reserve(expected)) return@withContext IN_USE_BY_OTHER
         val before = ScreenReader.topPackage(windows())
@@ -1325,7 +1360,14 @@ class AndroidScreen(
         // 事先知道由谁打开的(指定了 App、设置页、只有一个 App 接的链接):启动前先静上
         val early = expected ?: linkHandler(action, uri)
         early?.let { beforeOpen(it, null) }
-        val code = shell.startView(id, action, uri, pinned)
+        // The app's own screen refused the link (embedding/trust, build 57 review C2): the same named fallback as
+        // open() — one more try on the helper's trusted screen, the app's screen and its apps left standing.
+        var code = shell.startView(id, action, uri, pinned)
+        if (code == ShellService.START_DISPLAY_REFUSED && launchRefused()) {
+            display.check()
+            id = display.get().displayId
+            code = shell.startView(id, action, uri, pinned)
+        }
         if (code != ShellService.START_OK) early?.let { notOpened(it, null) }
         when (code) {
             ShellService.START_OK -> Unit
@@ -2208,6 +2250,7 @@ class AndroidScreen(
      */
     private fun inputText(node: AccessibilityNodeInfo, text: String): Int? {
         node.refresh()
+        imeCommit(node, text)?.let { return it }
         val before = node.text?.toString().orEmpty()
         fun selectAll(): Boolean {
             if (before.isEmpty()) return true
@@ -2234,6 +2277,26 @@ class AndroidScreen(
             }
             AsciiTextKeys.DISPATCHED
         }
+    }
+
+    /**
+     * Build 58: without the helper's keys, text goes into the focused field through the accessibility service's own
+     * input method (Android 13+): select all, then commit, so the field ends with exactly [text] (empty clears it). No
+     * clipboard is touched and no helper is needed. Only into the field holding input focus on THIS screen — [target]
+     * itself when given — and never into a password field. The usual read-back decides whether it took. Null when the
+     * route is not available here; the caller then goes its old way.
+     */
+    private fun imeCommit(target: AccessibilityNodeInfo?, text: String): Int? {
+        if (entryByKeys()) return null
+        val connection = a11y.inputConnection() ?: return null
+        val focused = focusedInput() ?: return null
+        if (focused.isPassword) return null
+        if (target != null && focused != target && descendant(focused) { it == target } == null) return null
+        return runCatching {
+            connection.performContextMenuAction(android.R.id.selectAll)
+            connection.commitText(text, 1, null)
+            AsciiTextKeys.DISPATCHED
+        }.getOrDefault(AsciiTextKeys.UNCONFIRMED)
     }
 
     /** 持有全局剪贴板锁同步执行;设置后不论结果都尽量留底,只有确认恢复完成才清除持有标记和加密留底。 */
@@ -2290,6 +2353,36 @@ class AndroidScreen(
         return runCatching { FrameMath.lumaGrid(bmp.width, bmp.height, bmp::getPixel) }.getOrNull()
     }
 
+    /**
+     * 黑帧拒绝时写进链路日志的一行:缓存帧多旧、新鲜度保护开没开、它是不是黑的。没有画面内容。
+     * 帧只在虚拟屏重绘时才来,静止的屏会一直留着上一帧;帧龄能分出「卡住的旧黑帧」和「真黑屏」。
+     */
+    internal fun frameDiagnostics(): String {
+        val current = display.current ?: return "frame=no_display"
+        val age = FrameFreshness.ageMs(System.nanoTime(), current.lastFrameAt()) ?: return "frame=none"
+        return "frame_age_ms=$age guard=${if (frameGuardSince != null) "on" else "off"} black=${frameBlack() ?: "unknown"}"
+    }
+
+    /**
+     * 屏上有不许截图的窗口(FLAG_SECURE),由系统亲口说的(build 58 起用户的主屏:安卓 14+ 截图返回专门的错误码)。
+     * Mika 自己的虚拟屏没有这个信号,照旧靠黑帧和助手看窗口标志。
+     */
+    override suspend fun isProtected(): Boolean = display.current?.secureWindow == true
+
+    /**
+     * 拒绝时写进链路日志:输入法窗口在哪块屏上。`agent` = 在 Mika 的屏上,`main` = 在用户的主屏上(不可信的虚拟屏
+     * 上点了输入框,系统一般把键盘放到主屏),`none` = 没有。只看窗口类型,不读内容。
+     */
+    internal fun imeDiagnostics(): String {
+        fun has(id: Int) = runCatching { a11y.windowsOn(id).any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
+            .getOrDefault(false)
+        return "ime=" + when {
+            hasDisplay && has(displayId) -> "agent"
+            has(android.view.Display.DEFAULT_DISPLAY) -> "main"
+            else -> "none"
+        }
+    }
+
     /** 画面是否全黑;安全窗口和虚拟屏合成失败都可能产生这种帧,不能单靠它判原因。 */
     private fun frameBlack(): Boolean? {
         val bmp = display.current?.frames?.value ?: return null
@@ -2331,6 +2424,8 @@ class AndroidScreen(
     }
 
     private companion object {
+        /** How long a screenshot of the phone's own screen waits for a look taken after the request (build 58). */
+        const val FRESH_FRAME_WAIT_MS = 1_500L
         const val TAG = "MikaScreen"
         /** 动作开始后多久之内主屏冒出来的任务算这个动作开出来的。 */
         const val SPILL_WINDOW_MS = 6_000L

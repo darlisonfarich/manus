@@ -34,12 +34,12 @@ class CommandCatalogTest {
     }
 
     @Test
-    fun theMeasurementRegisterAddsThe29MarkedStubs() {
+    fun theMeasurementRegisterAddsThe30MarkedStubs() {
         val catalog = CommandCatalog.museManus(includeStubs = true)
         val wire = catalog.commandsV2()
-        assertEquals(32, wire.size)
+        assertEquals(33, wire.size)
         val phone = catalog.announced.filter { it.name.startsWith("phone.") }
-        assertEquals(29, phone.size)
+        assertEquals(30, phone.size)
         for (c in phone) {
             assertFalse(c.name, c.implemented)
             assertTrue(c.name, c.description.startsWith("[STUB — NÃO IMPLEMENTADO] "))
@@ -67,10 +67,10 @@ class CommandCatalogTest {
     }
 
     @Test
-    fun thePhoneStubsMatchThe29MikaToolsOneToOne() {
-        assertEquals(29, mika.size)
+    fun thePhoneStubsMatchThe30MikaToolsOneToOne() {
+        assertEquals(30, mika.size)
         val stubs = PhoneCatalog.stubs().associateBy { it.name }
-        assertEquals(29, stubs.size)
+        assertEquals(30, stubs.size)
         assertEquals(mika.map { it.jsonObject["name"]!!.jsonPrimitive.content }, PhoneCatalog.MIKA.values.toList())
         for (tool in mika) {
             val t = tool.jsonObject
@@ -102,7 +102,7 @@ class CommandCatalogTest {
         val implemented = CommandCatalog.registerBytes(CommandCatalog.museManus(), node, name, "0.0.0-measure")
         val commandsFull = LinkWire.encodeMessage(CommandCatalog.museManus(includeStubs = true).commandsV2()).size - 4
         val commandsImpl = LinkWire.encodeMessage(CommandCatalog.museManus().commandsV2()).size - 4
-        println("MEASURE link.register full (3 linktest + 29 stubs) = $full bytes; commands_v2 alone = $commandsFull bytes; budget ${LinkWire.MAX_CONTROL_MESSAGE_BYTES}")
+        println("MEASURE link.register full (3 linktest + 30 stubs) = $full bytes; commands_v2 alone = $commandsFull bytes; budget ${LinkWire.MAX_CONTROL_MESSAGE_BYTES}")
         println("MEASURE link.register implemented only (3 linktest) = $implemented bytes; commands_v2 alone = $commandsImpl bytes")
         assertTrue(full < LinkWire.MAX_CONTROL_MESSAGE_BYTES)
         assertTrue(implemented < full)

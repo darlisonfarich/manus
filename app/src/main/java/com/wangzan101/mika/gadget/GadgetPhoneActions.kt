@@ -9,6 +9,7 @@ import com.darlisonfarich.gadgetlink.commands.PhoneCatalog
 import com.wangzan101.mika.core.shell.BackgroundSurvival
 import com.wangzan101.mika.core.shell.PhoneState
 import com.wangzan101.mika.core.shell.RefusalWord
+import com.wangzan101.mika.core.uistate.ScreenDiagnosis
 import com.wangzan101.mika.mcp.DirectPhoneBatchSteps
 import com.wangzan101.mika.mcp.DirectPhoneStaleRetry
 import kotlinx.coroutines.CancellationException
@@ -29,6 +30,8 @@ internal object GadgetPhoneActions {
         "phone.list_apps" to setOf("apps"),
         "phone.run_batch" to setOf("completed"),
         "phone.cancel" to setOf("closed", "cancelledIntents", "closePending"),
+        // Build 61: Show taps and Pointer location through the helper (TouchOverlays); not a screen action, never a batch step.
+        "phone.touch_overlays" to setOf("show_touches", "pointer_location"),
     )
 
     /**
@@ -40,6 +43,15 @@ internal object GadgetPhoneActions {
     private val openAppDescription = "Open an installed application. It opens in the agent's virtual display unless " +
         "target is \"main\": then it opens on the phone's main screen, in front of the user. The local app, stop and " +
         "write authorization applies to both."
+    /**
+     * Build 60: which screen the call works on. Absent or "agent": the agent's own window (invisible to the owner).
+     * "main": the phone's own screen, in front of the owner, only when the owner asked for it in the conversation.
+     */
+    internal val screenParam = ParamSpec(ParamType.STRING,
+        "Screen: agent (default, the agent's own invisible window) or main (the phone's own screen, in front of the user; only when the user asked for it now).")
+    private val screenActions = setOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",
+        "phone.gesture", "phone.press_key", "phone.press_back", "phone.run_batch")
+
     private val openAppTarget = ParamSpec(ParamType.STRING,
         "Display that receives the app: virtual (default, the agent's virtual display) or main (the phone's main screen, in front of the user).")
 
@@ -59,7 +71,9 @@ internal object GadgetPhoneActions {
         PhoneCatalog.stubs().filter { it.name in actions || it.name in metadata || it.name in deviceActions }.map { stub ->
             val openApp = stub.name == "phone.open_app"
             CommandSpec(stub.name, if (openApp) openAppDescription else stub.description.removePrefix(CommandSpec.STUB_PREFIX),
-                stub.required, if (openApp) stub.optional + ("target" to openAppTarget) else stub.optional,
+                stub.required,
+                (if (openApp) stub.optional + ("target" to openAppTarget) else stub.optional) +
+                    (if (stub.name in screenActions) mapOf("screen" to screenParam) else emptyMap()),
                 stub.timeoutMs, stub.writes, implemented = true,
                 // Cancel ends the registration's pending work as its expected effect.
                 replayScope = if (stub.name == "phone.cancel") null else scope,
@@ -111,7 +125,7 @@ internal object GadgetPhoneActions {
      * cause, which the wire detail may have folded away (`launch_timeout_unknown` + `start_app_timeout` leave as the
      * bare `reconcile_request_id`), the stage the failure stopped at (create/launch/arrive/session — the host's own
      * field when it sent one, derived from the raw reason otherwise), the shell facts the host attached (which shell
-     * served, the display refusal kind, the ladder rung and flag set tried, the launch send and its fallback), and,
+     * served, the display refusal kind, the ladder rung and flag set tried, the hands state and what an opening needs when the helper is absent), and,
      * for an open that did not reach the front, what was in front and whether the background-launch token was
      * present. Fixed vocabulary only: every value is a plain code, a number or a package name, never screen content.
      */
@@ -145,8 +159,9 @@ internal object GadgetPhoneActions {
             word("kind")?.let { append(" kind=").append(it) }
             word("rung")?.let { append(" rung=").append(it) }
             num("set")?.let { append(" set=").append(it) }
-            word("send")?.let { append(" send=").append(it) }
-            word("fallback")?.let { append(" fallback=").append(it) }
+            word("hands")?.let { append(" hands=").append(it) }
+            word("display_mode")?.let { append(" display_mode=").append(it) }
+            word("need")?.let { append(" need=").append(it) }
             if ("Nothing came to the foreground" in message) append(" front=none")
             else if (front != null) append(" front=").append(front)
             if (BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN in message) append(" bal=1")
@@ -186,8 +201,10 @@ internal object GadgetPhoneActions {
                 val retries = ((failedStep ?: raw)["staleRetries"] as? JsonPrimitive)?.content?.toIntOrNull()?.takeIf { it > 0 }
                 CommandResult.Err(ErrorCode.STALE_SNAPSHOT, retries?.let(DirectPhoneStaleRetry::retriesDetail))
             }
-            // The phone is locked or dark (or accessibility is off): name it instead of the bare "needs the user".
-            reason == "needs_user" && cause in PHONE_STATES -> CommandResult.Err(ErrorCode.LOCAL_GATE_DENIED, cause)
+            // The phone is locked or dark (or accessibility is off), or the virtual screen gives only a black frame:
+            // name it instead of the bare "needs the user".
+            reason == "needs_user" && (cause in PHONE_STATES || cause == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) ->
+                CommandResult.Err(ErrorCode.LOCAL_GATE_DENIED, cause)
             reason in setOf("needs_user", "payment_requires_takeover", "password_requires_takeover", "approval_unavailable",
                 "confirmation_required", "approval_required", "own_app", "app_access_denied", "guard_warning", "guard_stopped",
                 "remote_access_disabled", "write_disabled") -> CommandResult.Err(ErrorCode.LOCAL_GATE_DENIED, reason)

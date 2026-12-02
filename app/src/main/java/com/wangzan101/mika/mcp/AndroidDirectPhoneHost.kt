@@ -10,20 +10,30 @@ import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.PhoneServices
 import com.wangzan101.mika.cap.phone.a11y.AndroidScreen
 import com.wangzan101.mika.cap.phone.a11y.LazyPhoneScreen
+import com.wangzan101.mika.cap.phone.a11y.MainSurface
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.a11y.VirtualScreenshot
 import com.wangzan101.mika.cap.phone.a11y.launchableApps
 import com.wangzan101.mika.cap.phone.display.AgentDisplay
+import com.wangzan101.mika.cap.phone.display.AgentScreenSlot
+import com.wangzan101.mika.cap.phone.display.AgentWindows
+import com.wangzan101.mika.cap.phone.display.AgentSurface
 import com.wangzan101.mika.cap.phone.display.LazyAgentDisplay
 import com.wangzan101.mika.cap.phone.shell.InAppShell
 import com.wangzan101.mika.cap.phone.shell.RoutedShell
 import com.wangzan101.mika.cap.phone.shell.ShellService
 import com.wangzan101.mika.cap.phone.shell.VirtualWindowProtection
 import com.wangzan101.mika.core.action.ActionExecutor
+import com.wangzan101.mika.cap.phone.setup.DeveloperSettings
+import com.wangzan101.mika.core.shell.DebuggingWarning
+import com.wangzan101.mika.core.shell.DisplayMode
+import com.wangzan101.mika.core.shell.Hands
 import com.wangzan101.mika.core.shell.HelperlessRouting
+import com.wangzan101.mika.core.shell.OpenGate
 import com.wangzan101.mika.core.shell.PhoneState
 import com.wangzan101.mika.core.shell.SessionReadiness
 import com.wangzan101.mika.core.shell.ShellOwner
+import com.wangzan101.mika.core.shell.TouchOverlays
 import com.wangzan101.mika.core.uistate.PressKeys
 import com.wangzan101.mika.core.action.ActionRecorder
 import com.wangzan101.mika.core.action.ApprovalSettings
@@ -35,6 +45,7 @@ import com.wangzan101.mika.core.gate.ChatApprovalSlot
 import com.wangzan101.mika.core.gate.ChatApprovalTokens
 import com.wangzan101.mika.core.guard.OperationGuards
 import com.wangzan101.mika.core.mcp.DirectPhoneHost
+import com.wangzan101.mika.core.mcp.McpPhoneTools
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.record.RunEvent
 import com.wangzan101.mika.core.record.RunSink
@@ -45,9 +56,11 @@ import com.wangzan101.mika.core.run.RunProvenance
 import com.wangzan101.mika.core.tool.ToolDispatcher
 import com.wangzan101.mika.core.uistate.AppAccessScreenPort
 import com.wangzan101.mika.core.uistate.bindPhoneTarget
+import com.wangzan101.mika.core.uistate.ScreenDiagnosis
 import com.wangzan101.mika.core.uistate.ScreenJson
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
+import com.wangzan101.mika.gadget.GadgetLink
 import com.wangzan101.mika.gadget.GadgetPhoneAccess
 import com.wangzan101.mika.settings.McpSettings
 import com.wangzan101.mika.task.GerIntentAttempt
@@ -63,6 +76,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.filterNotNull
@@ -89,7 +103,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     private val app get() = context.applicationContext as MikaApp
     private val lock = Mutex()
     private val launchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val launchBoundary = DirectPhoneLaunchBoundary(launchScope, 10_000L, ::onLaunchSettled)
+    private val launchBoundary = DirectPhoneLaunchBoundary(launchScope, LAUNCH_ANSWER_MS, ::onLaunchSettled)
     private val pendingClose = mutableSetOf<String>()
     @Volatile private var closeAfterLaunch = false
     private val journal = File(context.filesDir, "direct-phone-audit.jsonl")
@@ -110,18 +124,44 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val link: GadgetPhoneLease?,
         val sourcesCurrent: () -> Boolean,
         val androidScreen: () -> AndroidScreen?,
-        val display: LazyAgentDisplay,
+        val display: AgentScreenSlot,
         val screen: ScreenPort,
         val tools: ToolDispatcher,
         val executor: ActionExecutor,
         val captureVirtualPng: suspend () -> VirtualScreenshot,
         val releaseBinding: () -> Unit,
         @Volatile var lastUsed: Long,
+        /** Releases the app screen parked by the fallback switch, if any (build 57, review M1). */
+        val releaseParked: () -> Unit = {},
+        /** The last hands state written to the link log (see noteHands). */
+        @Volatile var lastHands: String? = null,
+        /** The last debugging warning state written to the link log (see noteDebugging). */
+        @Volatile var lastDebugging: String? = null,
+        /** The last refusal written to the link log (cause, keyboard, hands) and when; see [noteScreenRefusal]. */
+        @Volatile var lastRefusal: String? = null,
+        @Volatile var lastRefusalAt: Long = 0L,
+        /**
+         * Build 58: the session works the phone's own screen through the accessibility service (the Muse's hands
+         * without the helper); false for the agent's own virtual screen.
+         */
+        val main: Boolean = false,
     ) {
         val readScope = UUID.randomUUID().toString()
         var passiveTarget: PassiveTarget? = null
+        /**
+         * Build 60: the hands on the phone's own screen, for a call that names it (screen=main, only on the owner's
+         * order). Made on first such call, closed with this session.
+         */
+        @Volatile var twin: Session? = null
 
-        fun close() { try { display.current?.release() } finally { try { shell.releaseOwn() } finally { releaseBinding() } } }
+        fun close() {
+            try { twin?.let { runCatching { it.close() } }; twin = null } catch (_: Exception) {}
+            try { display.all().forEach { runCatching { it.release() } } } finally {
+                try { releaseParked() } finally {
+                    try { shell.releaseOwn() } finally { releaseBinding() }
+                }
+            }
+        }
     }
 
     private data class PassiveTarget(val id: String, val fingerprint: String, val generation: Long)
@@ -194,6 +234,34 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     private fun allowed(link: GadgetPhoneLease) = link.connected && remoteEnabled(link) &&
         !FeatureFlags.get(context).quitRequested()
 
+    /** The call names the phone's own screen (build 60: `screen=main`, only on the owner's order in the conversation). */
+    private fun onMainScreen(args: JsonObject): Boolean = (args[SCREEN_ARG] as? JsonPrimitive)?.contentOrNull == SCREEN_MAIN
+
+    /** [base]'s hands on the phone's own screen, made on first use (see [Session.twin]). */
+    private suspend fun mainTwin(base: Session, now: Long): Session =
+        base.twin ?: create(base.owner, now, base.link, main = true).also {
+            base.twin = it
+            // The owner's screen in use is worth a line every time it starts: it should only happen on their order.
+            runCatching { GadgetLink.log("link: hands $MAIN_HANDS display_mode=main (screen=main)") }
+        }
+
+    /** [pkg] is open on [s]'s principal window now (the helper's task list, else the accessibility windows). */
+    private fun appOnPrincipal(s: Session, pkg: String?): Boolean {
+        if (pkg.isNullOrBlank()) return false
+        val id = s.display.current?.displayId ?: return false
+        if (runCatching { s.shell.displayOfPackage(pkg) }.getOrDefault(-1) == id) return true
+        return runCatching {
+            ScreenAccessibility.instance.value?.windowsOn(id)?.any { it.root?.packageName?.toString() == pkg }
+        }.getOrNull() == true
+    }
+
+    /** [s] is the live gadget session, or the twin of it on the phone's own screen. */
+    private fun isLiveGadget(s: Session): Boolean {
+        val link = s.link ?: return true
+        val live = gadgetSession(link) ?: return false
+        return live === s || live.twin === s
+    }
+
     private fun gadgetSession(link: GadgetPhoneLease): Session? =
         sessions[link.owner]?.takeIf {
             it.link === link && allowed(link) && it.sourcesCurrent() && !launchBoundary.isInFlight() &&
@@ -239,6 +307,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             val now = System.currentTimeMillis()
             val session = sessions[link.owner] ?: create(link.owner, now, link).also { sessions[link.owner] = it }
             session.lastUsed = now
+            replaceDeadDisplay(session)
+            // Reconnect the hands: a helper that came back takes the existing screen over, with nobody doing anything.
+            // The phone's own screen has no helper to reattach.
+            noteHands(session, if (session.main) 0 else session.shell.reattach())
             gadgetSession(link) != null
         } finally {
             if (!sessions.containsKey(link.owner)) {
@@ -269,14 +341,14 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * retries) or, for a window that stays unreadable, a specific `window_unreadable` error with a diagnosis in
      * the log and the audit, never an empty tree with a success face.
      */
-    internal suspend fun readForGadget(link: GadgetPhoneLease, screenshot: Boolean, full: Boolean): JsonObject = try {
+    internal suspend fun readForGadget(link: GadgetPhoneLease, screenshot: Boolean, full: Boolean, main: Boolean = false): JsonObject = try {
         DirectPhoneStaleRetry.run(
             finalize = { e, retries ->
                 if (e.detail == DirectPhoneReads.WINDOW_UNREADABLE) CommandException(ErrorCode.EXECUTOR_ERROR, DirectPhoneReads.WINDOW_UNREADABLE)
                 else CommandException(ErrorCode.STALE_SNAPSHOT, if (retries > 0) DirectPhoneStaleRetry.retriesDetail(retries) else e.detail)
             },
             settled = { retries, ok -> auditStaleRetry(if (screenshot) "phone_screenshot" else "phone_observe", retries, ok) },
-        ) { readForGadgetOnce(link, screenshot, full) }
+        ) { readForGadgetOnce(link, screenshot, full, main) }
     } catch (e: CommandException) {
         if (e.detail == DirectPhoneReads.WINDOW_UNREADABLE) recordUnreadableWindow(link, if (screenshot) "phone_screenshot" else "phone_observe")
         throw e
@@ -307,15 +379,24 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         runCatching { audit("window_unreadable", command, line) }
     }
 
-    private suspend fun readForGadgetOnce(link: GadgetPhoneLease, screenshot: Boolean, full: Boolean): JsonObject = lock.withLock {
+    private suspend fun readForGadgetOnce(link: GadgetPhoneLease, screenshot: Boolean, full: Boolean, main: Boolean): JsonObject = lock.withLock {
         if (!remoteEnabled(link)) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "remote_access_disabled")
-        val session = gadgetSession(link) ?: throw CommandException(ErrorCode.UNAVAILABLE, gadgetSessionBlocker(link))
+        val base = gadgetSession(link) ?: throw CommandException(ErrorCode.UNAVAILABLE, gadgetSessionBlocker(link))
+        // Build 60: the agent's window by default; the phone's own screen only when the call names it.
+        val session = if (main) {
+            try { mainTwin(base, System.currentTimeMillis()) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { throw CommandException(ErrorCode.UNAVAILABLE, "session_create_failed") }
+        } else base
+        // The phone's own screen is only readable lit and unlocked (a dark or locked phone shows the lock screen): say
+        // which, so the Muse can wake or unlock it (phone.wake / phone.unlock) instead of reading the wrong screen.
+        if (session.main && !ready(session)) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, phoneStateCause() ?: "needs_user")
         val access = app.appAccess.current()
         val guarded = app.appAccess.sensitiveUi
         val reader = reader(session)
         val generation = ScreenAccessibility.windowGeneration()
         val result = if (screenshot) reader.screenshot() else reader.tree(full)
-        if (gadgetSession(link) !== session) throw CommandException(ErrorCode.UNAVAILABLE, "session_replaced")
+        if (gadgetSession(link) !== base) throw CommandException(ErrorCode.UNAVAILABLE, "session_replaced")
         if (app.appAccess.current() != access || app.appAccess.sensitiveUi != guarded)
             throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "app_access_changed")
         if (!screenshot) {
@@ -337,6 +418,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         inUseByUser = { snapshot -> withContext(Dispatchers.IO) { inUseOnPhysicalScreen(session, snapshot) } },
         capture = session.captureVirtualPng,
         compress = ::compressPhoneScreenshot,
+        onRefusal = { cause -> noteScreenRefusal(session, cause) },
     )
 
     /**
@@ -359,6 +441,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     }
 
     private fun inUseOnPhysicalScreen(session: Session, snapshot: ScreenSnapshot): Boolean {
+        // Working the phone's own screen, the app in front is the one the hands are using.
+        if (session.main) return false
         if (snapshot.opened?.onUserScreen == true) return true
         val packages = (snapshot.windows.filter { it.type == "application" }.mapNotNull { it.packageName } +
             listOfNotNull(snapshot.packageName, snapshot.unreadableApp)).distinct()
@@ -384,7 +468,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     internal suspend fun callGadget(link: GadgetPhoneLease, name: String, args: JsonObject): JsonObject =
         call(link.owner, name, args, link)
 
-    private suspend fun call(owner: String, name: String, args: JsonObject, link: GadgetPhoneLease?): JsonObject {
+    private suspend fun call(owner: String, name: String, rawArgs: JsonObject, link: GadgetPhoneLease?): JsonObject {
+        // Build 60: `screen=main` sends this call to the phone's own screen; the rest of the call never sees the key.
+        val onMain = link != null && onMainScreen(rawArgs)
+        val args = if (SCREEN_ARG in rawArgs) JsonObject(rawArgs - SCREEN_ARG) else rawArgs
         // A gadget call is authorized by its live registration, not by its session: a session retired
         // for a local task or a helper restart is re-created by maintainGadget, and until then queued
         // calls wait ("phone_session_pending"), while reconcile, status and cancel answer at once.
@@ -410,6 +497,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // the approval gate consumes it for the exact bound action.
             return lock.withLock { issueApproval(owner, args) }
         }
+        // Build 61 (the owner's order): Show taps and Pointer location, through the helper only (TouchOverlays). No session
+        // and no screen: Developer options is never opened or touched, and nothing else of it is reachable.
+        if (name == McpPhoneTools.TOUCH_OVERLAYS) {
+            if (!remoteEnabled(link)) return fail("remote_access_disabled")
+            if (!writesEnabled(link)) return fail("write_disabled")
+            return touchOverlays(owner, args)
+        }
         if (name == "phone_cancel") {
             val cancelled = scheduler.ger.intentions.cancelOwner(sessionOwner)
             return lock.withLock {
@@ -425,7 +519,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 }
             }
         }
-        if (name == "phone_status" || name == "phone_get_state") return lock.withLock {
+        // Build 60: status never waits for the host (a launch holds it for seconds): every field is a snapshot.
+        if (name == "phone_status" || name == "phone_get_state") return run {
             buildJsonObject {
                 put("ok", true); put("active", sessions.containsKey(owner))
                 put("writeEnabled", remoteEnabled(link) && writesEnabled(link))
@@ -485,7 +580,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     return@attempt GerIntentAttempt.Blocked(SESSION_PENDING)
                 }
                 val s = try {
-                    sessions[owner] ?: create(owner, now).also { sessions[owner] = it }
+                    (sessions[owner] ?: create(owner, now).also { sessions[owner] = it })
+                        .let { base -> if (onMain) mainTwin(base, now) else base }
                 } catch (e: CancellationException) {
                     if (!sessions.containsKey(owner)) scheduler.ger.releaseSlot(sessionOwner)
                     throw e
@@ -502,17 +598,15 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     // Only actions require an unlocked, interactive physical phone.
                     if (DirectPhoneScreenPolicy.requiresInteractivePhysicalScreen(name) && !ready(s))
                         return@attempt GerIntentAttempt.Done(fail("needs_user", phoneStateCause()))
-                    if (sensitive(s)) return@attempt GerIntentAttempt.Done(fail("needs_user"))
+                    refusal(s)?.let { return@attempt GerIntentAttempt.Done(refused(it)) }
                     when (name) {
                         "phone_observe", "phone_list_apps" -> {
-                            if (sensitive(s)) GerIntentAttempt.Done(fail("needs_user"))
+                            val before = refusal(s)
+                            if (before != null) GerIntentAttempt.Done(refused(before))
                             else {
                                 val observed = s.tools.executeRead(Part.ToolCall(UUID.randomUUID().toString(), name, "{}")).content
-                                when {
-                                    !scheduler.ger.canUseSlot(sessionOwner) -> GerIntentAttempt.Blocked("task_running")
-                                    sensitive(s) -> GerIntentAttempt.Done(fail("needs_user"))
-                                    else -> GerIntentAttempt.Done(observed)
-                                }
+                                if (!scheduler.ger.canUseSlot(sessionOwner)) GerIntentAttempt.Blocked("task_running")
+                                else refusal(s)?.let { GerIntentAttempt.Done(refused(it)) } ?: GerIntentAttempt.Done(observed)
                             }
                         }
                         "phone_screenshot" -> {
@@ -584,7 +678,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val binding = if (external == "phone_volume" || external == "phone_media") {
             val keyName = scopedKeyFor(external, raw) ?: return fail("invalid_arguments")
             buildJsonObject { put("key", keyName) }
-        } else JsonObject(raw.filterKeys { it != "request_id" && it != "approval_token" })
+        } else JsonObject(raw.filterKeys { it != "request_id" && it != "approval_token" && it != SCREEN_ARG })
         val token = chatApprovalStore.tokens.issue(directOwner(owner), internal, binding, "direct")
         audit(digest("issue|" + owner + "|" + internal), "approval_issue", internal)
         return buildJsonObject {
@@ -661,6 +755,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      */
     private fun launchBlocker(s: Session, name: String, args: JsonObject): String? {
         if (name != "phone_launch_app") return null
+        // On the phone's own screen an app already in front is the normal case, not "in use by the user".
+        if (s.main) return null
+        // An app held in one of the agent's own windows is not busy elsewhere: the opening brings its window forward.
+        val heldHere = (args["package"] as? JsonPrimitive)?.contentOrNull?.let { pkg -> (s.display as? AgentWindows<*>)?.apps?.contains(pkg) }
+        if (heldHere == true) return null
         // The user using the app on the main screen is no obstacle to opening it there.
         if (DirectPhoneMainLaunch.target(args) == DirectPhoneMainLaunch.Target.Main) return null
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
@@ -721,28 +820,85 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             ScreenAccessibility.instance.value != null
     }
 
-    private suspend fun create(owner: String, now: Long, link: GadgetPhoneLease? = null): Session {
+    /** The phone screen's full size in pixels (status and navigation bars included), as the accessibility service sees it. */
+    @Suppress("DEPRECATION")
+    private fun realScreenSize(fallbackWidth: Int, fallbackHeight: Int): Pair<Int, Int> = runCatching {
+        val point = android.graphics.Point()
+        context.getSystemService(DisplayManager::class.java).getDisplay(android.view.Display.DEFAULT_DISPLAY).getRealSize(point)
+        point.takeIf { it.x > 0 && it.y > 0 }?.let { it.x to it.y }
+    }.getOrNull() ?: (fallbackWidth to fallbackHeight)
+
+    private suspend fun create(owner: String, now: Long, link: GadgetPhoneLease? = null, main: Boolean = false): Session {
         val services = PhoneServices.of(context)
+        // Build 60: the agent works on its own virtual screens, invisible to the owner; the phone's own screen ([main],
+        // the build-59 mode: accessibility only, no helper) is used only for a call that names it (screen=main).
+        // Android reserves opening another app on a screen of ours for the shell, so on the agent's screens the helper
+        // opens the apps (InAppShell.launch); the accessibility service reads, taps and types.
         // Holding the shared connection keeps asking the watchdog for the optional helper; nothing waits on it.
-        services.sharedShell.acquire()
+        // The phone's-own-screen hands never ask for it.
+        if (!main) services.sharedShell.acquire()
+        val surfaceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             // The helper is only an accelerator (trusted display, real key injection): the session never waits for it.
-            val shell = RoutedShell({ services.hub.shell.value }, InAppShell(context))
+            val inApp = InAppShell(context)
+            val shell = RoutedShell({ services.hub.shell.value }, inApp)
             val a11y = withTimeoutOrNull(12_000L) { ScreenAccessibility.instance.filterNotNull().first() }
                 ?: throw IllegalStateException("accessibility unavailable")
             val metrics = context.resources.displayMetrics
             val scheduler = app.resources
             val sessionOwner = directOwner(owner)
             fun claimKey(pkg: String, user: Int?) = if (user == null) pkg else "$pkg@$user"
-            val display = LazyAgentDisplay(metrics.widthPixels, metrics.heightPixels) {
-                AgentDisplay(shell, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
-                    context.getSystemService(DisplayManager::class.java))
+            // A display that died under the session (its helper is gone, the system dropped it, the shell no longer
+            // holds it) is dropped and rebuilt on the next opening, instead of leaving the session stuck on it.
+            // One exception (build 57, review M1): when the drop is the fallback switch — the app's screen replaced by
+            // the helper's own — the app's screen is PARKED, not released: releasing it would close every app open on
+            // it. It comes back as the session's screen when the helper's screen is lost and the wish returns to
+            // app_owned; until then its apps read as in use by another screen, which they are.
+            var parkedDisplay: AgentSurface? = null
+            // One of the agent's windows: a virtual screen made on first use and rebuilt when it dies.
+            fun window() = LazyAgentDisplay(
+                metrics.widthPixels, metrics.heightPixels,
+                unhealthy = { shell.displayHealth(it.displayId) },
+                dispose = { dropped ->
+                    val park = parkedDisplay == null &&
+                        shell.displayMode(dropped.displayId) == DisplayMode.AppOwned.word &&
+                        shell.wishMode() == DisplayMode.HelperOwned.word
+                    if (park) {
+                        parkedDisplay = dropped
+                        runCatching { GadgetLink.log("link: app screen parked display_mode=helper_owned") }
+                    } else {
+                        runCatching { dropped.release() }
+                    }
+                },
+            ) {
+                val parked = parkedDisplay?.takeIf { shell.wishMode() == DisplayMode.AppOwned.word }
+                if (parked != null) {
+                    parkedDisplay = null
+                    runCatching { GadgetLink.log("link: app screen restored display_mode=app_owned") }
+                    parked
+                } else {
+                    AgentDisplay(shell, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
+                        context.getSystemService(DisplayManager::class.java),
+                        // A window behind loses its surface on a screen the app made (build 60): nothing composed.
+                        surfaceSwitch = { id, surface -> inApp.setDisplaySurface(id, surface) })
+                }
             }
+            val display: AgentScreenSlot = if (main) {
+                val (w, h) = realScreenSize(metrics.widthPixels, metrics.heightPixels)
+                LazyAgentDisplay(w, h) {
+                    MainSurface({ a11y.takeMainScreenshot() }, { realScreenSize(metrics.widthPixels, metrics.heightPixels) }, surfaceScope)
+                }.also { it.get() }
+            } else if (link != null) {
+                // Build 60: the Muse's own windows, a copy of the phone inside the agent; the principal one in front.
+                AgentWindows(AGENT_WINDOWS, metrics.widthPixels, metrics.heightPixels, ::window,
+                    release = { runCatching { it.release() } }, log = { runCatching { GadgetLink.log(it) } },
+                    activate = { screen, on -> (screen as? AgentDisplay)?.setActive(on) })
+            } else window() // MCP bridge sessions keep their single screen
             var physical: AndroidScreen? = null
             val lazy = LazyPhoneScreen(metrics.widthPixels, metrics.heightPixels,
                 listApps = { withContext(Dispatchers.IO) { launchableApps(context.packageManager, context.packageName) } },
             ) {
-                AndroidScreen(a11y, shell, display,
+                AndroidScreen(a11y, if (main) inApp else shell, display,
                     checkOtherTasks = true,
                     reserve = { pkg ->
                         !busy() && scheduler.ger.canUseSlot(sessionOwner) &&
@@ -757,6 +913,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                             scheduler.appFree(claimKey(pkg, user), sessionOwner, scheduler.ger::isActiveOwner, { true })
                     },
                     appAccess = app.appAccess,
+                    // Refused on the app's own screen: the helper's trusted screen is the fallback (display_mode in the log).
+                    launchRefused = { !main && shell.fallBackToHelperScreen() },
+                    // Keys and the clipboard are the helper's route; without it text goes in by ACTION_SET_TEXT only.
+                    entryByKeys = {
+                        !main && (display.current?.displayId?.let { id -> shell.hands(id) == Hands.Complete } ?: shell.helperUp())
+                    },
                 ).also { physical = it }
             }
             val safe = AppAccessScreenPort(lazy, app.appAccess,
@@ -793,19 +955,125 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 safe.checkAppAccess()
                 result
             }
-            return Session(owner, shell, link, { shell.isCurrent() && ScreenAccessibility.instance.value === a11y }, { physical }, display, safe, tools, executor, captureVirtualPng, services.sharedShell::release, now)
+            val releaseBinding: () -> Unit = if (main) { { surfaceScope.cancel() } } else services.sharedShell::release
+            return Session(owner, shell, link, { ScreenAccessibility.instance.value === a11y }, { physical }, display, safe, tools, executor, captureVirtualPng, releaseBinding, now,
+                releaseParked = { runCatching { parkedDisplay?.release() }; parkedDisplay = null }, main = main)
         } catch (e: Exception) {
-            services.sharedShell.release()
+            surfaceScope.cancel()
+            if (!main) services.sharedShell.release()
             throw e
         }
     }
 
-    private suspend fun sensitive(s: Session): Boolean = DirectPhoneReads.sensitive(s.screen)
+    /**
+     * Drops the session's virtual display when it is dead (see [LazyAgentDisplay.check]) and says so in the link log.
+     * A screen nobody owns reads as an "unknown" window verdict, which used to turn every command into `needs_user`
+     * until the session was torn down by hand; now the next opening builds a new one.
+     */
+    private fun replaceDeadDisplay(s: Session) {
+        val cause = s.display.check() ?: return
+        runCatching { GadgetLink.log("link: virtual screen replaced cause=$cause") }
+    }
+
+    /**
+     * The hands as the link log names them: `principal` on the phone's own screen (build 58), otherwise the hands on
+     * the agent's screen ([handsOf]).
+     */
+    private fun handsWord(s: Session): String = if (s.main) MAIN_HANDS else handsOf(s).word
+
+    /** The hands the session has on its screen: `completas`, `parciais`, or `ausentes` when there is no screen standing. */
+    private fun handsOf(s: Session): Hands {
+        val id = s.display.current?.displayId ?: return Hands.Absent
+        return s.shell.hands(id)
+    }
+
+    /**
+     * Writes the hands state to the link log when it changes (and when the helper took the screen over just now), with
+     * the screen's `display_mode` (`app_owned` / `helper_owned`) so a try on a device reads without ambiguity, and the
+     * debugging warning when USB debugging is off (the helper could not rise again; only the person can switch it on).
+     */
+    private fun noteHands(s: Session, reattached: Int) {
+        noteDebugging(s)
+        val hands = handsWord(s)
+        val mode = if (s.main) "main" else s.display.current?.displayId?.let { s.shell.displayMode(it) }
+        val now = if (mode == null) hands else "$hands display_mode=$mode"
+        if (now == s.lastHands && reattached == 0) return
+        s.lastHands = now
+        runCatching { GadgetLink.log("link: hands $now" + if (reattached > 0) " reattached=$reattached" else "") }
+    }
+
+    /** Logs the debugging warning state once per change; read from the settings, before the helper needs to rise. */
+    private fun noteDebugging(s: Session) {
+        val state = DebuggingWarning.state(
+            usbDebugging = runCatching { DeveloperSettings.usbDebugging(context.contentResolver) }.getOrNull(),
+            developerOptions = runCatching { DeveloperSettings.developerOptions(context.contentResolver) }.getOrNull(),
+        )
+        if (state == s.lastDebugging) return
+        s.lastDebugging = state
+        runCatching { GadgetLink.log("link: debugging ${DebuggingWarning.line(state)}") }
+    }
+
+    /**
+     * An opening on the agent screen needs the helper (the screen is not a trusted display, and Android only starts another
+     * app's activity on such a screen with the helper's permissions). Without it the answer is immediate and by name:
+     * `phone_unavailable` with cause `helper_absent` (or `display_not_adopted` while a returning helper is being
+     * re-attached), `stage=helper`, `hands`, and `need=trusted_display`; tap, read and capture on apps already open keep
+     * working. Nothing has been journaled yet, so the request id stays usable. Null when the opening can go ahead.
+     */
+    private fun openRefusal(s: Session): JsonObject? {
+        // The phone's own screen opens apps through the accessibility service: no helper is needed for it.
+        if (s.main) return null
+        val id = s.display.current?.displayId
+        if (id == null && !s.shell.helperUp()) return refusalOf(Hands.Absent, OpenGate.HELPER_ABSENT)
+        if (id == null) return null
+        val refusal = s.shell.openRefusal(id) ?: return null
+        return refusalOf(s.shell.hands(id), refusal, s.shell.displayMode(id))
+    }
+
+    private fun refusalOf(hands: Hands, refusal: String, mode: String? = null): JsonObject = buildJsonObject {
+        put("ok", false); put("error", "phone_unavailable"); put("executed", false)
+        for ((key, value) in OpenGate.fields(hands, refusal, mode)) put(key, value)
+    }
+
+    /** Why the session's screen refuses a read or an action right now (see [DirectPhoneReads.refusal]), or null. */
+    private suspend fun refusal(s: Session): String? {
+        replaceDeadDisplay(s)
+        val cause = DirectPhoneReads.refusalCause(s.screen) ?: return null
+        noteScreenRefusal(s, cause)
+        return DirectPhoneReads.wire(cause)
+    }
+
+    /** The answer for a [refusal]: `needs_user` as it always was, with a black frame named as its cause. */
+    private fun refused(reason: String) = fail(DirectPhoneReads.NEEDS_USER, reason.takeUnless { it == DirectPhoneReads.NEEDS_USER })
+
+    /**
+     * One link line per refused screen, fixed vocabulary only. A black frame says how old the cached frame is and
+     * whether the freshness guard was on (a frame minutes old on a screen that did not redraw is the stale-frame
+     * lockout; a fresh one is a real black screen). Any other refusal names its signal (`password_field`,
+     * `surface_protected`, `window_secure`). Both say where the keyboard is (`ime=agent|main|none`): the build-58 lock
+     * after a focus tap. Behaviour does not change here. No screen content.
+     */
+    private fun noteScreenRefusal(s: Session, cause: String) {
+        val screen = runCatching { s.androidScreen() }.getOrNull()
+        val ime = runCatching { screen?.imeDiagnostics() }.getOrNull() ?: "ime=unknown"
+        val hands = runCatching { handsWord(s) }.getOrDefault("unknown")
+        // The link log keeps 14 events: a lock repeating the same refusal would push out what caused it.
+        val key = "$cause $ime $hands"
+        val now = SystemClock.elapsedRealtime()
+        if (!DirectPhoneReads.refusalWorthLogging(s.lastRefusal, s.lastRefusalAt, key, now)) return
+        s.lastRefusal = key
+        s.lastRefusalAt = now
+        val line = if (cause == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) {
+            val frame = runCatching { screen?.frameDiagnostics() }.getOrNull() ?: "screen=none"
+            "link: capture refused $frame $ime hands=$hands"
+        } else "link: screen refused cause=$cause $ime hands=$hands"
+        runCatching { GadgetLink.log(line) }
+    }
 
     private suspend fun screenshot(s: Session): JsonObject {
-        if (sensitive(s)) return fail("needs_user")
+        refusal(s)?.let { return refused(it) }
         val png = s.screen.screenshotPng() ?: return fail("screenshot_unavailable")
-        if (sensitive(s)) return fail("needs_user")
+        refusal(s)?.let { return refused(it) }
         return when (val encoded = compressPhoneScreenshot(png, DirectPhoneReads.MCP_SCREENSHOT_BYTES)) {
             null -> fail("screenshot_unavailable")
             EncodedPhoneScreenshot.TooLarge -> fail("payload_too_large")
@@ -875,7 +1143,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             val name = (cmd["name"] as? JsonPrimitive)?.contentOrNull ?: return GerIntentAttempt.Done(fail("invalid_commands"))
             if (name !in ACTIONS) return GerIntentAttempt.Done(fail("invalid_commands"))
             val params = cmd["arguments"] as? JsonObject ?: JsonObject(emptyMap())
-            if (!ready(s) || sensitive(s)) return GerIntentAttempt.Done(fail("needs_user"))
+            DirectPhonePreflight.first(
+                opening = name == "phone_launch_app" && DirectPhoneMainLaunch.target(params) == DirectPhoneMainLaunch.Target.Virtual,
+                notReady = { if (ready(s)) null else fail("needs_user") },
+                openRefusal = { openRefusal(s) },
+                screenRefusal = { refusal(s)?.let(::refused) },
+            )?.let { return GerIntentAttempt.Done(it) }
             launchBlocker(s, name, params)?.let { return GerIntentAttempt.Blocked(it) }
             // A deterministic ID per step makes a completed step non-replayable,
             // even if the MCP connection dies after step N and before the reply.
@@ -941,7 +1214,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         }
         // The owner of THIS display answers the key, not "is a helper up now": a display the app made stays the app's
         // even after a helper appears, and the app has no route for most keys.
-        val owner = s.shell.ownerOf(displayId)
+        // On the phone's own screen the app answers every key (accessibility global actions), helper or not.
+        val owner = if (s.main) ShellOwner.InApp else s.shell.ownerOf(displayId)
         val sdk = android.os.Build.VERSION.SDK_INT
         if (HelperlessRouting.keyNeedsMissingHelper(owner, code, sdk)) return true
         return when (HelperlessRouting.keyPath(code, helperUp = owner == ShellOwner.Helper, sdk = sdk)) {
@@ -968,10 +1242,16 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (keyNeedsMissingHelper(s, external, args)) return GerIntentAttempt.Done(fail("helper_required"))
         if (busy() || !app.resources.ger.canUseSlot(directOwner(s.owner)))
             return GerIntentAttempt.Blocked("task_running")
-        if (!ready(s)) return GerIntentAttempt.Done(fail("needs_user", phoneStateCause()))
-        if (sensitive(s)) return GerIntentAttempt.Done(fail("needs_user"))
+        // Phone, then helper, then screen (see [DirectPhonePreflight]); the opening check is repeated below once
+        // the screen exists.
+        DirectPhonePreflight.first(
+            opening = external == "phone_launch_app" && launchTarget == DirectPhoneMainLaunch.Target.Virtual,
+            notReady = { if (ready(s)) null else fail("needs_user", phoneStateCause()) },
+            openRefusal = { openRefusal(s) },
+            screenRefusal = { refusal(s)?.let(::refused) },
+        )?.let { return GerIntentAttempt.Done(it) }
         val actionArgs = if (s.link != null) {
-            if (gadgetSession(s.link) !== s) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
+            if (!isLiveGadget(s)) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
             // Nothing has executed for this step yet: report the refusal as this step's result
             // (a batch then still says how many earlier steps ran) instead of throwing past it.
             // A busy screen gets a few settles before the caller hears about it. Nothing has executed yet at this
@@ -989,17 +1269,30 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // The display is made BEFORE the journal marker for an opening on it: if the system refuses to create it, the
         // caller gets `unavailable` naming that, and the request_id stays usable (nothing has been committed).
         if (external == "phone_launch_app" && launchTarget == DirectPhoneMainLaunch.Target.Virtual) {
+            // Build 60: pick the agent's window for this app first: the one already holding it comes to the front (no
+            // second opening), else the empty principal one, else a new one in front, the oldest behind giving way
+            // when all are taken (see [AgentWindows]).
+            (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }?.let { pkg ->
+                // A package nothing can open (a wrong name) is refused before any window moves or is made.
+                if ("user" !in args && runCatching { context.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull() == null)
+                    return GerIntentAttempt.Done(fail("app_not_found"))
+                (s.display as? AgentWindows<*>)?.prepareOpen(pkg)
+            }
+            // No helper: refuse now and by name, before anything is built or journaled (see [openRefusal]).
+            if (s.display.current == null) openRefusal(s)?.let { return GerIntentAttempt.Done(it) }
             try { s.display.get() }
             catch (e: CancellationException) { throw e }
             catch (_: Exception) { return GerIntentAttempt.Done(displayCreateFailure(s)) }
+            openRefusal(s)?.let { return GerIntentAttempt.Done(it) }
         }
         // GER PR-6: a presented chat approval token is gate input, not an
         // action argument — strip it (and request_id) from what executes and
         // from the exact-args digest the token was bound to at issuance.
         val presentedToken = (args["approval_token"] as? JsonPrimitive)?.contentOrNull
         // `target` is this host's own routing argument for an opening; for phone_tap it is a real argument.
+        // `screen` (build 60) only picks the session: a batch step may carry it too, and it never reaches the executor.
         val clean = JsonObject(actionArgs.filterKeys {
-            it != "request_id" && it != "approval_token" && !(external == "phone_launch_app" && it == "target")
+            it != "request_id" && it != "approval_token" && it != SCREEN_ARG && !(external == "phone_launch_app" && it == "target")
         })
         // GER PR-7: volume/media execute as one scoped phone_press_key whose
         // arguments are the translated {key} object — the same shape the
@@ -1024,7 +1317,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // A still-running launch must not commit another request's PENDING.
         if (launchBoundary.isInFlight() || closeAfterLaunch)
             return GerIntentAttempt.Done(fail("launch_in_flight"))
-        if (s.link != null && gadgetSession(s.link) !== s) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
+        if (s.link != null && !isLiveGadget(s)) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
         val key = digest(s.owner + "|" + request)
         // The PENDING marker records where an opening went, next to the argument names it always kept. (The
         // completion record keeps its fixed vocabulary: the journal inspection reads it strictly.)
@@ -1047,9 +1340,15 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     } else try {
                         chatApprovalSlot.token = presentedToken
                         try {
-                            s.executor.run(Part.ToolCall(request, actualTool, executorTool.toString()), Origin.McpTool(sequence))
-                                .execution().content
+                            // Build 60: the work after Android took the opening is bounded, so a launch can never hold the
+                            // session for minutes (Gallery: ~2 min). A Binder call already under way still finishes.
+                            withTimeoutOrNull(LAUNCH_WORK_CAP_MS) {
+                                s.executor.run(Part.ToolCall(request, actualTool, executorTool.toString()), Origin.McpTool(sequence))
+                                    .execution().content
+                            } ?: uncertain("launch_work_timeout")
                         } finally { chatApprovalSlot.token = null }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         auditLaunchException("launch_executor_exception", e)
                         uncertain("launch_executor_exception")
@@ -1059,6 +1358,15 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                         actual["error"] == JsonPrimitive("delivery_unknown") -> "unknown"
                         else -> "not_applied"
                     })
+                    // Build 60: the window chosen for this opening becomes final only now. An opening that may have
+                    // happened (delivery unknown) counts as opened: never release an app, nor drop one, on a guess.
+                    // An answer that says "not opened" is checked against the window itself first: an app that arrived late
+                    // (after the wait gave up) is open there, and its window must stay.
+                    if (launchTarget == DirectPhoneMainLaunch.Target.Virtual) (s.display as? AgentWindows<*>)?.settleOpen(
+                        opened = actual["ok"] == JsonPrimitive(true) || actual["error"] == JsonPrimitive("delivery_unknown") ||
+                            actual["executionUnknown"] == JsonPrimitive(true) ||
+                            appOnPrincipal(s, (args["package"] as? JsonPrimitive)?.contentOrNull),
+                    )
                     actual
                 }
             } catch (e: CancellationException) { throw e }
@@ -1105,6 +1413,25 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         audit(key, command, fields)
         seen += key
         return true
+    }
+
+    /**
+     * Build 61: the two developer overlays through the helper's shell (see [TouchOverlays] for the fixed table). Without the
+     * helper, or with a helper that died mid-call, nothing runs and the answer is `helper_required`. Audited and logged
+     * with what was asked and the outcome only.
+     */
+    private suspend fun touchOverlays(owner: String, args: JsonObject): JsonObject = withContext(Dispatchers.IO) {
+        val helper = PhoneServices.of(context).hub.shell.value
+        val result = TouchOverlays.run(args) { command ->
+            val reply = helper?.let { runCatching { it.runCommand(command) }.getOrNull() }
+            reply?.let { it.getInt("exitCode", -1) to it.getString("output").orEmpty() }
+        }
+        val asked = TouchOverlays.request(args)?.entries
+            ?.joinToString(",") { "${it.key}=${if (it.value) 1 else 0}" }?.ifEmpty { "read" } ?: "invalid"
+        val outcome = if (result["ok"] == JsonPrimitive(true)) "ok" else (result["error"] as? JsonPrimitive)?.contentOrNull ?: "failed"
+        runCatching { audit(digest("overlays|$owner|${System.nanoTime()}"), "touch_overlays", "$asked;result=$outcome") }
+        runCatching { GadgetLink.log("link: touch overlays $asked -> $outcome") }
+        result
     }
 
     private fun audit(key: String, command: String, fields: String) {
@@ -1156,9 +1483,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     }
 
     /**
-     * Names the stage of a failed opening on an app-owned virtual display and attaches the shell's
-     * launch facts (`send`, `fallback`), so the diagnostic line can tell a refused send from a start
-     * that silently never arrived. Helper-owned displays and successful openings pass through as-is.
+     * Names the stage of a failed opening on the agent screen (the helper launched it, so the shell is `helper` and the hands
+     * are `completas`): `launch` when the start was refused, `arrive` when it never reached the screen.
      */
     private fun withLaunchDiagnostics(
         s: Session,
@@ -1172,12 +1498,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             "app_not_in_front" -> "arrive"
             else -> return value
         }
-        val display = s.display.current ?: return value
-        if (s.shell.ownerOf(display.displayId) != ShellOwner.InApp) return value
         return JsonObject(value + buildMap<String, JsonElement> {
             put("stage", JsonPrimitive(stage))
-            put("shell", JsonPrimitive("in_app"))
-            for ((key, field) in s.shell.launchDiagnostics()) put(key, JsonPrimitive(field))
+            put("shell", JsonPrimitive(if (s.main) "app" else "helper"))
+            put("hands", JsonPrimitive(handsWord(s)))
+            (if (s.main) "main" else s.display.current?.displayId?.let { s.shell.displayMode(it) })
+                ?.let { put("display_mode", JsonPrimitive(it)) }
         })
     }
 
@@ -1224,9 +1550,24 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     }
 
     companion object {
+        /** The hands word of a session on the phone's own screen (build 58). */
+        const val MAIN_HANDS = "principal"
+        /** The call argument naming the screen (build 60): absent or "agent" = the agent's window, "main" = the phone's. */
+        const val SCREEN_ARG = "screen"
+        const val SCREEN_MAIN = "main"
+        /**
+         * Build 60: how long an opening may take before its caller hears `start_app_timeout`. An opening in a new window
+         * (make the screen, the helper takes it, the app starts, settles and draws) passed the old 10 s on the device;
+         * 18 s still leaves the queue wait (8 s) inside the Muse's 30 s for phone.open_app.
+         */
+        const val LAUNCH_ANSWER_MS = 18_000L
+        /** The longest the work of one opening may hold the session, past the answer (build 60). */
+        const val LAUNCH_WORK_CAP_MS = 25_000L
+        /** How many windows the agent keeps (build 60): the principal one in front and the rest held behind. */
+        const val AGENT_WINDOWS = 5
         private const val TAG = "MikaDirectPhone"
         /** Longest a gadget command waits for the session or a free slot; shorter than every gadget command timeout. */
-        private const val GADGET_WAIT_MS = 8_000L
+        internal const val GADGET_WAIT_MS = 8_000L
 
         /** How long a gadget call waits for the maintenance loop to build a session nothing is blocking. */
         private const val SESSION_BUILD_WAIT_MS = 1_200L

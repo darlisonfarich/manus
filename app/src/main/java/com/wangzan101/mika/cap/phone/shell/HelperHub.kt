@@ -3,6 +3,7 @@ package com.wangzan101.mika.cap.phone.shell
 import android.content.ContentProvider
 import android.content.ContentValues
 import android.content.Context
+import android.content.SharedPreferences
 import android.database.Cursor
 import android.net.Uri
 import android.os.Binder
@@ -10,7 +11,9 @@ import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
 import com.wangzan101.mika.cap.phone.PhoneServices
+import com.wangzan101.mika.core.shell.Attach
 import com.wangzan101.mika.core.shell.HandoffNonces
+import com.wangzan101.mika.core.shell.HandoffRejectionState
 import com.wangzan101.mika.core.shell.HelperHandoff
 import com.wangzan101.mika.core.shell.HelperRestoreReport
 import com.wangzan101.mika.core.shell.NonceSlots
@@ -42,6 +45,20 @@ class HelperHub(context: Context) {
     @Volatile var lastHandoffRejection: String? = null
         private set
 
+    /** The session epoch agreed with the helper in hand (0 before any); shown in the diagnostics. */
+    @Volatile var epoch: Long = 0L
+        private set
+
+    @Volatile private var rejectedAt = 0L
+    @Volatile private var rejections = 0
+    @Volatile private var acceptedAt = 0L
+
+    /**
+     * The last rejection with its age and a running count (see [com.wangzan101.mika.core.shell.HandoffStatus]):
+     * the bare reason used to stay in the log for ever and read like a current fault.
+     */
+    fun rejectionState() = HandoffRejectionState(lastHandoffRejection, rejectedAt, rejections, acceptedAt)
+
     /** [SystemClock.elapsedRealtime] of the last StaleApk refusal; 0 when none. Such a helper may be upgrading itself. */
     @Volatile var staleRejectedAt: Long = 0L
         private set
@@ -54,7 +71,9 @@ class HelperHub(context: Context) {
 
     /** 交给助手的本进程令牌:Mika 进程一死,助手就从它的死亡通知得知,撤掉 Mika 留下的改动。 */
     private val token = Binder()
-    private val nonces: HandoffNonces by lazy { HandoffNonces(PrefsNonceStore(app), SystemClock::elapsedRealtime, System::currentTimeMillis) }
+    private val nonces: HandoffNonces by lazy {
+        HandoffNonces(PrefsNonceStore(app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)), SystemClock::elapsedRealtime, System::currentTimeMillis)
+    }
 
     /** 经 adbd 起新助手前调:这个一次性口令经 exec 流的标准输入交给助手。 */
     fun issueLaunchNonce(): String = nonces.issueLaunch()
@@ -87,22 +106,39 @@ class HelperHub(context: Context) {
             hasBinder = binder != null,
         )?.let { return reject(it) }
         val gate = nonces
-        val nonce = extras?.getString(HelperHandoff.KEY_NONCE)
-        // 口令不对就不碰对方给的 Binder
-        if (!gate.matches(nonce)) return reject(HelperHandoff.Reject.BadNonce)
+        // The key never crosses the wire: the helper proves it holds it, for this epoch and this process (see [HandoffNonces]).
+        val verdict = gate.verify(
+            proof = extras?.getString(HelperHandoff.KEY_PROOF),
+            epoch = extras?.getLong(HelperHandoff.KEY_EPOCH, 0L) ?: 0L,
+            uid = callingUid, pid = callingPid,
+        )
+        // Behind this pairing's epoch: not a rejection, a renegotiation. The helper retries once with the minimum.
+        if (verdict is Attach.Renegotiate) {
+            Log.i(TAG, "helper pid $callingPid asked to renegotiate the epoch")
+            return Bundle().apply {
+                putBoolean(HelperHandoff.KEY_ACCEPTED, false)
+                putBoolean(HelperHandoff.KEY_RENEGOTIATE, true)
+                putLong(HelperHandoff.KEY_AGREED_EPOCH, verdict.minEpoch)
+            }
+        }
+        // A proof that fits no valid key: the binder the other side hands over is not touched
+        if (verdict !is Attach.Verified) return reject(HelperHandoff.Reject.BadProof)
         val shell = IMikaShell.Stub.asInterface(binder!!)
         val ids = runCatching { shell.identity() }.getOrNull()
         if (ids == null || ids.size < 2 || ids[0] != callingUid || ids[1] != callingPid) {
             return reject(HelperHandoff.Reject.BinderElsewhere)
         }
-        val next = gate.accept(nonce) ?: return reject(HelperHandoff.Reject.BadNonce)
         try {
             binder.linkToDeath({ if (_shell.compareAndSet(shell, null)) recordLoss() }, 0)
         } catch (e: Exception) {
             return reject(HelperHandoff.Reject.NoBinder)
         }
+        // The epoch is saved before the answer leaves: a Mika killed right after still agrees with the helper.
+        gate.commit(verdict)
+        epoch = verdict.epoch
         // 换了新的助手:旧的随后会被新的结束,它的死亡通知因为不是当前这个而被忽略
         lastHandoffRejection = null
+        acceptedAt = SystemClock.elapsedRealtime()
         _shell.value = shell
         runCatching { app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong(KEY_HANDED_OFF_AT, System.currentTimeMillis()).apply() }
         if (extras?.containsKey(HelperHandoff.KEY_RESTORED_AT) == true) {
@@ -113,7 +149,7 @@ class HelperHub(context: Context) {
         Log.i(TAG, "helper pid $callingPid handed off")
         return Bundle().apply {
             putBoolean(HelperHandoff.KEY_ACCEPTED, true)
-            putString(HelperHandoff.KEY_NEXT, next)
+            putLong(HelperHandoff.KEY_AGREED_EPOCH, verdict.epoch)
             putBinder(HelperHandoff.KEY_TOKEN, token)
         }
     }
@@ -151,6 +187,8 @@ class HelperHub(context: Context) {
 
     private fun reject(why: HelperHandoff.Reject): Bundle {
         lastHandoffRejection = why.name
+        rejectedAt = SystemClock.elapsedRealtime()
+        rejections++
         if (why == HelperHandoff.Reject.StaleApk) staleRejectedAt = SystemClock.elapsedRealtime()
         Log.w(TAG, "helper handoff rejected: $why")
         return Bundle().apply {
@@ -169,16 +207,35 @@ class HelperHub(context: Context) {
         const val KEY_LOST_DEV = "lostDeveloperOptions"
     }
 
-    private class PrefsNonceStore(context: Context) : NonceStore {
-        private val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    /**
+     * The pairing state in prefs. Takes the prefs themselves (not the Context) so the migration below is testable
+     * on the JVM with a fake prefs.
+     */
+    internal class PrefsNonceStore(private val prefs: SharedPreferences) : NonceStore {
         override fun load() = NonceSlots(
-            prefs.getString("resume", null), prefs.getString("launch", null), prefs.getLong("launchAt", 0),
-            prefs.getString("usb", null), prefs.getLong("usbAt", 0),
+            // v56 → v57 (review C1): the v56 session key lived under "resume" (the first slot was named that, and a
+            // v56 helper alive across the update still proves with it). A v57 install that only reads "session"
+            // would answer that proof with BadProof and leave the phone with no helper until a new launch by cable.
+            // The legacy key is read as the initial session key; the first save after a successful attach rewrites
+            // it under "session" and drops "resume" (see [save]).
+            session = prefs.getString(KEY_SESSION, null) ?: prefs.getString(KEY_LEGACY_RESUME, null),
+            launch = prefs.getString("launch", null), launchAt = prefs.getLong("launchAt", 0),
+            usb = prefs.getString("usb", null), usbAt = prefs.getLong("usbAt", 0),
+            sessionPid = prefs.getInt("sessionPid", 0), epoch = prefs.getLong("epoch", 0),
         )
-        // 同步写:助手拿到新口令后 Mika 可能马上被杀,新进程要认得它
+
+        // 同步写:助手拿到纪元后 Mika 可能马上被杀,新进程要认得它
         override fun save(slots: NonceSlots) {
-            prefs.edit().putString("resume", slots.resume).putString("launch", slots.launch).putLong("launchAt", slots.launchAt)
-                .putString("usb", slots.usb).putLong("usbAt", slots.usbAt).commit()
+            prefs.edit().putString(KEY_SESSION, slots.session).putString("launch", slots.launch).putLong("launchAt", slots.launchAt)
+                .putString("usb", slots.usb).putLong("usbAt", slots.usbAt)
+                .putInt("sessionPid", slots.sessionPid).putLong("epoch", slots.epoch).remove(KEY_LEGACY_RESUME).commit()
+        }
+
+        companion object {
+            const val KEY_SESSION = "session"
+
+            /** The v56 session key, read once as the initial session key and then removed. */
+            const val KEY_LEGACY_RESUME = "resume"
         }
     }
 }

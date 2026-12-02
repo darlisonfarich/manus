@@ -4,7 +4,6 @@ import com.wangzan101.mika.core.shell.HelperHandoff.Reject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -29,6 +28,15 @@ class HelperHandoffTest {
         return HandoffNonces(store, clock = { now }, wallClock = { wall }) { "n${++n}" }
     }
 
+    private fun proofOf(key: String, epoch: Long, uid: Int = UID, pid: Int = PID) = HandoffNonces.proof(key, epoch, uid, pid)
+
+    /** What Mika does for a good attach: verify, then commit; null when it was not accepted as it stood. */
+    private fun attach(g: HandoffNonces, key: String, epoch: Long, pid: Int = PID): Attach {
+        val v = g.verify(proofOf(key, epoch, pid = pid), epoch, UID, pid)
+        if (v is Attach.Verified) g.commit(v)
+        return v
+    }
+
     @OptIn(ExperimentalCoroutinesApi::class)
     @Test
     fun usbScriptIsRewrittenWithAFreshNonceWhenNoncesAreClearedWhileNoHelperIsConnected() = runTest {
@@ -48,8 +56,8 @@ class HelperHandoffTest {
         gate.clear()
         assertEquals(2, written.size)
         assertFalse(written[1].contains(stale))
-        assertFalse(gate.matches(stale))
-        assertTrue(gate.matches(gate.usbNonce()))
+        assertTrue(gate.verify(proofOf(stale, 1), 1, UID, PID) is Attach.Refused)
+        assertTrue(gate.verify(proofOf(gate.usbNonce(), 1), 1, UID, PID) is Attach.Verified)
         assertTrue(written[1].contains(gate.usbNonce()))
     }
 
@@ -68,52 +76,132 @@ class HelperHandoffTest {
     }
 
     @Test
-    fun launchNonceIsSingleUseAndRotates() {
+    fun theKeyNeverTravelsOnlyItsProofDoes() {
+        val key = nonces().issueLaunch()
+        val proof = proofOf(key, 1)
+        assertEquals(64, proof.length)
+        assertFalse(proof.contains(key))
+        // The proof is bound to the epoch, the uid and the pid: change any and it no longer verifies.
         val g = nonces()
         val launch = g.issueLaunch()
-        assertFalse(g.matches("nope"))
-        assertFalse(g.matches(null))
-        assertTrue(g.matches(launch))
-        val next = g.accept(launch)
-        assertNotNull(next)
-        assertNotEquals(launch, next)
-        // 用过就不认了
-        assertNull(g.accept(launch))
-        // 换发的口令也只能用一次
-        val after = g.accept(next)
-        assertNotNull(after)
-        assertNull(g.accept(next))
+        assertTrue(g.verify(proofOf(launch, 1), 1, UID, PID) is Attach.Verified)
+        assertTrue(g.verify(proofOf(launch, 1), 2, UID, PID) is Attach.Refused)
+        assertTrue(g.verify(proofOf(launch, 1), 1, UID, PID + 1) is Attach.Refused)
+        assertTrue(g.verify(proofOf(launch, 1), 1, 0, PID) is Attach.Refused)
+        assertTrue(g.verify(null, 1, UID, PID) is Attach.Refused)
+        assertTrue(g.verify("nope", 1, UID, PID) is Attach.Refused)
+        assertTrue(g.verify(proofOf(launch, 0), 0, UID, PID) is Attach.Refused)
     }
 
     @Test
-    fun acceptingEitherSlotVoidsTheOther() {
+    fun theStartKeyBecomesTheSessionKeyAndNothingRotates() {
         val g = nonces()
-        val resume = g.accept(g.issueLaunch())!!
-        val launch = g.issueLaunch()
-        // 旧助手先交接:新起的那个口令作废,它会被拒绝并自己退出
-        assertNotNull(g.accept(resume))
-        assertNull(g.accept(launch))
-
-        val resume2 = g.accept(g.issueLaunch())!!
-        val launch2 = g.issueLaunch()
-        assertNotNull(g.accept(launch2))
-        assertNull(g.accept(resume2))
+        val key = g.issueLaunch()
+        val first = attach(g, key, 1) as Attach.Verified
+        assertTrue(first.fromStartKey)
+        // The same key keeps proving every later (re)connection of that helper: nothing was handed back, nothing to lose.
+        for (epoch in 2L..6L) {
+            val v = attach(g, key, epoch) as Attach.Verified
+            assertFalse(v.fromStartKey)
+            assertEquals(epoch, v.epoch)
+        }
     }
 
     @Test
-    fun resumeNonceSurvivesProcessRestart() {
+    fun aHelperProvingWithTheMigratedLegacyKeyIsVerified() {
+        // v56 → v57 (review C1): the v56 helper's key lived under "resume"; the app's store loads it as the initial
+        // session key (see the app's PrefsNonceStore), so the helper alive across the update still proves. Here the
+        // store is seeded as that migration leaves it: the legacy key IS the session key.
         val store = MemStore()
-        val resume = nonces(store).accept(nonces(store).issueLaunch())
-        // 新进程:新对象读同一份存储
-        assertNotNull(nonces(store).accept(resume))
+        store.slots = NonceSlots(session = "legacy-resume-key", sessionPid = PID, epoch = 4)
+        val g = nonces(store)
+        val v = attach(g, "legacy-resume-key", 5) as Attach.Verified
+        assertFalse(v.fromStartKey)
+        assertEquals(5L, v.epoch)
+        // And the attach rewrote the pairing under the new name: the store now holds the same key as session.
+        assertEquals("legacy-resume-key", store.slots.session)
+    }
+
+    @Test
+    fun aMikaKilledAndRestartedStillRecognisesTheHelper() {
+        // Build 56: the reply carrying the next nonce was lost when Mika died, and the helper came back with a nonce
+        // Mika no longer knew (BadNonce). Now Mika's state survives the restart and the helper only proposes an epoch.
+        val store = MemStore()
+        val key = nonces(store).issueLaunch()
+        attach(nonces(store), key, 1)
+        attach(nonces(store), key, 2)
+        // "The service restarted": a new object over the same store, many times, the helper reconnecting each time.
+        for (epoch in 3L..8L) assertTrue(attach(nonces(store), key, epoch) is Attach.Verified)
+    }
+
+    @Test
+    fun anEpochBehindTheAgreedOneIsRenegotiatedNotRejected() {
+        val g = nonces()
+        val key = g.issueLaunch()
+        attach(g, key, 1)
+        attach(g, key, 5)
+        // Same helper process proposing less than Mika already agreed (Mika was ahead): it is told the minimum.
+        val behind = g.verify(proofOf(key, 3), 3, UID, PID)
+        assertEquals(5L, (behind as Attach.Renegotiate).minEpoch)
+        // The retry at the minimum is a retry of the epoch already agreed: accepted.
+        assertTrue(attach(g, key, 5) is Attach.Verified)
+        assertTrue(attach(g, key, 6) is Attach.Verified)
+    }
+
+    @Test
+    fun aRetryOfTheSameEpochIsAcceptedBecauseTheReplyMayHaveBeenLost() {
+        val g = nonces()
+        val key = g.issueLaunch()
+        assertTrue(attach(g, key, 1) is Attach.Verified)
+        assertTrue(attach(g, key, 1) is Attach.Verified)
+        assertTrue(attach(g, key, 2) is Attach.Verified)
+        assertTrue(attach(g, key, 2) is Attach.Verified)
+    }
+
+    @Test
+    fun aHelperWithANewPidStartsANewCounter() {
+        // An upgrade successor: same key, new process. It does not have to know the old helper's epoch.
+        val g = nonces()
+        val key = g.issueLaunch()
+        attach(g, key, 1, pid = 77)
+        attach(g, key, 9, pid = 77)
+        assertTrue(attach(g, key, 1, pid = 91) is Attach.Verified)
+        // ...and the old process, now behind a pid change, is not renegotiated with, only matched by proof.
+        assertTrue(attach(g, key, 2, pid = 91) is Attach.Verified)
+    }
+
+    @Test
+    fun aProofCapturedFromOneProcessIsUselessToAnother() {
+        val g = nonces()
+        val key = g.issueLaunch()
+        attach(g, key, 1, pid = 77)
+        val captured = proofOf(key, 2, pid = 77)
+        // Another process (pid 78) replays the captured proof as its own: the proof is bound to pid 77.
+        assertTrue(g.verify(captured, 2, UID, 78) is Attach.Refused)
+    }
+
+    @Test
+    fun theStartKeyIsSingleUseAcrossHelpers() {
+        val g = nonces()
+        val launch = g.issueLaunch()
+        assertTrue(attach(g, launch, 1, pid = 77) is Attach.Verified)
+        // A leftover helper started with the same start key but another pid... it IS the session key now, so it
+        // verifies like any process holding it. The strength is the key's secrecy (stdin only), not its single use.
+        // What single use buys: a NEW launch key voids the old session key, so the old helper is refused.
+        val newer = g.issueLaunch()
+        assertTrue(attach(g, newer, 1, pid = 91) is Attach.Verified)
+        assertTrue(g.verify(proofOf(launch, 2, pid = 77), 2, UID, 77) is Attach.Refused)
     }
 
     @Test
     fun clearVoidsEverything() {
         val g = nonces()
         val launch = g.issueLaunch()
+        attach(g, launch, 1)
+        val resets = g.resets.value
         g.clear()
-        assertNull(g.accept(launch))
+        assertEquals(resets + 1, g.resets.value)
+        assertTrue(g.verify(proofOf(launch, 2), 2, UID, PID) is Attach.Refused)
     }
 
     @Test
@@ -124,31 +212,32 @@ class HelperHandoffTest {
     }
 
     @Test
-    fun unusedLaunchNonceExpires() {
+    fun unusedLaunchKeyExpires() {
         val g = nonces()
         val launch = g.issueLaunch()
         now += HandoffNonces.LAUNCH_TTL_MS
-        assertTrue(g.matches(launch))
+        assertTrue(g.verify(proofOf(launch, 1), 1, UID, PID) is Attach.Verified)
         now += 1
-        assertFalse(g.matches(launch))
-        assertNull(g.accept(launch))
+        assertTrue(g.verify(proofOf(launch, 1), 1, UID, PID) is Attach.Refused)
     }
 
     @Test
-    fun launchNonceFromTheFutureIsNotTrusted() {
+    fun launchKeyFromTheFutureIsNotTrusted() {
         // 记录的签发时间晚于现在(比如重启后时钟从零开始):当作过期
         val store = MemStore()
         val launch = nonces(store).issueLaunch()
         now -= 1
-        assertFalse(nonces(store).matches(launch))
+        assertTrue(nonces(store).verify(proofOf(launch, 1), 1, UID, PID) is Attach.Refused)
     }
 
     @Test
-    fun resumeNonceDoesNotExpire() {
+    fun theSessionKeyDoesNotExpire() {
         val g = nonces()
-        val resume = g.accept(g.issueLaunch())
+        val key = g.issueLaunch()
+        attach(g, key, 1)
         now += 10 * HandoffNonces.LAUNCH_TTL_MS
-        assertNotNull(g.accept(resume))
+        wall += 10 * HandoffNonces.USB_TTL_MS
+        assertTrue(attach(g, key, 2) is Attach.Verified)
     }
 
     @Test
@@ -254,61 +343,65 @@ class HelperHandoffTest {
     }
 
     @Test
-    fun usbNonceIsReusedWhileFreshAndHandsOffOnce() {
+    fun usbKeyIsReusedWhileFreshAndVoidedOnceAHelperIsPaired() {
         val g = nonces()
         val usb = g.usbNonce()
         // 重写脚本时还新:沿用,电脑正在跑的那份不作废
         wall += HandoffNonces.USB_TTL_MS / 2
         assertEquals(usb, g.usbNonce())
-        assertTrue(g.matches(usb))
-        assertNotNull(g.accept(usb))
-        // 用过就作废;下一份脚本是新口令
-        assertNull(g.accept(usb))
+        assertTrue(attach(g, usb, 1) is Attach.Verified)
+        // The paired helper holds it as its session key now; the next script gets a new key.
         assertNotEquals(usb, g.usbNonce())
     }
 
     @Test
-    fun usbNonceRotatesWhenHalfUsedAndExpires() {
+    fun usbKeyRotatesWhenHalfUsedAndExpires() {
         val g = nonces()
         val usb = g.usbNonce()
         wall += HandoffNonces.USB_TTL_MS / 2 + 1
         val fresh = g.usbNonce()
         assertNotEquals(usb, fresh)
-        assertFalse(g.matches(usb))
+        assertTrue(g.verify(proofOf(usb, 1), 1, UID, PID) is Attach.Refused)
         wall += HandoffNonces.USB_TTL_MS
-        assertTrue(g.matches(fresh))
+        assertTrue(g.verify(proofOf(fresh, 1), 1, UID, PID) is Attach.Verified)
         wall += 1
-        assertFalse(g.matches(fresh))
-        assertNull(g.accept(fresh))
+        assertTrue(g.verify(proofOf(fresh, 1), 1, UID, PID) is Attach.Refused)
     }
 
     @Test
-    fun usbNonceFromTheFutureIsNotTrusted() {
+    fun usbKeyFromTheFutureIsNotTrusted() {
         val g = nonces()
         val usb = g.usbNonce()
         wall -= 1
-        assertFalse(g.matches(usb))
+        assertTrue(g.verify(proofOf(usb, 1), 1, UID, PID) is Attach.Refused)
     }
 
     @Test
-    fun usbNonceSurvivesARebootButNotAnotherHandoff() {
+    fun usbKeySurvivesARebootButNotAnotherHandoff() {
         val store = MemStore()
         val usb = nonces(store).usbNonce()
         // 重启后开机计时归零,墙上时钟照走:脚本照样能用
         now = 0
         val g = nonces(store)
-        assertTrue(g.matches(usb))
+        assertTrue(g.verify(proofOf(usb, 1), 1, UID, PID) is Attach.Verified)
         // 无线调试那边起的助手先被收下:脚本里的口令作废
-        assertNotNull(g.accept(g.issueLaunch()))
-        assertFalse(g.matches(usb))
+        // (o gerador de teste recomeça em n1 a cada instância: gasta o primeiro para a chave de início não coincidir com a do usb)
+        g.issueLaunch()
+        assertTrue(attach(g, g.issueLaunch(), 1, pid = 91) is Attach.Verified)
+        assertTrue(g.verify(proofOf(usb, 1, pid = 55), 1, UID, 55) is Attach.Refused)
         assertNull(store.slots.usb)
     }
 
     @Test
-    fun clearVoidsTheUsbNonce() {
+    fun clearVoidsTheUsbKey() {
         val g = nonces()
         val usb = g.usbNonce()
         g.clear()
-        assertFalse(g.matches(usb))
+        assertTrue(g.verify(proofOf(usb, 1), 1, UID, PID) is Attach.Refused)
+    }
+
+    private companion object {
+        const val UID = 2000
+        const val PID = 77
     }
 }

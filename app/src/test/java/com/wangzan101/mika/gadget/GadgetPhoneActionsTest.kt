@@ -53,12 +53,64 @@ class GadgetPhoneActionsTest {
         assertEquals("helper_required_for_credential_unlock", unavailable.detail)
     }
 
+    @Test fun touchOverlaysIsAWriteThatAnswersOnlyTheTwoSettings() {
+        // Build 61: Show taps and Pointer location through the helper; the host answers the state read back.
+        val calls = mutableListOf<Pair<String, JsonObject>>()
+        val specs = GadgetPhoneActions.specs({ "active" }) { name, args ->
+            calls += name to args
+            json("""{"ok":true,"show_touches":false,"pointer_location":false,"output":"anything else"}""")
+        }
+        val catalog = CommandCatalog.museManus(emptyList(), controlCommands = specs)
+        val overlays = catalog.find("phone.touch_overlays")!!
+        assertTrue(overlays.writes)
+        assertEquals(setOf("show_touches", "pointer_location"), overlays.optional.keys)
+        assertTrue(overlays.required.isEmpty())
+        assertTrue(overlays.optional.values.all { it.type == ParamType.BOOLEAN })
+        val args = json("""{"show_touches":false,"pointer_location":false}""")
+        val ok = overlays.handler.run(args) as CommandResult.Ok
+        assertEquals(json("""{"ok":true,"show_touches":false,"pointer_location":false}"""), ok.payload)
+        assertEquals(listOf("phone_touch_overlays" to args), calls)
+        // Not a screen action: no screen to pick, and never a step of a batch.
+        assertFalse("screen" in overlays.optional)
+        val helperless = GadgetPhoneActions.result("phone.touch_overlays", json("""{"ok":false,"error":"helper_required"}""")) as CommandResult.Err
+        assertEquals(ErrorCode.UNAVAILABLE, helperless.code)
+        assertEquals("helper_required", helperless.detail)
+        val refused = GadgetPhoneActions.result("phone.touch_overlays", json("""{"ok":false,"error":"invalid_arguments"}""")) as CommandResult.Err
+        assertEquals(ErrorCode.EXECUTOR_ERROR, refused.code)
+        assertEquals("invalid_arguments", refused.detail)
+        val off = GadgetPhoneActions.result("phone.touch_overlays", json("""{"ok":false,"error":"write_disabled"}""")) as CommandResult.Err
+        assertEquals(ErrorCode.LOCAL_GATE_DENIED, off.code)
+    }
+
     @Test fun mapsNestedFailuresWithoutEchoingPrivateData() {
         fun code(raw: String) = (GadgetPhoneActions.result("phone.run_batch", json(raw)) as CommandResult.Err)
         assertEquals(ErrorCode.LOCAL_GATE_DENIED, code("""{"ok":false,"results":[{"ok":false,"error":"needs_user"}]}""").code)
         assertEquals(ErrorCode.APP_IN_USE_BY_USER, code("""{"ok":false,"error":"wait_timeout","cause":"app_in_use_by_user"}""").code)
         assertEquals("reconcile_request_id", code("""{"ok":false,"error":"delivery_unknown"}""").detail)
         assertNull(code("""{"ok":false,"error":"private user content"}""").detail)
+    }
+
+    @Test fun screenActionsDeclareTheScreenArgument() {
+        val specs = GadgetPhoneActions.specs({ "scope" }) { _, _ -> JsonObject(emptyMap()) }.associateBy { it.name }
+        for (name in listOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",
+            "phone.gesture", "phone.press_key", "phone.press_back", "phone.run_batch")) {
+            assertTrue(name, "screen" in specs.getValue(name).optional)
+        }
+        // Global effects have no screen to pick.
+        for (name in listOf("phone.volume", "phone.media")) assertFalse(name, "screen" in specs.getValue(name).optional)
+    }
+
+    @Test fun aBlackFrameRefusalKeepsItsNameOnTheWire() {
+        fun err(raw: String) = GadgetPhoneActions.result("phone.tap", json(raw)) as CommandResult.Err
+        // The host refuses with the stable `needs_user` and names the black frame as the cause; the link says which.
+        val black = err("""{"ok":false,"error":"needs_user","cause":"display_capture_unavailable","executed":false}""")
+        assertEquals(ErrorCode.LOCAL_GATE_DENIED, black.code)
+        assertEquals("display_capture_unavailable", black.detail)
+        val batch = (GadgetPhoneActions.result("phone.run_batch",
+            json("""{"ok":false,"results":[{"ok":false,"error":"needs_user","cause":"display_capture_unavailable"}]}""")) as CommandResult.Err)
+        assertEquals("display_capture_unavailable", batch.detail)
+        // A real protected surface still says needs_user.
+        assertEquals("needs_user", err("""{"ok":false,"error":"needs_user"}""").detail)
     }
 
     @Test fun aMissingPreconditionIsAnImmediateUnavailableThatNamesTheReason() {
@@ -283,5 +335,35 @@ class GadgetPhoneActionsTest {
         val launch = json("""{"ok":false,"error":"launch_failed"}""")
         val launchErr = GadgetPhoneActions.result("phone.open_app", launch) as CommandResult.Err
         assertTrue(GadgetPhoneActions.failureLine("phone.open_app", launchErr, launch).contains("stage=launch"))
+    }
+
+    @Test fun failureLineCarriesTheBuild57HandsFacts() {
+        val raw = json("""{"ok":false,"error":"launch_failed","cause":"helper_absent","stage":"helper","shell":"in_app","hands":"parciais","need":"trusted_display","display_mode":"app_owned","message":"Opening a new app needs the helper."}""")
+        val err = GadgetPhoneActions.result("phone.open_app", raw) as CommandResult.Err
+        val line = GadgetPhoneActions.failureLine("phone.open_app", err, raw)
+        assertTrue(line, line.contains("cause=helper_absent"))
+        assertTrue(line, line.contains("stage=helper"))
+        assertTrue(line, line.contains("hands=parciais"))
+        assertTrue(line, line.contains("need=trusted_display"))
+        assertTrue(line, line.contains("display_mode=app_owned"))
+    }
+
+    @Test fun failureLineNamesTheFallbackScreenWhenTheAppScreenRefusedTheOpening() {
+        val raw = json("""{"ok":false,"error":"app_not_in_front","stage":"arrive","shell":"routed","hands":"completas","display_mode":"helper_owned"}""")
+        val err = GadgetPhoneActions.result("phone.open_app", raw) as CommandResult.Err
+        val line = GadgetPhoneActions.failureLine("phone.open_app", err, raw)
+        assertTrue(line, line.contains("hands=completas"))
+        assertTrue(line, line.contains("display_mode=helper_owned"))
+    }
+
+    @Test fun failureLineDropsFactsOutsideTheVocabulary() {
+        val raw = json("""{"ok":false,"error":"launch_failed","hands":"Parciais: com.secret.App/.Main","need":"has spaces","display_mode":"x y","cause":"Bad Cause"}""")
+        val err = GadgetPhoneActions.result("phone.open_app", raw) as CommandResult.Err
+        val line = GadgetPhoneActions.failureLine("phone.open_app", err, raw)
+        assertFalse(line, line.contains("secret"))
+        assertFalse(line, line.contains("hands="))
+        assertFalse(line, line.contains("need="))
+        assertFalse(line, line.contains("display_mode="))
+        assertFalse(line, line.contains("cause="))
     }
 }

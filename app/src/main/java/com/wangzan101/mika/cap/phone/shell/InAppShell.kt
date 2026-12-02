@@ -1,7 +1,6 @@
 package com.wangzan101.mika.cap.phone.shell
 
 import android.accessibilityservice.AccessibilityService
-import android.app.ActivityOptions
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -11,15 +10,18 @@ import android.hardware.display.VirtualDisplay
 import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.os.ParcelFileDescriptor
 import android.os.Process
 import android.util.Log
 import android.view.Display
 import android.view.KeyEvent
 import android.view.Surface
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.core.shell.DisplayLadder
+import com.wangzan101.mika.core.shell.DisplayListingWatch
 import com.wangzan101.mika.core.shell.HelperlessRouting
 import com.wangzan101.mika.core.shell.HelperlessRouting.KeyPath
 import com.wangzan101.mika.core.shell.RefusalWord
@@ -37,7 +39,7 @@ import com.wangzan101.mika.shell.IMikaShell
  *
  * Never throws for "not possible": defaults only, so no caller is left waiting.
  */
-class InAppShell(private val context: Context) : IMikaShell.Stub() {
+class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
     private val myUser = Process.myUid() / 100_000
     private val displays = HashMap<Int, VirtualDisplay>()
 
@@ -45,10 +47,17 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
 
     private fun own(displayId: Int): Boolean = synchronized(displays) { displayId in displays }
 
+    /**
+     * A screen this shell may work: one it made, or the phone's own screen when a session asks for it by id (build 58:
+     * the Muse's hands on the phone's own screen, through the accessibility service). Calls naming the phone's screen
+     * come only from such a session; everything else keeps working only on the screens this shell made.
+     */
+    private fun works(displayId: Int): Boolean = displayId == Display.DEFAULT_DISPLAY || own(displayId)
+
     // ---- virtual display ----
 
     /** Why the last [createDisplay] returned -1, as one fixed word; the host names it in the `unavailable` answer. */
-    @Volatile var lastCreateRefusal: String? = null
+    @Volatile override var lastCreateRefusal: String? = null
         private set
 
     /**
@@ -61,28 +70,35 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
     @Volatile var lastCreateReport: CreateReport? = null
         private set
 
-    /** Fixed word for the last [launch] send on an app-owned display: `ok` or a [RefusalWord]. */
-    @Volatile var lastLaunchSend: String? = null
-        private set
-
-    /** The direct-start fallback of the last [launch]: `none` (not tried), `ok` or a [RefusalWord]. */
-    @Volatile var lastLaunchFallback: String = "none"
-        private set
-
     /** The create facts as diagnostic fields (`kind`, `rung`, `set`), fixed vocabulary only. */
-    fun createDiagnostics(): Map<String, String> = buildMap {
+    override fun createDiagnostics(): Map<String, String> = buildMap {
         val report = lastCreateReport ?: return@buildMap
         report.kind?.let { put("kind", it) }
         report.rung?.let { put("rung", it) }
         if (report.lastAttempt > 0) put("set", report.lastAttempt.toString())
     }
 
-    /** The launch facts as diagnostic fields (`send`, `fallback`); empty before any launch ran. */
-    fun launchDiagnostics(): Map<String, String> = buildMap {
-        val send = lastLaunchSend ?: return@buildMap
-        put("send", send)
-        put("fallback", lastLaunchFallback)
+    /** The app made [displayId] and still holds it. */
+    override fun holds(displayId: Int): Boolean = own(displayId)
+
+    /**
+     * Whether the display manager still lists a display this shell holds (`null` = could not ask). A screen the system
+     * dropped (the user's own display reset, a vendor policy) is still in [displays] until released, so the session asks.
+     * One "not listed" answer is not enough to call it gone: the list can lag right after creation or a configuration
+     * change. The verdict comes from [DisplayListingWatch] (build 57, review M3): gone only after the screen has been
+     * missing continuously for its grace, and only while the rebuild budget lasts — past the budget the screen is kept
+     * and [rebuildCapped] says so, instead of the session destroying and rebuilding it in a loop.
+     */
+    override fun listed(displayId: Int): Boolean? {
+        val manager = context.getSystemService(DisplayManager::class.java) ?: return null
+        val present = runCatching { manager.displays.any { it.displayId == displayId } }.getOrNull() ?: return null
+        return listingWatch.listed(displayId, present, SystemClock.uptimeMillis())
     }
+
+    /** The rebuild budget is spent: unlisted screens are being kept, not rebuilt (see [DisplayListingWatch]). */
+    override fun rebuildCapped(): Boolean = listingWatch.capped
+
+    private val listingWatch = DisplayListingWatch()
 
     override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
         lastCreateRefusal = null
@@ -129,7 +145,20 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
         return win?.displayId ?: -1
     }
 
+    /**
+     * Build 60: gives [displayId] the [surface] to render into, or none (null: the system stops composing it; the apps on
+     * it stay open). Only for a screen this shell made; false otherwise.
+     */
+    fun setDisplaySurface(displayId: Int, surface: Surface?): Boolean {
+        val vd = synchronized(displays) { displays[displayId] } ?: return false
+        return runCatching { vd.setSurface(surface); true }.getOrDefault(false)
+    }
+
+    /** The app keeps its own screens; only the helper takes screens over. */
+    override fun adoptDisplay(displayId: Int): Boolean = false
+
     override fun releaseDisplay(displayId: Int) {
+        listingWatch.forget(displayId)
         val vd = synchronized(displays) { displays.remove(displayId) } ?: return
         runCatching { vd.release() }
     }
@@ -167,57 +196,47 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
         else -> startApp(displayId, packageName)
     }
 
-    private fun launch(displayId: Int, packageName: String, cold: Boolean): Int {
-        if (!own(displayId)) return ShellService.START_ERROR
-        if (visibleOnMainScreen(packageName, myUser)) return ShellService.START_IN_USE_ON_MAIN
-        val elsewhere = displayOfPackage(packageName)
-        if (elsewhere >= 0 && elsewhere != displayId) return ShellService.START_IN_USE_BY_OTHER
+    /**
+     * Opening an app on the app's own virtual screen is not possible without the helper: the screen is not a trusted
+     * display, so Android only lets an activity of another app start on it when that app declared it can be embedded
+     * (or the caller holds ACTIVITY_EMBEDDING, which an ordinary app cannot). Build 56 tried PendingIntent and direct
+     * starts anyway and never arrived; build 57 stops trying. The host answers an opening without the helper at once
+     * (`helper_absent`) before it ever gets here; this is only the safety net.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    private fun launch(displayId: Int, packageName: String, cold: Boolean): Int =
+        // The phone's own screen is the one place an app may open other apps by itself (build 58).
+        if (displayId == Display.DEFAULT_DISPLAY) startOnPhone(packageName) else ShellService.START_ERROR
+
+    /**
+     * Opens [packageName] on the phone's own screen from this app. Allowed while the accessibility service is bound (a
+     * background-start exemption Android grants to it). Unlike [startAppOnMain] an app open on the agent's screen is no
+     * obstacle here: a session on the phone's own screen holds no agent screen.
+     */
+    private fun startOnPhone(packageName: String): Int {
         val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return ShellService.START_NOT_FOUND
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         BackgroundLaunchTrace.note(context)
-        lastLaunchSend = null
-        lastLaunchFallback = "none"
         return try {
-            // This path is called by the foreground link service, including immediately after boot when no Activity
-            // has ever run in this process. A direct Context.startActivity is denied by BAL for a target-35 app in
-            // that state. Delegate the launch through a PendingIntent and explicitly grant the creator's BAL
-            // privilege (Android 15+) while preserving the requested virtual display.
-            val launch = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
-            if (Build.VERSION.SDK_INT >= 34) {
-                launch.pendingIntentBackgroundActivityStartMode = ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-            }
-            if (Build.VERSION.SDK_INT >= 35) {
-                launch.pendingIntentCreatorBackgroundActivityStartMode = ActivityOptions.MODE_BACKGROUND_ACTIVITY_START_ALLOWED
-            }
-            val pending = PendingIntent.getActivity(
-                context,
-                0,
-                intent,
-                PendingIntent.FLAG_CANCEL_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                launch.toBundle(),
-            )
-            try {
-                pending.send(launch.toBundle())
-                lastLaunchSend = "ok"
-            } catch (sendError: Throwable) {
-                lastLaunchSend = RefusalWord.of("launch_refused", sendError.javaClass.simpleName)
-                // The send was refused before anything started, so nothing can double-launch: the
-                // owner of this display starts the app directly on it (build 55, launch reserve).
-                // A send that returns normally but is silently discarded by the system never reaches
-                // this branch — that case is named at the arrive stage instead.
-                try {
-                    context.startActivity(intent, launch.toBundle())
-                    lastLaunchFallback = "ok"
-                    return ShellService.START_OK
-                } catch (directError: Throwable) {
-                    lastLaunchFallback = RefusalWord.of("launch_refused", directError.javaClass.simpleName)
-                    Log.w(TAG, "direct start on display $displayId failed: ${directError.javaClass.simpleName} cold=$cold")
-                    throw directError
-                }
-            }
+            context.startActivity(intent)
             ShellService.START_OK
         } catch (t: Throwable) {
-            Log.w(TAG, "startActivity on display $displayId failed: ${t.javaClass.simpleName} cold=$cold")
+            Log.w(TAG, "startActivity on the phone's screen failed: ${t.javaClass.simpleName}")
+            ShellService.START_ERROR
+        }
+    }
+
+    /** Starts [intent] on the phone's own screen; nothing able to open it is [ShellService.START_UNRESOLVED]. */
+    private fun startIntentOnPhone(intent: Intent): Int {
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        BackgroundLaunchTrace.note(context)
+        return try {
+            context.startActivity(intent)
+            ShellService.START_OK
+        } catch (_: android.content.ActivityNotFoundException) {
+            ShellService.START_UNRESOLVED
+        } catch (t: Throwable) {
+            Log.w(TAG, "startActivity(${intent.action}) on the phone's screen failed: ${t.javaClass.simpleName}")
             ShellService.START_ERROR
         }
     }
@@ -285,7 +304,7 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
      * existed. Not claimed for displays this shell did not create.
      */
     override fun virtualWindowProtection(displayId: Int): Int {
-        if (!own(displayId)) return HelperlessRouting.VERDICT_UNKNOWN
+        if (!works(displayId)) return HelperlessRouting.VERDICT_UNKNOWN
         val service = a11y()
         val count = runCatching { service?.windowsOn(displayId)?.size }.getOrNull()
         return HelperlessRouting.appWindowVerdict(accessibilityUp = service != null && count != null, windowCount = count ?: 0)
@@ -294,12 +313,14 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
     // ---- keys ----
 
     override fun injectKey(displayId: Int, keyCode: Int): Boolean {
-        if (!own(displayId) && keyCode != 10_001) return false
+        if (!works(displayId) && keyCode != 10_001) return false
         return when (HelperlessRouting.keyPath(keyCode, helperUp = false, sdk = Build.VERSION.SDK_INT)) {
             KeyPath.AppAudio -> audioKey(keyCode)
             KeyPath.AppGlobalBack -> globalBack(displayId)
             KeyPath.AppGlobalDpad -> globalDpad(displayId, keyCode)
             KeyPath.AppGlobalAction -> globalKeyAction(displayId, keyCode)
+            KeyPath.AppImeEnter -> imeEnter(displayId)
+            KeyPath.AppImeKey -> imeKey(displayId, keyCode)
             else -> {
                 Log.w(TAG, "key $keyCode needs the helper")
                 false
@@ -328,9 +349,11 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
     }
 
     /** Whether a global BACK would provably land on the agent display now (see [HelperlessRouting.backIsSafe]). */
-    fun canGoBack(displayId: Int): Boolean {
+    override fun canGoBack(displayId: Int): Boolean {
         val service = a11y() ?: return false
         fun active(id: Int) = runCatching { service.windowsOn(id).any { it.isActive || it.isFocused } }.getOrDefault(false)
+        // On the phone's own screen BACK always lands where the hands are working.
+        if (displayId == Display.DEFAULT_DISPLAY) return true
         return own(displayId) && HelperlessRouting.backIsSafe(active(displayId), active(Display.DEFAULT_DISPLAY))
     }
 
@@ -356,6 +379,39 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
         return runCatching { service.performGlobalAction(action) }.getOrDefault(false)
     }
 
+    /**
+     * ENTER without the helper (build 58): the keyboard's action (search, send, go) on the field that holds input focus
+     * on [displayId], through ACTION_IME_ENTER. Only an editable focused field takes it; nothing else is pressed.
+     */
+    private fun imeEnter(displayId: Int): Boolean {
+        val service = a11y() ?: return false
+        val field = runCatching {
+            service.windowsOn(displayId).firstNotNullOfOrNull { it.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+        }.getOrNull() ?: return false
+        if (!field.isEditable) return false
+        return runCatching { field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) }.getOrDefault(false)
+    }
+
+    /**
+     * An editing key without the helper (build 58, Android 13+): sent through the accessibility service's own input
+     * method, only while an editable, non-password field holds input focus on [displayId] (the connection goes to
+     * whatever field is focused, so the check keeps the key on this screen).
+     */
+    private fun imeKey(displayId: Int, keyCode: Int): Boolean {
+        val service = a11y() ?: return false
+        val field = runCatching {
+            service.windowsOn(displayId).firstNotNullOfOrNull { it.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+        }.getOrNull() ?: return false
+        if (!field.isEditable || field.isPassword) return false
+        val connection = service.inputConnection() ?: return false
+        val now = SystemClock.uptimeMillis()
+        return runCatching {
+            connection.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            connection.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+            true
+        }.getOrDefault(false)
+    }
+
     /** Android global navigation actions are allowed only when this agent display alone owns focus. */
     private fun globalKeyAction(displayId: Int, keyCode: Int): Boolean {
         val action = when (keyCode) {
@@ -374,7 +430,9 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
     private fun performGlobalAction(displayId: Int, action: HelperlessRouting.GlobalAction): Boolean {
         val service = a11y() ?: return false
         fun active(id: Int) = runCatching { service.windowsOn(id).any { it.isActive || it.isFocused } }.getOrDefault(false)
-        if (!HelperlessRouting.globalActionIsSafe(action, active(displayId), active(Display.DEFAULT_DISPLAY))) return false
+        // On the phone's own screen every global action is aimed at the screen the hands work (build 58).
+        if (displayId != Display.DEFAULT_DISPLAY &&
+            !HelperlessRouting.globalActionIsSafe(action, active(displayId), active(Display.DEFAULT_DISPLAY))) return false
         val platformAction = when (action) {
             HelperlessRouting.GlobalAction.HOME -> AccessibilityService.GLOBAL_ACTION_HOME
             HelperlessRouting.GlobalAction.RECENTS -> AccessibilityService.GLOBAL_ACTION_RECENTS
@@ -425,9 +483,29 @@ class InAppShell(private val context: Context) : IMikaShell.Stub() {
     override fun listPackages(userId: Int): String? = null
     override fun appCopyUsers(): Bundle? = null
 
-    override fun startView(displayId: Int, action: String?, uri: String?, packageName: String?): Int = ShellService.START_ERROR
-    override fun startShare(displayId: Int, packageName: String, text: String): Int = ShellService.START_ERROR
-    override fun startSystemAction(displayId: Int, intent: Intent, asMika: PendingIntent?): Int = ShellService.START_ERROR
+    // Links, shares and system pages open only on the phone's own screen (build 58), under the helper's same rules.
+    override fun startView(displayId: Int, action: String?, uri: String?, packageName: String?): Int {
+        if (displayId != Display.DEFAULT_DISPLAY) return ShellService.START_ERROR
+        ShellLinks.refuse(action, uri, packageName)?.let { return it }
+        val intent = Intent(action ?: Intent.ACTION_VIEW)
+        uri?.let { intent.data = android.net.Uri.parse(it) }
+        packageName?.let { intent.setPackage(it) }
+        // A web-style link goes only to pages declared openable from links, never to an app's inner pages.
+        if (action == null) intent.addCategory(Intent.CATEGORY_BROWSABLE)
+        return startIntentOnPhone(intent)
+    }
+
+    override fun startShare(displayId: Int, packageName: String, text: String): Int {
+        if (displayId != Display.DEFAULT_DISPLAY) return ShellService.START_ERROR
+        return startIntentOnPhone(ShareIntent.of(packageName, text))
+    }
+
+    override fun startSystemAction(displayId: Int, intent: Intent, asMika: PendingIntent?): Int {
+        if (displayId != Display.DEFAULT_DISPLAY) return ShellService.START_ERROR
+        val own = intent.component?.className == SystemIntents.OWN_PAGE_CLASS && intent.component?.packageName == context.packageName
+        if (!own && !SystemIntents.allowed(intent.action, intent.dataString)) return ShellService.START_INVALID_LINK
+        return startIntentOnPhone(Intent(intent))
+    }
 
     override fun runSystemCommand(displayId: Int, command: String): Bundle = needsHelperBundle()
     override fun runCommand(command: String): Bundle = needsHelperBundle()

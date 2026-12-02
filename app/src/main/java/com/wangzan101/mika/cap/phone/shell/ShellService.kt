@@ -64,6 +64,11 @@ class ShellService(
 ) : IMikaShell.Stub() {
     private val context: Context = ShellContext.create()
     private val displays = HashMap<Int, VirtualDisplay>()
+    /**
+     * Virtual displays the APP made and owns (build 57: the app owns its screen; this process only launches apps on it and
+     * injects input). A screen is listed here only after [adoptDisplay] checked who made it. Guarded by [displays].
+     */
+    private val adopted = HashSet<Int>()
     private var orientationWatch: DisplayOrientationWatch? = null
     private val requestedOrientations = ConcurrentHashMap<Int, Int>()
     /** 被静音的包 → 静音前的 PLAY_AUDIO 模式("default" 表示原先未设置),落在 [stateDir] 里,进程被杀后下次启动接着恢复。 */
@@ -162,13 +167,45 @@ class ShellService(
     }.getOrNull()
 
     /** 只往这个服务自己建的虚拟屏上启动,调用方传错屏号(比如主屏)也不会打扰用户。 */
-    private fun ownDisplay(displayId: Int): Boolean = synchronized(displays) { displayId in displays }
+    private fun ownDisplay(displayId: Int): Boolean = synchronized(displays) { displayId in displays || displayId in adopted }
+
+    /** Every screen this process acts on: the ones it made and the ones it was handed by the app. */
+    private fun actedDisplays(): Set<Int> = synchronized(displays) { displays.keys + adopted }
+
+    /**
+     * The app made this virtual display and hands it over: this process may now launch apps on it and inject input into it.
+     * Only a virtual display (never the main one) whose creator is the app's own uid is taken; anything else is refused,
+     * so the app cannot make this process act on the user's screen or on another app's display.
+     */
+    override fun adoptDisplay(displayId: Int): Boolean {
+        if (displayId <= Display.DEFAULT_DISPLAY) return false
+        val info = displayInfo(displayId) ?: return false
+        val type = runCatching { info.javaClass.getField("type").getInt(info) }.getOrNull()
+        val owner = runCatching { info.javaClass.getField("ownerUid").getInt(info) }.getOrNull()
+        if (type != TYPE_VIRTUAL || owner != allowedUid) {
+            Log.w(TAG, "adoptDisplay refused: not a virtual display of the app")
+            return false
+        }
+        synchronized(displays) { adopted += displayId }
+        val group = displayGroup(displayId)
+        // A screen of its own display group is kept awake by whoever can poke the power manager: this process.
+        if (DisplayAwake.needed(FLAG_OWN_DISPLAY_GROUP, FLAG_OWN_DISPLAY_GROUP, group)) awake.start(displayId)
+        ensureOrientationWatch()
+        return true
+    }
+
+    @SuppressLint("PrivateApi")
+    private fun displayInfo(displayId: Int): Any? = runCatching {
+        val global = Class.forName("android.hardware.display.DisplayManagerGlobal").getMethod("getInstance").invoke(null)!!
+        global.javaClass.getMethod("getDisplayInfo", Int::class.java).invoke(global, displayId)
+    }.getOrNull()
 
     override fun releaseDisplay(displayId: Int) {
         awake.stop(displayId)
-        // 锁里只摘下来,关监听(binder)和放屏在锁外做
+        // 锁里只摘下来,关监听(binder)和放屏在锁外做。交来的屏(adopted)只是不再代它动手:屏是 App 的,由 App 放
         val (vd, watch) = synchronized(displays) {
-            displays.remove(displayId) to (if (displays.isEmpty()) orientationWatch.also { orientationWatch = null } else null)
+            adopted.remove(displayId)
+            displays.remove(displayId) to (if (displays.isEmpty() && adopted.isEmpty()) orientationWatch.also { orientationWatch = null } else null)
         }
         watch?.close()
         if (watch != null) requestedOrientations.clear()
@@ -185,14 +222,14 @@ class ShellService(
         val watch = runCatching {
             DisplayOrientationWatch(
                 taskManager,
-                active = { synchronized(displays) { displays.isNotEmpty() } },
+                active = { synchronized(displays) { displays.isNotEmpty() || adopted.isNotEmpty() } },
                 onRequestedOrientation = { taskId, orientation -> requestedOrientations[taskId] = orientation },
                 onTaskRemoved = { taskId -> requestedOrientations.remove(taskId) },
                 sync = ::syncDisplayOrientations,
             )
         }.onFailure { Log.w(TAG, "display orientation watcher unavailable", it) }.getOrNull() ?: return
         val spare = synchronized(displays) {
-            if (orientationWatch == null && displays.isNotEmpty()) { orientationWatch = watch; null } else watch
+            if (orientationWatch == null && (displays.isNotEmpty() || adopted.isNotEmpty())) { orientationWatch = watch; null } else watch
         }
         spare?.close()
     }
@@ -259,7 +296,7 @@ class ShellService(
         // 上次任务留下的那个任务还在主屏后面:整个挪回来,接着那一页做,不另开一个从头来
         if (resumeKept(displayId, packageName, userId)) return START_OK
         val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        intent.addFlags(AGENT_TASK_FLAGS)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
         // 另一份用户里的先走桌面打开图标的那条路:有的系统对程序启动的另一份先弹「用哪一个打开」,桌面这条路不弹
         val component = intent.component
@@ -278,10 +315,17 @@ class ShellService(
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
             val component = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
             val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
-            exec("am", "start", *user, "--display", "$displayId", "-n", component) == 0
+            exec("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component) == 0
         }
-        if (ok) START_OK else START_ERROR
+        if (ok) START_OK else startFailure(displayId)
     }
+
+    /**
+     * 一次启动失败该报哪个码:只有目标屏是被领养的(App 自己的、非可信的)屏时,失败才算「这块屏拒绝
+     * 启动」([START_DISPLAY_REFUSED]);帮手自己屏上的失败永远是一般的 [START_ERROR]。
+     */
+    private fun startFailure(displayId: Int): Int =
+        if (synchronized(displays) { displayId in adopted }) START_DISPLAY_REFUSED else START_ERROR
 
     /** ILauncherApps(LauncherApps 背后的系统服务);拿不到为 null。 */
     private val launcherApps: Any? by lazy {
@@ -333,7 +377,7 @@ class ShellService(
 
     /** 这些包里有在 Mika 另一块屏(不是 [displayId])上的任务:那是别的任务正在用的 App。[userId] 不为空时只看那份用户里的。 */
     private fun onOtherOwnDisplay(packages: Collection<String>, displayId: Int, userId: Int? = null): Boolean {
-        val others = synchronized(displays) { displays.keys.toSet() } - displayId
+        val others = actedDisplays() - displayId
         if (others.isEmpty()) return false
         val displayField = TASK_INFO.getField("displayId")
         return allTasks().any { t -> displayField.getInt(t) in others && packages.any { isCopy(t, it, userId) } }
@@ -459,7 +503,7 @@ class ShellService(
     override fun startView(displayId: Int, action: String?, uri: String?, packageName: String?): Int = synchronized(launchLock) {
         if (!ownDisplay(displayId)) return START_ERROR
         ShellLinks.refuse(action, uri, packageName)?.let { return it }
-        val intent = Intent(action ?: Intent.ACTION_VIEW).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val intent = Intent(action ?: Intent.ACTION_VIEW).addFlags(AGENT_TASK_FLAGS)
         uri?.let { intent.data = Uri.parse(it) }
         packageName?.let { intent.setPackage(it) }
         // 网页式链接只交给声明了可从链接打开的页面,不碰 App 的内部页面
@@ -489,9 +533,9 @@ class ShellService(
             val target = intent.component?.let { listOf("-n", it.flattenToShortString()) }
                 ?: (listOf("-a", intent.action!!) + listOfNotNull(uri?.let { "-d" }, uri) + listOfNotNull(packageName?.let { "-p" }, packageName) +
                     (if (action == null) listOf("-c", Intent.CATEGORY_BROWSABLE) else emptyList()))
-            exec("am", "start", "--display", "$displayId", *target.toTypedArray()) == 0
+            exec("am", "start", "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, *target.toTypedArray()) == 0
         }
-        if (ok) START_OK else START_ERROR
+        if (ok) START_OK else startFailure(displayId)
     }
 
     /**
@@ -500,7 +544,7 @@ class ShellService(
      */
     override fun startShare(displayId: Int, packageName: String, text: String): Int = synchronized(launchLock) {
         if (!ownDisplay(displayId)) return START_ERROR
-        val intent = ShareIntent.of(packageName, text)
+        val intent = ShareIntent.of(packageName, text).addFlags(AGENT_TASK_FLAGS)
         val candidates = activitiesFor(intent, ShareIntent.TYPE) ?: return START_ERROR
         if (candidates.isEmpty()) return START_UNRESOLVED
         try {
@@ -524,7 +568,7 @@ class ShellService(
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
             exec(*ShareIntent.amArgs(displayId, packageName, text, intent.component?.flattenToShortString()).toTypedArray()) == 0
         }
-        if (ok) START_OK else START_ERROR
+        if (ok) START_OK else startFailure(displayId)
     }
 
     /**
@@ -537,7 +581,7 @@ class ShellService(
         // Mika 自己的兼容性自检页:以 shell 身份直接开到这块屏
         if (intent.component?.className == SystemIntents.OWN_PAGE_CLASS) return startOwnPage(displayId, intent)
         if (!SystemIntents.allowed(intent.action, intent.dataString)) return START_INVALID_LINK
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        intent.addFlags(AGENT_TASK_FLAGS)
         val candidates = activitiesFor(intent, intent.type) ?: return START_ERROR
         if (candidates.isEmpty()) return START_UNRESOLVED
         try {
@@ -587,7 +631,7 @@ class ShellService(
         // 只有 Mika 调得到这个服务;包名再核一次(查不到 Mika 的包名时只认类名)
         if (component.className != SystemIntents.OWN_PAGE_CLASS || (mine.isNotEmpty() && component.packageName !in mine)) return START_INVALID_LINK
         // 每次都从头开一页:旧的那一页连同它的任务清掉,新的一定在 Mika 屏的最上面
-        val page = Intent().setComponent(component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        val page = Intent().setComponent(component).addFlags(AGENT_TASK_FLAGS or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
         val ok = try {
             val start = taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
@@ -599,7 +643,7 @@ class ShellService(
             result >= 0
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
-            exec("am", "start", "--display", "$displayId", "--activity-clear-task", "-n", component.flattenToShortString()) == 0
+            exec("am", "start", "--display", "$displayId", "--activity-clear-task", AM_EXCLUDE_FROM_RECENTS, "-n", component.flattenToShortString()) == 0
         }
         return if (ok) START_OK else START_ERROR
     }
@@ -670,7 +714,7 @@ class ShellService(
     }
 
     override fun displayOfPackage(packageName: String): Int = try {
-        val ours = synchronized(displays) { displays.keys.toSet() }
+        val ours = actedDisplays()
         val displayField = TASK_INFO.getField("displayId")
         allTasks().filter { packageName in packagesOf(it) }.map { displayField.getInt(it) }.firstOrNull { it in ours } ?: -1
     } catch (t: Throwable) {
@@ -679,7 +723,7 @@ class ShellService(
     }
 
     override fun displayOfPackageInUser(packageName: String, userId: Int): Int = try {
-        val ours = synchronized(displays) { displays.keys.toSet() }
+        val ours = actedDisplays()
         val displayField = TASK_INFO.getField("displayId")
         allTasks().filter { isCopy(it, packageName, userId) }.map { displayField.getInt(it) }.firstOrNull { it in ours } ?: -1
     } catch (t: Throwable) {
@@ -1592,6 +1636,8 @@ class ShellService(
         }
         awake.stopAll()
         val (all, watch) = synchronized(displays) {
+            // 交来的屏只是忘掉:App 的屏不归这里放
+            adopted.clear()
             displays.values.toList().also { displays.clear() } to orientationWatch.also { orientationWatch = null }
         }
         watch?.close()
@@ -1701,7 +1747,19 @@ class ShellService(
         private const val READER_JOIN_MS = 1_000L
         private val MODE_RE = Regex("[a-z_]+")
         private const val PER_USER_RANGE = 100_000
+        /**
+         * `Display.TYPE_VIRTUAL` is a hidden API: it is not in the SDK stubs (compileSdk 36), so the symbol does not
+         * compile — this was the CI app-job failure (build 57). The value is the AOSP one, stable since API 17, and
+         * the type itself is already read by reflection in [adoptDisplay], which is the only place it is used.
+         */
+        private const val TYPE_VIRTUAL = 5
 
+        /**
+         * Build 60: what the agent opens on its own screens never lands in the owner's recents (a task on an ordinary
+         * virtual display is listed there, RecentTasks.isVisibleRecentTask on Android 15). Only for the agent's screens.
+         */
+        const val AGENT_TASK_FLAGS = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+        const val AM_EXCLUDE_FROM_RECENTS = "--activity-exclude-from-recents"
         const val START_OK = 0
         const val START_IN_USE_ON_MAIN = 1
         const val START_NOT_FOUND = 2
@@ -1716,6 +1774,14 @@ class ShellService(
         const val START_IN_USE_BY_OTHER = 7
         /** startAppInUser:那份用户不在能用之列(见 [AppCopies])。 */
         const val START_USER_NOT_ALLOWED = 8
+        /**
+         * 启动被目标屏拒绝(build 57, M1;分享与链接见 C2):目标屏是 App 自己的(被领养的、非可信的)屏,系统不让在上面
+         * 启动另一个 App 的 Activity(embedding/信任类拒绝)。与 [START_ERROR] 的区别只在这一点:调用方
+         * 只有在拿到这个码时才可以退到帮手自己的可信屏;一般的启动失败(查不到入口、主屏状态看不清、
+         * 帮手自己屏上的失败)仍然是 [START_ERROR],绝不触发换屏。平台能给的最细信号就是「在这块被
+         * 领养的屏上启动结果为负」,没有更细的原因码。三个启动入口([start]、[startView]、[startShare])共用这一个码。
+         */
+        const val START_DISPLAY_REFUSED = 9
 
         // appCopyUsers 的 Bundle
         const val KEY_COPY_USERS = "users"

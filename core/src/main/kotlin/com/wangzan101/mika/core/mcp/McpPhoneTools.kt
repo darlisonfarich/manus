@@ -28,6 +28,7 @@ class McpPhoneTools(private val host: DirectPhoneHost, private val owner: String
         put("description", description)
     }
     private fun bool(): JsonObject = buildJsonObject { put("type", "boolean") }
+    private fun flag(description: String): JsonObject = buildJsonObject { put("type", "boolean"); put("description", description) }
     private fun array(description: String, max: Int): JsonObject = buildJsonObject {
         put("type", "array"); put("description", description); put("maxItems", max)
         putJsonObject("items") { put("type", "object") }
@@ -95,11 +96,21 @@ class McpPhoneTools(private val host: DirectPhoneHost, private val owner: String
         McpTaskTools.Tool("phone_run", "Run an ordered batch of at most 30 predefined atomic actions, verified individually. No autonomous decisions. A step's arguments may carry its own approval_token.", schema(listOf("commands", "request_id"),
             "commands" to array("Array of {name, arguments} (without individual request_id).", 30), id), false),
         McpTaskTools.Tool("phone_cancel", "End the owner's control session and release its virtual display.", schema(), false),
+        // Build 61 (the owner's order): Developer options cannot be read by the accessibility service, so these two
+        // switches go through the helper by name. See TouchOverlays: nothing else is reachable.
+        McpTaskTools.Tool(TOUCH_OVERLAYS, "Turn the Show taps and Pointer location developer overlays on or off through the helper, and answer the state the phone now has; without arguments, only read it. Only these two settings are reachable: never USB debugging or any other developer option. Needs the helper.", schema(emptyList(),
+            "show_touches" to flag("Show taps: true turns it on, false turns it off."),
+            "pointer_location" to flag("Pointer location: true turns it on, false turns it off.")), false),
     )
 
     fun has(name: String): Boolean = tools.any { it.name == name }
     suspend fun call(name: String, args: JsonObject): JsonObject {
         if (!has(name)) throw McpTaskTools.ToolError("Unknown phone tool: $name")
         return host.call(owner, name, args)
+    }
+
+    companion object {
+        /** Show taps and Pointer location through the helper (build 61; see `TouchOverlays`). */
+        const val TOUCH_OVERLAYS = "phone_touch_overlays"
     }
 }

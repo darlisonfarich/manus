@@ -14,6 +14,22 @@ class GadgetLinkMuseStateTest {
     fun reset() = GadgetLink.onLinkState(SupervisorState.STOPPED, "")
 
     @Test
+    fun theLinkLineIsTheRealConnectionNotTheBluetoothPhase() {
+        // Paired and registered, Bluetooth setup idle: the old first line said "link: off".
+        assertEquals(listOf(
+            "link" to "registered with the Muse",
+            "link to Muse" to "registered with the Muse",
+            "link ble setup" to "idle (only used to pair)",
+        ), GadgetLink.stateLines(GadgetLink.Phase.OFF, null, SupervisorState.REGISTERED, "", null))
+        // While pairing, the Bluetooth line says so, with its own error; the link line keeps the connection's.
+        assertEquals(listOf(
+            "link" to "not paired yet (pair first) — error: boom",
+            "link to Muse" to "not paired yet (pair first) — error: boom",
+            "link ble setup" to "waiting for the Muse app — last error: DECRYPT_FAILED",
+        ), GadgetLink.stateLines(GadgetLink.Phase.ADVERTISING, "DECRYPT_FAILED", SupervisorState.NOT_PAIRED, "", "boom"))
+    }
+
+    @Test
     fun theLabelsSayWhatTheLinkIsDoing() {
         assertEquals("off", GadgetLink.linkLabel(null, ""))
         assertEquals("starting", GadgetLink.linkLabel(SupervisorState.IDLE, ""))

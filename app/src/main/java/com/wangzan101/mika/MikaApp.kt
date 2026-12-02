@@ -367,6 +367,17 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
 
     override fun onCreate() {
         super.onCreate()
+        // Build 58: reinstalado (ou dados apagados)? Antes de qualquer coisa tocar no estado do link, traz de volta a
+        // cópia de resgate do pareamento e religa o link sozinho (o Android não manda boot para um app recém-instalado).
+        runCatching { com.wangzan101.mika.gadget.PairingRescue.onAppStart(this) }
+        // Build 58: after a reboot the system binds the accessibility service, and with it this process, even when
+        // HyperOS withholds the boot broadcast (no autostart). The Muse's hands live in that service: bring the link
+        // back with it, once per process, under the same rule as after a boot (link left on, pairing saved). A link
+        // already up just stays up.
+        scope.launch {
+            com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility.instance.first { it != null }
+            runCatching { com.wangzan101.mika.gadget.GadgetLink.resumeLinkAfterBoot(this@MikaApp, "accessibility") }
+        }
         // 上次进程在复制或绑定分享草稿途中退出时留下的临时文件;目录至多保留一份有效草稿。
         runCatching { sharedDrafts.cleanup() }
         // gadget-link:上次配对窗口没正常关(进程被杀)时,把蓝牙名改回用户原来的
