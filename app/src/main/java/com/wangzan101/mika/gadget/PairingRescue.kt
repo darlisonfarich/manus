@@ -82,9 +82,13 @@ internal object PairingRescue {
 
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "gadget-rescue").apply { isDaemon = true } }
     private val main by lazy { Handler(Looper.getMainLooper()) }
+    /** Como um resultado volta para a thread principal; os testes rodam direto. */
+    @Volatile internal var post: (() -> Unit) -> Unit = { main.post(it) }
     private val mirrorQueued = AtomicBoolean(false)
     private val lock = Any()
     private var settled = false
+    /** Já houve uma tentativa nesta execução, com ou sem resposta do cofre: o link não espera de novo. */
+    private var attempted = false
     private var running = false
     private val waiting = mutableListOf<() -> Unit>()
     @Volatile private var lastMirror: String? = null
@@ -92,8 +96,14 @@ internal object PairingRescue {
     private fun state(context: Context) = GadgetState(GadgetLink.stateDir(context))
 
     /** O link precisa esperar [restoreThen] antes de criar uma identidade (instalação limpa, cópia ainda não buscada). */
-    fun pending(context: Context): Boolean = synchronized(lock) {
-        running || (!settled && GadgetStateSnapshot.isFresh(state(context)))
+    fun pending(context: Context): Boolean = pending(GadgetLink.stateDir(context.applicationContext))
+
+    /**
+     * Uma tentativa só por execução: cofre que não responde (sem Google Play services, prazo estourado) não pode
+     * segurar o link, senão begin → restoreThen → begin viraria um laço e o link nunca subiria.
+     */
+    internal fun pending(dir: File): Boolean = synchronized(lock) {
+        running || (!settled && !attempted && GadgetStateSnapshot.isFresh(GadgetState(dir)))
     }
 
     /**
@@ -103,29 +113,34 @@ internal object PairingRescue {
      */
     fun restoreThen(context: Context, then: (Outcome?) -> Unit) {
         val app = context.applicationContext
+        restoreThen(GadgetLink.stateDir(app), { vaultFactory(app) }, then)
+    }
+
+    internal fun restoreThen(dir: File, vault: () -> RescueVault, then: (Outcome?) -> Unit) {
         synchronized(lock) {
             if (running) { waiting += { then(null) }; return }
-            if (settled || !GadgetStateSnapshot.isFresh(state(app))) {
-                settled = true
-                main.post { then(null) }
+            if (settled || attempted || !GadgetStateSnapshot.isFresh(GadgetState(dir))) {
+                if (!GadgetStateSnapshot.isFresh(GadgetState(dir))) settled = true
+                post { then(null) }
                 return
             }
             running = true
         }
         worker.execute {
-            val outcome = runCatching { restore(state(app), vaultFactory(app)) }.getOrDefault(Outcome.UNAVAILABLE)
+            val outcome = runCatching { restore(GadgetState(dir), vault()) }.getOrDefault(Outcome.UNAVAILABLE)
             runCatching { GadgetLink.log("link: rescue ${outcome.word}") }
             val queued = synchronized(lock) {
                 running = false
+                attempted = true
                 if (outcome != Outcome.UNAVAILABLE) settled = true
                 waiting.toList().also { waiting.clear() }
             }
-            main.post {
+            post {
                 runCatching { then(outcome) }
                 queued.forEach { runCatching(it) }
             }
             // A cópia teve sua chance: daqui em diante ela acompanha o estado local.
-            if (outcome != Outcome.UNAVAILABLE) mirror(app)
+            if (outcome != Outcome.UNAVAILABLE) mirrorDir(dir, vault)
         }
     }
 
@@ -186,6 +201,7 @@ internal object PairingRescue {
         awaitIdle()
         synchronized(lock) {
             settled = false
+            attempted = false
             running = false
             waiting.clear()
         }

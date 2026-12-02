@@ -283,9 +283,12 @@ class AndroidScreen(
         (captureVirtualPng() as? VirtualScreenshot.Png)?.bytes
 
     internal suspend fun captureVirtualPng(): VirtualScreenshot = withContext(Dispatchers.IO) {
+        val generation = ScreenAccessibility.windowGeneration()
+        // The phone's own screen is looked at on demand (build 58): the picture must be taken after this request,
+        // not be the last look from before an action. The agent's virtual display streams frames: no wait.
+        if (display.current?.awaitFrameSince(System.nanoTime(), FRESH_FRAME_WAIT_MS) == false) return@withContext VirtualScreenshot.Stale
         if (!frameServable()) return@withContext VirtualScreenshot.Stale
         if (frameBlack() == true) return@withContext VirtualScreenshot.Failed
-        val generation = ScreenAccessibility.windowGeneration()
         val before = read()
         val raw = display.current?.latestFrameBitmap() ?: return@withContext VirtualScreenshot.Failed
         try {
@@ -672,7 +675,8 @@ class AndroidScreen(
         // 网页编辑区要粘贴才收得到输入;密码框不经剪贴板
         // Without the helper's keys (a screen the app made gets no keyboard) a web field takes SET_TEXT only.
         val byKeys = entryByKeys()
-        var pasteUnavailable = web && (field.isPassword || !byKeys)
+        // The accessibility input method (Android 13+) types into a web field too, helper or not (see [imeCommit]).
+        var pasteUnavailable = web && (field.isPassword || (!byKeys && a11y.inputConnection() == null))
         var inputUncertain = false
         val placeholder = ScreenReader.placeholderOf(field)
         fun writeByInput(value: String): Boolean = when (val r = inputText(field, value)) {
@@ -903,8 +907,7 @@ class AndroidScreen(
      * 什么都没动。按键结果沿用 [AsciiTextKeys] 三态;只有正文按下确定没投递才是 NOT_SENT。
      * 标准粘贴动作存在时只调它一次,返回 false 也按不确定处理,不再补发 Ctrl+V。
      */
-    private fun pasteUnseen(text: String): Int? =
-        withClipboardText(text) {
+    private fun pasteUnseen(text: String): Int? = imeCommit(null, text) ?: withClipboardText(text) {
             when (ctrlKey(KeyEvent.KEYCODE_A)) {
                 AsciiTextKeys.NOT_SENT -> return@withClipboardText AsciiTextKeys.NOT_SENT
                 AsciiTextKeys.UNCONFIRMED -> return@withClipboardText AsciiTextKeys.UNCONFIRMED
@@ -1044,6 +1047,8 @@ class AndroidScreen(
     /** 和 [typeUnseen] 同样的前提;全选确认投递后才按删除,不确定时停止,不换路径重试。 */
     private suspend fun clearUnseen(atPoint: Boolean = false): ActionResult {
         val keyboardUp = imeBox() != null
+        // Without the helper's keys: select all and commit nothing through the accessibility input method (build 58).
+        if (imeCommit(null, "") == AsciiTextKeys.DISPATCHED) return UnseenField.cleared(verified { true }, keyboardUp, atPoint)
         when (ctrlKey(KeyEvent.KEYCODE_A)) {
             AsciiTextKeys.NOT_SENT -> return ActionResult.Failed(
                 INPUT_NOT_SENT, "The select-all key-down was not delivered; delete was not sent.",
@@ -2245,6 +2250,7 @@ class AndroidScreen(
      */
     private fun inputText(node: AccessibilityNodeInfo, text: String): Int? {
         node.refresh()
+        imeCommit(node, text)?.let { return it }
         val before = node.text?.toString().orEmpty()
         fun selectAll(): Boolean {
             if (before.isEmpty()) return true
@@ -2271,6 +2277,26 @@ class AndroidScreen(
             }
             AsciiTextKeys.DISPATCHED
         }
+    }
+
+    /**
+     * Build 58: without the helper's keys, text goes into the focused field through the accessibility service's own
+     * input method (Android 13+): select all, then commit, so the field ends with exactly [text] (empty clears it). No
+     * clipboard is touched and no helper is needed. Only into the field holding input focus on THIS screen — [target]
+     * itself when given — and never into a password field. The usual read-back decides whether it took. Null when the
+     * route is not available here; the caller then goes its old way.
+     */
+    private fun imeCommit(target: AccessibilityNodeInfo?, text: String): Int? {
+        if (entryByKeys()) return null
+        val connection = a11y.inputConnection() ?: return null
+        val focused = focusedInput() ?: return null
+        if (focused.isPassword) return null
+        if (target != null && focused != target && descendant(focused) { it == target } == null) return null
+        return runCatching {
+            connection.performContextMenuAction(android.R.id.selectAll)
+            connection.commitText(text, 1, null)
+            AsciiTextKeys.DISPATCHED
+        }.getOrDefault(AsciiTextKeys.UNCONFIRMED)
     }
 
     /** 持有全局剪贴板锁同步执行;设置后不论结果都尽量留底,只有确认恢复完成才清除持有标记和加密留底。 */
@@ -2338,6 +2364,12 @@ class AndroidScreen(
     }
 
     /**
+     * 屏上有不许截图的窗口(FLAG_SECURE),由系统亲口说的(build 58 起用户的主屏:安卓 14+ 截图返回专门的错误码)。
+     * Mika 自己的虚拟屏没有这个信号,照旧靠黑帧和助手看窗口标志。
+     */
+    override suspend fun isProtected(): Boolean = display.current?.secureWindow == true
+
+    /**
      * 拒绝时写进链路日志:输入法窗口在哪块屏上。`agent` = 在 Mika 的屏上,`main` = 在用户的主屏上(不可信的虚拟屏
      * 上点了输入框,系统一般把键盘放到主屏),`none` = 没有。只看窗口类型,不读内容。
      */
@@ -2392,6 +2424,8 @@ class AndroidScreen(
     }
 
     private companion object {
+        /** How long a screenshot of the phone's own screen waits for a look taken after the request (build 58). */
+        const val FRESH_FRAME_WAIT_MS = 1_500L
         const val TAG = "MikaScreen"
         /** 动作开始后多久之内主屏冒出来的任务算这个动作开出来的。 */
         const val SPILL_WINDOW_MS = 6_000L

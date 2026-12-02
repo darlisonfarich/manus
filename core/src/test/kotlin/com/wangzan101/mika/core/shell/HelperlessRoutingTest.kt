@@ -117,7 +117,7 @@ class HelperlessRoutingTest {
         val taken = HelperlessRouting.displayOwner(ledger, 6, helperA)
         assertEquals(ShellOwner.InApp, untaken)
         assertEquals(ShellOwner.Helper, taken)
-        for (home in listOf(66, 67, 61)) {
+        for (home in listOf(67, 61)) {
             assertTrue("key $home on a screen the helper has not taken over", HelperlessRouting.keyNeedsMissingHelper(untaken, home))
             assertFalse("key $home on a screen the helper holds", HelperlessRouting.keyNeedsMissingHelper(taken, home))
         }
@@ -128,11 +128,32 @@ class HelperlessRoutingTest {
         // The helper died: the same screen is the app's again, and keys that need the helper say so.
         val afterDeath = HelperlessRouting.displayOwner(ledger, 6, null)
         assertEquals(ShellOwner.InApp, afterDeath)
-        assertTrue(HelperlessRouting.keyNeedsMissingHelper(afterDeath, 66))
+        assertTrue(HelperlessRouting.keyNeedsMissingHelper(afterDeath, 67))
+    }
+
+    @Test fun editingKeysGoThroughTheAccessibilityInputMethodFromAndroid13() {
+        for (code in listOf(67, 112, 61, 62, 111, 122, 123, 92, 93)) {
+            assertEquals("key $code", KeyPath.AppImeKey, HelperlessRouting.keyPath(code, helperUp = false, sdk = 33))
+            assertEquals("key $code on Android 12", KeyPath.NeedsHelper, HelperlessRouting.keyPath(code, helperUp = false, sdk = 32))
+            assertFalse(HelperlessRouting.keyNeedsMissingHelper(ShellOwner.InApp, code, sdk = 35))
+        }
+        // MENU has no route without the helper.
+        assertEquals(KeyPath.NeedsHelper, HelperlessRouting.keyPath(82, helperUp = false, sdk = 35))
+    }
+
+    @Test fun enterIsTheFocusedFieldsKeyboardActionWithoutTheHelper() {
+        // Build 58: ACTION_IME_ENTER (Android 11+) presses the keyboard's action on the focused field.
+        for (code in listOf(66, 160)) {
+            assertEquals("key $code", KeyPath.AppImeEnter, HelperlessRouting.keyPath(code, helperUp = false, sdk = 30))
+            assertFalse(HelperlessRouting.keyNeedsMissingHelper(ShellOwner.InApp, code, sdk = 35))
+            assertTrue(HelperlessRouting.keyWorksWithoutHelper(code, sdk = 30))
+        }
+        assertEquals(KeyPath.NeedsHelper, HelperlessRouting.keyPath(66, helperUp = false, sdk = 29))
+        assertEquals(KeyPath.Helper, HelperlessRouting.keyPath(66, helperUp = true, sdk = 35))
     }
 
     @Test fun withoutTheHelperOnlyKeysWithNoAccessibilityOrAppRouteAreRefused() {
-        for (code in listOf(66, 67, 61, 82, 111)) {
+        for (code in listOf(67, 61, 82, 111)) {
             assertEquals("key $code", KeyPath.NeedsHelper, HelperlessRouting.keyPath(code, helperUp = false))
             assertFalse(HelperlessRouting.keyWorksWithoutHelper(code))
         }

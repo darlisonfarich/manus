@@ -139,6 +139,16 @@ open class ScreenAccessibility : AccessibilityService() {
         return service.overlayHost?.passInjectedGesturesThrough { send() } ?: send()
     }
 
+    /**
+     * Build 58: the service's own input method (Android 13+, flagInputMethodEditor). Text and editing keys go straight
+     * into the field that holds input focus, with no clipboard and no helper. The caller checks that the focused field
+     * is on its screen and is the one it means: the connection goes to whatever field holds focus. Null below
+     * Android 13 or while no field is being edited.
+     */
+    fun inputConnection(): android.accessibilityservice.InputMethod.AccessibilityInputConnection? =
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) null
+        else runCatching { inputMethod?.takeIf { it.currentInputStarted }?.currentInputConnection }.getOrNull()
+
     /** 截一张用户屏幕(主屏)的结果:画面,或屏上有防截屏窗口,或截不到(错误码)。 */
     sealed interface MainShot {
         class Ok(val bitmap: Bitmap) : MainShot

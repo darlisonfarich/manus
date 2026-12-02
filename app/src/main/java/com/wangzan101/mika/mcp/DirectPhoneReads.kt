@@ -122,6 +122,16 @@ internal class DirectPhoneReads(
         const val CAUSE_PASSWORD = "password_field"
         const val CAUSE_WINDOW_SECURE = "window_secure"
 
+        /** A repeated refusal (same cause, keyboard and hands) is logged again only after this long. */
+        const val REFUSAL_REPEAT_MS = 60_000L
+
+        /**
+         * Whether a refusal goes to the link log: a new combination always, the same one at most once a
+         * [REFUSAL_REPEAT_MS]. The log keeps few events, and a lock repeating one refusal must not push out its cause.
+         */
+        fun refusalWorthLogging(lastKey: String?, lastAtMs: Long, key: String, nowMs: Long): Boolean =
+            key != lastKey || nowMs - lastAtMs >= REFUSAL_REPEAT_MS
+
         /** The wire word of a cause: everything but the black frame stays the old `needs_user`. */
         fun wire(cause: String): String =
             if (cause == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) cause else NEEDS_USER

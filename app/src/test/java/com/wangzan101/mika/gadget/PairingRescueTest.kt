@@ -6,6 +6,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -100,5 +101,52 @@ class PairingRescueTest {
         PairingRescue.awaitIdle()
         assertArrayEquals(good, vault.stored)
         assertEquals(0, vault.writes)
+    }
+
+    @Test fun aVaultThatDoesNotAnswerNeverHoldsTheLinkTwice() {
+        // Without Google Play services the vault fails at once: begin -> restoreThen -> begin must not loop.
+        PairingRescue.resetForTest()
+        val original = PairingRescue.post
+        PairingRescue.post = { it() }
+        try {
+            val dir = tmp.newFolder()
+            assertTrue(PairingRescue.pending(dir))
+            val outcomes = mutableListOf<PairingRescue.Outcome?>()
+            PairingRescue.restoreThen(dir, { FakeVault(failing = true) }) { outcomes += it }
+            PairingRescue.awaitIdle()
+            assertEquals(listOf(PairingRescue.Outcome.UNAVAILABLE), outcomes)
+            assertFalse(PairingRescue.pending(dir)) // the link goes ahead now
+            // A later call does not try again in this run, and answers at once.
+            val vault = FakeVault(stored = GadgetStateSnapshot.capture(paired()))
+            PairingRescue.restoreThen(dir, { vault }) { outcomes += it }
+            PairingRescue.awaitIdle()
+            assertEquals(listOf(PairingRescue.Outcome.UNAVAILABLE, null), outcomes)
+            assertEquals(0, vault.reads)
+            // And the unreadable copy is never overwritten in this run.
+            PairingRescue.mirrorDir(paired().dir) { vault }
+            PairingRescue.awaitIdle()
+            assertEquals(0, vault.writes)
+        } finally {
+            PairingRescue.post = original
+        }
+    }
+
+    @Test fun aRestoredCopyIsFollowedFromThenOn() {
+        PairingRescue.resetForTest()
+        val original = PairingRescue.post
+        PairingRescue.post = { it() }
+        try {
+            val vault = FakeVault(stored = GadgetStateSnapshot.capture(paired()))
+            val dir = tmp.newFolder()
+            var outcome: PairingRescue.Outcome? = null
+            PairingRescue.restoreThen(dir, { vault }) { outcome = it }
+            PairingRescue.awaitIdle()
+            assertEquals(PairingRescue.Outcome.RESTORED, outcome)
+            assertFalse(PairingRescue.pending(dir))
+            PairingRescue.awaitIdle()
+            assertTrue(vault.writes >= 1) // the mirror took over right after the restore
+        } finally {
+            PairingRescue.post = original
+        }
     }
 }

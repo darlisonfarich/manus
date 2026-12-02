@@ -45,6 +45,18 @@ object HelperlessRouting {
         /** System navigation/global actions, only when the agent display is the sole focused display. */
         AppGlobalAction,
 
+        /**
+         * ENTER (build 58): the keyboard's action on the focused field (search, send, go), through the accessibility
+         * action ACTION_IME_ENTER (Android 11+), aimed at that field and nothing else.
+         */
+        AppImeEnter,
+
+        /**
+         * Editing keys (build 58, Android 13+): delete, tab, space, escape, line start/end, page up/down, sent to the
+         * focused field through the accessibility service's own input method.
+         */
+        AppImeKey,
+
         /** No app-only route and no helper: refuse at once, saying a helper is needed. */
         NeedsHelper,
     }
@@ -59,6 +71,11 @@ object HelperlessRouting {
     private val GLOBAL_ACTION_KEYS = setOf(3, 83, 187, 120, 223, KEYCODE_QUICK_SETTINGS)
     private const val KEYCODE_QUICK_SETTINGS = 10_001
     private const val TIRAMISU = 33
+    private const val R = 30
+    /** ENTER and NUMPAD_ENTER. */
+    private val ENTER_KEYS = setOf(66, 160)
+    /** DEL, FORWARD_DEL, TAB, SPACE, ESCAPE, MOVE_HOME, MOVE_END, PAGE_UP, PAGE_DOWN. */
+    private val EDIT_KEYS = setOf(67, 112, 61, 62, 111, 122, 123, 92, 93)
 
     fun keyPath(keyCode: Int, helperUp: Boolean, sdk: Int = 0): KeyPath = when {
         keyCode == KEYCODE_QUICK_SETTINGS -> KeyPath.AppGlobalAction
@@ -67,6 +84,8 @@ object HelperlessRouting {
         keyCode == KEYCODE_BACK -> KeyPath.AppGlobalBack
         keyCode in DPAD_KEYS && sdk >= TIRAMISU -> KeyPath.AppGlobalDpad
         keyCode in GLOBAL_ACTION_KEYS -> KeyPath.AppGlobalAction
+        keyCode in ENTER_KEYS && sdk >= R -> KeyPath.AppImeEnter
+        keyCode in EDIT_KEYS && sdk >= TIRAMISU -> KeyPath.AppImeKey
         else -> KeyPath.NeedsHelper
     }
 
