@@ -260,7 +260,8 @@ class LinkSupervisor(
         tokenRejected = false
         val vm = list.vms.firstOrNull { it.isDefault } ?: list.vms.firstOrNull()
         if (vm == null) {
-            listener.log("the account has no usable VM")
+            // No HTTP answer at all is the network (Wi-Fi off, no signal), not the account.
+            listener.log(if (list.status == null) "the Muse API did not answer (no network?)" else "the account has no usable VM")
             later(backoff.nextDelay(), SupervisorState.NO_VM)
             return
         }

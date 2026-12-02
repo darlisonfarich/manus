@@ -216,6 +216,24 @@ class LinkSupervisorTest {
     }
 
     @Test
+    fun noAnswerFromTheApiIsLoggedAsNoNetworkNotAsAnEmptyAccount() {
+        // Build 61 acceptance: with the Wi-Fi off the log said "the account has no usable VM", which reads like an account
+        // problem. No HTTP answer at all is the network.
+        val r = rig()
+        r.api.defaultFetch = VmList(emptyList(), null)
+        r.start()
+        assertTrue(r.spy.logs.toString(), r.spy.logs.any { it == "the Muse API did not answer (no network?)" })
+        assertTrue(r.spy.logs.none { it.contains("no usable VM") })
+        assertEquals(SupervisorState.NO_VM, r.spy.last())
+        assertEquals(2_000L, r.world.delays.last())
+        // An answer with no VM is still the account.
+        val empty = rig()
+        empty.api.defaultFetch = VmList(emptyList(), 200)
+        empty.start()
+        assertTrue(empty.spy.logs.any { it.contains("no usable VM") })
+    }
+
+    @Test
     fun authRefusalsRaiseTheBackoffFloorToFifteenSeconds() {
         for (outcome in listOf(LinkOutcome.AUTH_REJECTED, LinkOutcome.FORBIDDEN)) {
             val r = rig()
