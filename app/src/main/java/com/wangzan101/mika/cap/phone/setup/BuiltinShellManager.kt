@@ -16,6 +16,7 @@ import android.provider.Settings
 import android.util.Log
 import com.wangzan101.mika.core.adb.AdbConnectPort
 import com.wangzan101.mika.core.adb.AdbConnection
+import com.wangzan101.mika.core.adb.AdbConnectionException
 import com.wangzan101.mika.core.adb.ConnectCandidates
 import com.wangzan101.mika.core.adb.AdbPairing
 import com.wangzan101.mika.core.adb.AdbServiceTypes
@@ -39,6 +40,7 @@ import com.wangzan101.mika.cap.phone.shell.adb.NsdAdbServiceFinder
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -48,6 +50,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.net.Inet4Address
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
@@ -302,6 +306,20 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
             launchStage("adb_connecting")
             val connection = connect(tls)
             launchStage("adb_connected")
+            // While there is a way in, open the local tcp port once per boot: from then on the helper comes back
+            // over 127.0.0.1 after any adbd restart, with no Wi-Fi. Opening restarts adbd, so this connection ends.
+            if (localPortEnabled() && !localPortListening() && openLocalPort(connection)) {
+                runCatching { connection.close() }
+                if (!launchHelperOverLocalPort()) {
+                    throw AdbConnectionException(AdbConnectionException.Reason.CONNECT_FAILED, "local adb port opened but not reachable")
+                }
+                return
+            }
+            startHelper(connection, command)
+        }
+
+        /** Runs the helper command on [connection], writes the launch nonce, waits for the handoff, then closes. */
+        private suspend fun startHelper(connection: AdbConnection, command: String) {
             // 流开着 sh 就一直等;交接到了(或超时)再关,交接结果仍由引擎从 HelperHub 判断
             val before = hub.shell.value
             connection.use {
@@ -312,6 +330,63 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
                 val handedOff = withTimeoutOrNull(HANDOFF_WAIT_MS) { hub.shell.first { s -> s != null && s !== before } }
                 launchStage(if (handedOff != null) "handoff_received" else "handoff_timeout")
             }
+        }
+
+        override fun localPortEnabled() = Build.VERSION.SDK_INT >= MIN_SDK && prefs.getBoolean(KEY_LOCAL_PORT, true)
+
+        override suspend fun launchHelperOverLocalPort(): Boolean {
+            launchStage("local_port_connecting")
+            val tls = AndroidAdb.tls(AndroidAdb.identity(app))
+            val command = HelperHandoff.command(app.applicationInfo.sourceDir, app.packageName, Process.myUid(), ownCertPin(app))
+            val connection = try {
+                AdbConnection.open(LOCALHOST, LOCAL_ADB_PORT, tls, offerKeyMs = keyOfferWindowMs())
+            } catch (e: AdbConnectionException) {
+                if (e.reason == AdbConnectionException.Reason.CONNECT_FAILED) {
+                    launchStage("local_port_closed")
+                    return false
+                }
+                launchStage("local_port_refused")
+                throw e
+            }
+            launchStage("local_port_connected")
+            startHelper(connection, command)
+            return true
+        }
+
+        /** Something accepts connections on 127.0.0.1:[LOCAL_ADB_PORT] (adbd in tcp mode since this boot). */
+        private fun localPortListening(): Boolean = runCatching {
+            Socket().use { it.connect(InetSocketAddress(LOCALHOST, LOCAL_ADB_PORT), LOCAL_PROBE_MS) }
+            true
+        }.getOrDefault(false)
+
+        /** Asks adbd for `tcpip:<port>` and waits for it to come back listening there. */
+        private suspend fun openLocalPort(connection: AdbConnection): Boolean {
+            launchStage("local_port_opening")
+            val reply = runCatching { connection.open("tcpip:$LOCAL_ADB_PORT").readText().trim() }.getOrElse {
+                Log.w(PAIRING_TAG, "tcpip:$LOCAL_ADB_PORT refused", it)
+                launchStage("local_port_open_failed")
+                return false
+            }
+            Log.i(PAIRING_TAG, "tcpip:$LOCAL_ADB_PORT -> $reply")
+            val up = withTimeoutOrNull(LOCAL_PORT_UP_MS) {
+                while (!localPortListening()) delay(250)
+                true
+            } == true
+            launchStage(if (up) "local_port_open" else "local_port_open_timeout")
+            return up
+        }
+
+        /**
+         * How long to wait for "Allow debugging?" when the phone does not know Mika's key on the tcp port yet. The dialog
+         * is shown at most once per [KEY_OFFER_EVERY_MS]; in between an unknown key fails at once (no dialog storm
+         * while the watchdog retries).
+         */
+        private fun keyOfferWindowMs(): Int {
+            val now = System.currentTimeMillis()
+            val last = prefs.getLong(KEY_LAST_KEY_OFFER, 0)
+            if (now - last in 0 until KEY_OFFER_EVERY_MS) return 0
+            prefs.edit().putLong(KEY_LAST_KEY_OFFER, now).apply()
+            return KEY_OFFER_WAIT_MS
         }
 
         suspend fun connect(tls: AdbTls = AndroidAdb.tls(AndroidAdb.identity(app))): AdbConnection =
@@ -361,6 +436,14 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         private const val LOCALHOST = AdbConnectPort.LOCALHOST
         private const val PORT_RANGE_FILE = "/proc/sys/net/ipv4/ip_local_port_range"
         private const val HANDOFF_WAIT_MS = 15_000L
+        /** adbd's tcp port on this phone (`adb tcpip`); the same number the PC command uses. */
+        const val LOCAL_ADB_PORT = 5555
+        private const val KEY_LOCAL_PORT = "localPort"
+        private const val KEY_LAST_KEY_OFFER = "localPortKeyOfferedAt"
+        private const val LOCAL_PROBE_MS = 300
+        private const val LOCAL_PORT_UP_MS = 15_000L
+        private const val KEY_OFFER_WAIT_MS = 60_000
+        private const val KEY_OFFER_EVERY_MS = 10 * 60_000L
         /** After an update or a StaleApk refusal, how long the old helper gets to start its successor. */
         private const val SELF_UPGRADE_WINDOW_MS = 20_000L
         private const val KEY_OFF_STOPS_HELPER_AT = "wirelessOffStopsHelperAt"

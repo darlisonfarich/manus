@@ -84,6 +84,19 @@ class BuiltinShellEngineTest {
 
         var devOptions: Boolean? = null
         override fun developerOptions() = devOptions
+
+        /** The adb tcp port on 127.0.0.1: allowed, listening, and what a connection to it throws. */
+        var localPort = false
+        var localListening = true
+        var localError: AdbConnectionException.Reason? = null
+        override fun localPortEnabled() = localPort
+        override suspend fun launchHelperOverLocalPort(): Boolean {
+            calls += "local"
+            if (!localListening) return false
+            localError?.let { throw AdbConnectionException(it, "x") }
+            if (deliverOnLaunch) helper.value = "local"
+            return true
+        }
     }
 
     private val platform = FakePlatform()
@@ -132,6 +145,77 @@ class BuiltinShellEngineTest {
         assertEquals(BuiltinShellFailure.ConnectFailed, BuiltinShellFailures.ofConnection(AdbConnectionException.Reason.TLS_FAILED))
         assertEquals(BuiltinShellFailure.NotLocal, BuiltinShellFailures.ofConnection(AdbConnectionException.Reason.NOT_LOCAL))
         assertEquals(false, BuiltinShellFailures.retryable(BuiltinShellFailure.NotLocal))
+    }
+
+    /**
+     * The case this port exists for: adbd restarted (USB reconfigured with wireless debugging off) and killed the
+     * helper. No Wi-Fi, no pairing, wireless debugging off: the watchdog brings it back over 127.0.0.1.
+     */
+    @Test
+    fun localPortRelaunchesWithoutWifiOrPairing() = runTest {
+        platform.localPort = true
+        platform.wifi = false
+        platform.wireless = false
+        helper.value = "usb"
+        val e = engine()
+        e.start()
+        advanceUntilIdle()
+        helper.value = null
+        advanceUntilIdle()
+        assertEquals(listOf("local"), platform.calls)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    /** Nothing listens on the port (rebooted since): a paired Mika goes on over wireless debugging as before. */
+    @Test
+    fun closedLocalPortFallsBackToWirelessDebugging() = runTest {
+        platform.localPort = true
+        platform.localListening = false
+        platform.pairedFlag = true
+        val e = engine()
+        e.start()
+        advanceUntilIdle()
+        assertEquals(listOf("local", "launch"), platform.calls)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    /** Closed port and no other way in: say the cable command is needed, and do not loop. */
+    @Test
+    fun closedLocalPortWithoutPairingWaitsForTheCable() = runTest {
+        platform.localPort = true
+        platform.localListening = false
+        platform.usb = true
+        helper.value = "usb"
+        val e = engine()
+        e.start()
+        advanceUntilIdle()
+        helper.value = null
+        advanceUntilIdle()
+        assertEquals(listOf("local"), platform.calls)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.UsbHelperStopped), e.status.value)
+    }
+
+    /** The port refused us (key not approved yet): a paired Mika still has wireless debugging. */
+    @Test
+    fun refusedLocalPortFallsBackWhenPaired() = runTest {
+        platform.localPort = true
+        platform.localError = AdbConnectionException.Reason.UNAUTHORIZED
+        platform.pairedFlag = true
+        val e = engine()
+        e.start()
+        advanceUntilIdle()
+        assertEquals(listOf("local", "launch"), platform.calls)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    /** Off (the default for any platform that does not offer it): the port is never tried. */
+    @Test
+    fun localPortOffIsNeverTried() = runTest {
+        platform.pairedFlag = true
+        val e = engine()
+        e.start()
+        advanceUntilIdle()
+        assertEquals(listOf("launch"), platform.calls)
     }
 
     @Test

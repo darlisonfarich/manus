@@ -57,6 +57,24 @@ interface BuiltinShellPlatform {
     fun selfUpgradeWaitMs(): Long = 0
     /** Developer options switch; null when unreadable. Off means adbd cannot serve the paired connection. */
     fun developerOptions(): Boolean? = null
+    /**
+     * Mika may use adbd's tcp port on 127.0.0.1 (`adb tcpip`, RSA auth). Once opened it comes back with every adbd
+     * restart until the phone reboots, and needs neither Wi-Fi nor pairing: on phones whose adbd restarts when USB is
+     * reconfigured (killing the helper, which lives in adbd's cgroup), it is the way back without a cable.
+     */
+    fun localPortEnabled(): Boolean = false
+    /**
+     * Connects to that port and starts the helper (does not wait for the handoff). false when nothing listens there
+     * (not opened since boot); a refusal or other failure throws [AdbConnectionException].
+     */
+    suspend fun launchHelperOverLocalPort(): Boolean = false
+}
+
+/** What one try over the local adb tcp port gave. */
+private sealed interface LocalPortResult {
+    data object Up : LocalPortResult
+    data object Closed : LocalPortResult
+    data class Failed(val failure: BuiltinShellFailure) : LocalPortResult
 }
 
 /** 看门狗重起助手的间隔:第 n 次失败后等 base·2^(n-1),封顶 [maxMs];连续失败 [maxAttempts] 次后停下等人或等开关变化。 */
@@ -133,8 +151,8 @@ class BuiltinShellEngine(
 
     override val rootStart: Boolean get() = platform.rootStart() == RootStart.Ready
 
-    /** Mika 自己起得来助手:经 su(打开了且能用)或经已配对的无线调试。 */
-    private fun selfStart(): Boolean = rootStart || platform.paired()
+    /** Mika 自己起得来助手:经 su(打开了且能用)、经已配对的无线调试,或经本机的 adb tcp 端口(开着的话)。 */
+    private fun selfStart(): Boolean = rootStart || platform.paired() || platform.localPortEnabled()
 
     private fun initialStatus(): BuiltinShellStatus = when {
         helper.value != null -> BuiltinShellStatus.Running
@@ -317,9 +335,26 @@ class BuiltinShellEngine(
                 _status.value = BuiltinShellStatus.Running
                 return@withLock
             }
-            if (!platform.paired()) {
+            if (!platform.paired() && !platform.localPortEnabled()) {
                 failed(failure)
                 return@withLock
+            }
+        }
+        // Then the local adb tcp port: no Wi-Fi, no pairing, no switch to open. Closed (rebooted since) or refused,
+        // a paired Mika goes on over wireless debugging; otherwise only the cable command is left.
+        if (platform.localPortEnabled()) {
+            _status.value = BuiltinShellStatus.Connecting
+            when (val r = attemptLocalPort()) {
+                LocalPortResult.Up -> {
+                    lastError = null
+                    _status.value = BuiltinShellStatus.Running
+                    return@withLock
+                }
+                LocalPortResult.Closed -> Unit
+                is LocalPortResult.Failed -> if (!platform.paired()) {
+                    failed(r.failure)
+                    return@withLock
+                }
             }
         }
         if (!platform.paired()) {
@@ -382,6 +417,25 @@ class BuiltinShellEngine(
             SuAnswer.NoAnswer -> BuiltinShellFailure.RootNoAnswer.also { lastError = "su did not answer" }
             SuAnswer.WrongUid -> BuiltinShellFailure.RootNoShellUid.also { lastError = "su cannot switch to the shell uid" }
         }
+    }
+
+    private suspend fun attemptLocalPort(): LocalPortResult = try {
+        when {
+            !withContext(io) { platform.launchHelperOverLocalPort() } -> LocalPortResult.Closed
+            withTimeoutOrNull(handoffTimeoutMs) { helper.first { it != null } } != null -> LocalPortResult.Up
+            else -> LocalPortResult.Failed(BuiltinShellFailure.HelperStartFailed).also { lastError = "helper handoff timed out (local adb port)" }
+        }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: AdbConnectionException) {
+        lastError = "local adb port: " + describe(e)
+        LocalPortResult.Failed(BuiltinShellFailures.ofConnection(e.reason))
+    } catch (e: AdbKeyUnreadableException) {
+        lastError = describe(e)
+        LocalPortResult.Failed(BuiltinShellFailure.KeyUnreadable)
+    } catch (e: Exception) {
+        lastError = "local adb port: " + describe(e)
+        LocalPortResult.Failed(BuiltinShellFailure.Unknown)
     }
 
     private suspend fun attempt(): BuiltinShellFailure? = try {
