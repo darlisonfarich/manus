@@ -5,7 +5,9 @@ import android.os.Handler
 import android.os.Looper
 import com.darlisonfarich.gadgetlink.GadgetState
 import com.darlisonfarich.gadgetlink.GadgetStateSnapshot
+import java.io.File
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -136,7 +138,7 @@ internal object PairingRescue {
         val app = context.applicationContext
         val fresh = GadgetStateSnapshot.isFresh(state(app))
         if (!fresh) {
-            synchronized(lock) { settled = true }
+            seed(GadgetLink.stateDir(app)) { vaultFactory(app) }
             return
         }
         restoreThen(app) { outcome ->
@@ -144,19 +146,49 @@ internal object PairingRescue {
         }
     }
 
+    /**
+     * Já havia estado do link na abertura: a cópia passa a acompanhar o estado e é gravada agora. Uma atualização do
+     * app não muda o estado, então sem isto não haveria cópia até o próximo giro do token, e desinstalar logo depois
+     * de atualizar voltaria sem nada (o Diagnóstico da 0.1.57 mostrou isso: nenhuma linha `rescue copy`).
+     */
+    internal fun seed(dir: File, vault: () -> RescueVault) {
+        synchronized(lock) { settled = true }
+        mirrorDir(dir, vault)
+    }
+
     /** Depois de cada mudança do estado do link: regrava a cópia (a última vence), sem segurar quem gravou. */
     fun mirror(context: Context) {
-        if (!synchronized(lock) { settled && !running }) return
         val app = context.applicationContext
+        mirrorDir(GadgetLink.stateDir(app)) { vaultFactory(app) }
+    }
+
+    internal fun mirrorDir(dir: File, vault: () -> RescueVault) {
+        if (!synchronized(lock) { settled && !running }) return
         if (!mirrorQueued.compareAndSet(false, true)) return
         worker.execute {
             mirrorQueued.set(false)
-            val word = runCatching { mirrorOnce(state(app), vaultFactory(app)) }.getOrDefault("unavailable")
+            val word = runCatching { mirrorOnce(GadgetState(dir), vault()) }.getOrDefault("unavailable")
             // Só as mudanças de resultado vão para o log: o giro do token não enche a lista de eventos.
             if (word != lastMirror) {
                 lastMirror = word
                 runCatching { GadgetLink.log("link: rescue copy $word") }
             }
         }
+    }
+
+    /** Testes: espera o que já está na fila do trabalhador. */
+    internal fun awaitIdle() {
+        worker.submit {}.get(5, TimeUnit.SECONDS)
+    }
+
+    /** Testes: volta ao estado de um processo recém-aberto. */
+    internal fun resetForTest() {
+        awaitIdle()
+        synchronized(lock) {
+            settled = false
+            running = false
+            waiting.clear()
+        }
+        lastMirror = null
     }
 }
