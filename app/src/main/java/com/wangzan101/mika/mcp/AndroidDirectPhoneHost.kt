@@ -130,6 +130,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         @Volatile var lastHands: String? = null,
         /** The last debugging warning state written to the link log (see noteDebugging). */
         @Volatile var lastDebugging: String? = null,
+        /** The last refusal written to the link log (cause, keyboard, hands) and when; see [noteScreenRefusal]. */
+        @Volatile var lastRefusal: String? = null,
+        @Volatile var lastRefusalAt: Long = 0L,
     ) {
         val readScope = UUID.randomUUID().toString()
         var passiveTarget: PassiveTarget? = null
@@ -938,6 +941,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val screen = runCatching { s.androidScreen() }.getOrNull()
         val ime = runCatching { screen?.imeDiagnostics() }.getOrNull() ?: "ime=unknown"
         val hands = runCatching { handsOf(s).word }.getOrDefault("unknown")
+        // The link log keeps 14 events: a lock repeating the same refusal would push out what caused it.
+        val key = "$cause $ime $hands"
+        val now = SystemClock.elapsedRealtime()
+        if (!DirectPhoneReads.refusalWorthLogging(s.lastRefusal, s.lastRefusalAt, key, now)) return
+        s.lastRefusal = key
+        s.lastRefusalAt = now
         val line = if (cause == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) {
             val frame = runCatching { screen?.frameDiagnostics() }.getOrNull() ?: "screen=none"
             "link: capture refused $frame $ime hands=$hands"

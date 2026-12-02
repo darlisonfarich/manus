@@ -207,6 +207,15 @@ class GadgetPhoneReadCommandsTest {
         assertEquals("needs_user", DirectPhoneReads.wire(DirectPhoneReads.CAUSE_WINDOW_SECURE))
     }
 
+    @Test fun aRepeatedRefusalIsLoggedOncePerMinuteSoItsCauseStaysInTheLog() {
+        val key = "display_capture_unavailable ime=main hands=parciais"
+        assertTrue(DirectPhoneReads.refusalWorthLogging(null, 0, key, 1_000))
+        assertFalse(DirectPhoneReads.refusalWorthLogging(key, 1_000, key, 30_000))
+        assertTrue(DirectPhoneReads.refusalWorthLogging(key, 1_000, key, 61_000))
+        // Anything that changes (the keyboard closed, the helper came back) is logged at once.
+        assertTrue(DirectPhoneReads.refusalWorthLogging(key, 1_000, "display_capture_unavailable ime=none hands=parciais", 2_000))
+    }
+
     @Test fun passwordOutranksBlackFrame() {
         val phone = TestPhone().apply {
             snapshot = { sample("OTP 827364", password = true).copy(captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) }
