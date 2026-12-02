@@ -52,6 +52,7 @@ class GadgetPhoneReadCommandsTest {
     private class TestPhone {
         val peeks = AtomicInteger()
         val notes = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val causes = java.util.concurrent.CopyOnWriteArrayList<String>()
         val captures = AtomicInteger()
         @Volatile var scope: String? = "configured-owner-session"
         @Volatile var denied: String? = null
@@ -74,6 +75,7 @@ class GadgetPhoneReadCommandsTest {
             port, { generation() }, { protection() }, { occupied },
             { captures.incrementAndGet(); capture() },
             { data, limit -> encode(data, limit) },
+            onRefusal = { causes += it },
         )
 
         fun dispatcher(reader: DirectPhoneReads = reads()) = makeDispatcher { screenshot, full ->
@@ -187,6 +189,22 @@ class GadgetPhoneReadCommandsTest {
             "phone.get_tree", CommandException(ErrorCode.EXECUTOR_ERROR, "Saldo R$ 1.234")))
         assertEquals("phone: phone.get_screenshot unavailable", GadgetPhoneReadCommands.failureLine(
             "phone.get_screenshot", CommandException(ErrorCode.UNAVAILABLE)))
+    }
+
+    @Test fun eachRefusalNamesItsSignalForTheLogWhileTheWireStaysTheSame() {
+        val phone = TestPhone().apply { snapshot = { sample("OTP 827364", password = true) } }
+        phone.dispatcher().withDispatcher { dispatcher ->
+            assertEquals("needs_user", dispatcher.invoke("pw", "phone.get_tree").detail())
+            phone.protection = { VirtualWindowProtection.Secure }
+            assertEquals("needs_user", dispatcher.invoke("secure", "phone.get_tree").detail())
+            phone.protection = { VirtualWindowProtection.Clear }
+            phone.snapshot = { sample("dark page").copy(captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) }
+            assertEquals("display_capture_unavailable", dispatcher.invoke("black", "phone.get_tree").detail())
+        }
+        assertEquals(listOf(DirectPhoneReads.CAUSE_PASSWORD, DirectPhoneReads.CAUSE_WINDOW_SECURE,
+            ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE), phone.causes.toList())
+        assertEquals("needs_user", DirectPhoneReads.wire(DirectPhoneReads.CAUSE_PASSWORD))
+        assertEquals("needs_user", DirectPhoneReads.wire(DirectPhoneReads.CAUSE_WINDOW_SECURE))
     }
 
     @Test fun passwordOutranksBlackFrame() {

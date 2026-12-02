@@ -336,12 +336,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val guarded = app.appAccess.sensitiveUi
         val reader = reader(session)
         val generation = ScreenAccessibility.windowGeneration()
-        val result = try {
-            if (screenshot) reader.screenshot() else reader.tree(full)
-        } catch (e: CommandException) {
-            if (e.detail == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) noteCaptureRefusal(session)
-            throw e
-        }
+        val result = if (screenshot) reader.screenshot() else reader.tree(full)
         if (gadgetSession(link) !== session) throw CommandException(ErrorCode.UNAVAILABLE, "session_replaced")
         if (app.appAccess.current() != access || app.appAccess.sensitiveUi != guarded)
             throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "app_access_changed")
@@ -364,6 +359,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         inUseByUser = { snapshot -> withContext(Dispatchers.IO) { inUseOnPhysicalScreen(session, snapshot) } },
         capture = session.captureVirtualPng,
         compress = ::compressPhoneScreenshot,
+        onRefusal = { cause -> noteScreenRefusal(session, cause) },
     )
 
     /**
@@ -923,22 +919,30 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     /** Why the session's screen refuses a read or an action right now (see [DirectPhoneReads.refusal]), or null. */
     private suspend fun refusal(s: Session): String? {
         replaceDeadDisplay(s)
-        val reason = DirectPhoneReads.refusal(s.screen) ?: return null
-        if (reason == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) noteCaptureRefusal(s)
-        return reason
+        val cause = DirectPhoneReads.refusalCause(s.screen) ?: return null
+        noteScreenRefusal(s, cause)
+        return DirectPhoneReads.wire(cause)
     }
 
     /** The answer for a [refusal]: `needs_user` as it always was, with a black frame named as its cause. */
     private fun refused(reason: String) = fail(DirectPhoneReads.NEEDS_USER, reason.takeUnless { it == DirectPhoneReads.NEEDS_USER })
 
     /**
-     * One link line per refusal on a black frame: how old the cached frame is and whether the freshness guard was on.
-     * A frame minutes old on a screen that did not redraw is the stale-frame lockout; a fresh one is a real black
-     * screen. Behaviour does not change here; this only makes the next occurrence tell the two apart. No screen content.
+     * One link line per refused screen, fixed vocabulary only. A black frame says how old the cached frame is and
+     * whether the freshness guard was on (a frame minutes old on a screen that did not redraw is the stale-frame
+     * lockout; a fresh one is a real black screen). Any other refusal names its signal (`password_field`,
+     * `surface_protected`, `window_secure`). Both say where the keyboard is (`ime=agent|main|none`): the build-58 lock
+     * after a focus tap. Behaviour does not change here. No screen content.
      */
-    private fun noteCaptureRefusal(s: Session) {
-        val frame = runCatching { s.androidScreen()?.frameDiagnostics() }.getOrNull() ?: "screen=none"
-        runCatching { GadgetLink.log("link: capture refused $frame hands=${handsOf(s).word}") }
+    private fun noteScreenRefusal(s: Session, cause: String) {
+        val screen = runCatching { s.androidScreen() }.getOrNull()
+        val ime = runCatching { screen?.imeDiagnostics() }.getOrNull() ?: "ime=unknown"
+        val hands = runCatching { handsOf(s).word }.getOrDefault("unknown")
+        val line = if (cause == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) {
+            val frame = runCatching { screen?.frameDiagnostics() }.getOrNull() ?: "screen=none"
+            "link: capture refused $frame $ime hands=$hands"
+        } else "link: screen refused cause=$cause $ime hands=$hands"
+        runCatching { GadgetLink.log(line) }
     }
 
     private suspend fun screenshot(s: Session): JsonObject {

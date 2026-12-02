@@ -2337,6 +2337,20 @@ class AndroidScreen(
         return "frame_age_ms=$age guard=${if (frameGuardSince != null) "on" else "off"} black=${frameBlack() ?: "unknown"}"
     }
 
+    /**
+     * 拒绝时写进链路日志:输入法窗口在哪块屏上。`agent` = 在 Mika 的屏上,`main` = 在用户的主屏上(不可信的虚拟屏
+     * 上点了输入框,系统一般把键盘放到主屏),`none` = 没有。只看窗口类型,不读内容。
+     */
+    internal fun imeDiagnostics(): String {
+        fun has(id: Int) = runCatching { a11y.windowsOn(id).any { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } }
+            .getOrDefault(false)
+        return "ime=" + when {
+            hasDisplay && has(displayId) -> "agent"
+            has(android.view.Display.DEFAULT_DISPLAY) -> "main"
+            else -> "none"
+        }
+    }
+
     /** 画面是否全黑;安全窗口和虚拟屏合成失败都可能产生这种帧,不能单靠它判原因。 */
     private fun frameBlack(): Boolean? {
         val bmp = display.current?.frames?.value ?: return null

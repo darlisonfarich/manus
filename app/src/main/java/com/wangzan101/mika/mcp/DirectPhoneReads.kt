@@ -23,6 +23,8 @@ internal class DirectPhoneReads(
     private val inUseByUser: suspend (ScreenSnapshot) -> Boolean,
     private val capture: suspend () -> VirtualScreenshot,
     private val compress: (ByteArray, Int) -> EncodedPhoneScreenshot?,
+    /** Told the internal cause word of each refusal (see [refusalCause]) before it is thrown; for the link log only. */
+    private val onRefusal: (String) -> Unit = {},
 ) {
     suspend fun tree(full: Boolean): JsonObject = guarded { snapshot, protection ->
         requireReadable(snapshot, protection)
@@ -76,12 +78,18 @@ internal class DirectPhoneReads(
     private suspend fun checkedPeek(): Pair<ScreenSnapshot, VirtualWindowProtection> {
         val protection = windowProtection()
         when (protection) {
-            VirtualWindowProtection.Secure -> throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "needs_user")
+            VirtualWindowProtection.Secure -> {
+                runCatching { onRefusal(CAUSE_WINDOW_SECURE) }
+                throw CommandException(ErrorCode.LOCAL_GATE_DENIED, NEEDS_USER)
+            }
             VirtualWindowProtection.Unknown -> throw CommandException(ErrorCode.EXECUTOR_ERROR)
             else -> Unit
         }
         val snapshot = screen.peek()
-        refusal(screen, snapshot)?.let { throw CommandException(ErrorCode.LOCAL_GATE_DENIED, it) }
+        refusalCause(screen, snapshot)?.let {
+            runCatching { onRefusal(it) }
+            throw CommandException(ErrorCode.LOCAL_GATE_DENIED, wire(it))
+        }
         if (inUseByUser(snapshot)) throw CommandException(ErrorCode.APP_IN_USE_BY_USER)
         if (snapshot.changedDuringRead || protection == VirtualWindowProtection.Empty &&
             (snapshot.hasWindow || snapshot.unreadableApp != null || snapshot.windows.isNotEmpty())
@@ -101,7 +109,22 @@ internal class DirectPhoneReads(
          * the black frame is the only signal left of a secure window, so it still refuses; it is only named apart,
          * because it may also be a frame left over from the screen's last redraw (see `AndroidScreen` captureError).
          */
-        suspend fun refusal(screen: ScreenPort): String? = refusal(screen, screen.peek())
+        suspend fun refusal(screen: ScreenPort): String? = refusalCause(screen)?.let(::wire)
+
+        /**
+         * Which signal refused, for the link log: [CAUSE_PROTECTED], [CAUSE_PASSWORD] or
+         * [ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE] ([CAUSE_WINDOW_SECURE] comes from the helper's window verdict).
+         * On the wire the first two are both [NEEDS_USER] ([wire]); the split only says which one fired.
+         */
+        suspend fun refusalCause(screen: ScreenPort): String? = refusalCause(screen, screen.peek())
+
+        const val CAUSE_PROTECTED = "surface_protected"
+        const val CAUSE_PASSWORD = "password_field"
+        const val CAUSE_WINDOW_SECURE = "window_secure"
+
+        /** The wire word of a cause: everything but the black frame stays the old `needs_user`. */
+        fun wire(cause: String): String =
+            if (cause == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) cause else NEEDS_USER
 
         /** Detail of the `stale_snapshot` raised for, and of the final error about, a window that cannot be read. */
         const val WINDOW_UNREADABLE = "window_unreadable"
@@ -115,8 +138,10 @@ internal class DirectPhoneReads(
             protection == VirtualWindowProtection.Clear && snapshot.hasWindow &&
                 snapshot.packageName == null && snapshot.elements.isEmpty()
 
-        private suspend fun refusal(screen: ScreenPort, snapshot: ScreenSnapshot): String? = when {
-            snapshot.protected || OtpRedaction.hasPasswordField(snapshot) || screen.isProtected() -> NEEDS_USER
+        private suspend fun refusalCause(screen: ScreenPort, snapshot: ScreenSnapshot): String? = when {
+            snapshot.protected -> CAUSE_PROTECTED
+            OtpRedaction.hasPasswordField(snapshot) -> CAUSE_PASSWORD
+            screen.isProtected() -> CAUSE_PROTECTED
             snapshot.captureError != null -> ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE
             else -> null
         }
