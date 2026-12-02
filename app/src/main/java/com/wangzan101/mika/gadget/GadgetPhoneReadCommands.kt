@@ -24,8 +24,14 @@ internal object GadgetPhoneReadCommands {
     fun specs(
         replayScope: () -> String?,
         note: (String) -> Unit = {},
+        /** Build 60: the same reads on the phone's own screen, for a call with screen=main; null = not offered. */
+        readMain: (suspend (screenshot: Boolean, full: Boolean) -> JsonObject)? = null,
         read: suspend (screenshot: Boolean, full: Boolean) -> JsonObject,
     ): List<CommandSpec> {
+        fun reader(params: JsonObject): suspend (Boolean, Boolean) -> JsonObject =
+            if (params["screen"]?.jsonPrimitive?.content == "main") readMain ?: throw CommandException(ErrorCode.UNAVAILABLE, "screen_main_unavailable")
+            else read
+        val screen = mapOf("screen" to GadgetPhoneActions.screenParam)
         fun noted(name: String, block: () -> JsonObject): JsonObject = try {
             block()
         } catch (e: CommandException) {
@@ -36,7 +42,7 @@ internal object GadgetPhoneReadCommands {
             CommandSpec(
                 name = "phone.get_tree",
                 description = "Passively read sanitized accessibility elements on the existing phone session's virtual display.",
-                optional = mapOf("detail" to PhoneCatalog.TREE_DETAIL),
+                optional = mapOf("detail" to PhoneCatalog.TREE_DETAIL) + screen,
                 timeoutMs = 30_000,
                 writes = false,
                 implemented = true,
@@ -47,17 +53,18 @@ internal object GadgetPhoneReadCommands {
                     "full" -> true
                     else -> throw CommandException(ErrorCode.EXECUTOR_ERROR, "detail must be elements or full")
                 }
-                CommandResult.Ok(noted("phone.get_tree") { runBlocking { read(false, full) } })
+                CommandResult.Ok(noted("phone.get_tree") { runBlocking { reader(params)(false, full) } })
             },
             CommandSpec(
                 name = "phone.get_screenshot",
                 description = "Capture a privacy-checked frame of the existing phone session's virtual display.",
+                optional = screen,
                 timeoutMs = 30_000,
                 writes = false,
                 implemented = true,
                 replayScope = replayScope,
-            ) {
-                CommandResult.Ok(noted("phone.get_screenshot") { runBlocking { read(true, false) } })
+            ) { params ->
+                CommandResult.Ok(noted("phone.get_screenshot") { runBlocking { reader(params)(true, false) } })
             },
         )
     }

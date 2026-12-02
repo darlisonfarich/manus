@@ -146,8 +146,14 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     ) {
         val readScope = UUID.randomUUID().toString()
         var passiveTarget: PassiveTarget? = null
+        /**
+         * Build 60: the hands on the phone's own screen, for a call that names it (screen=main, only on the owner's
+         * order). Made on first such call, closed with this session.
+         */
+        @Volatile var twin: Session? = null
 
         fun close() {
+            try { twin?.let { runCatching { it.close() } }; twin = null } catch (_: Exception) {}
             try { display.all().forEach { runCatching { it.release() } } } finally {
                 try { releaseParked() } finally {
                     try { shell.releaseOwn() } finally { releaseBinding() }
@@ -225,6 +231,20 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
 
     private fun allowed(link: GadgetPhoneLease) = link.connected && remoteEnabled(link) &&
         !FeatureFlags.get(context).quitRequested()
+
+    /** The call names the phone's own screen (build 60: `screen=main`, only on the owner's order in the conversation). */
+    private fun onMainScreen(args: JsonObject): Boolean = (args[SCREEN_ARG] as? JsonPrimitive)?.contentOrNull == SCREEN_MAIN
+
+    /** [base]'s hands on the phone's own screen, made on first use (see [Session.twin]). */
+    private suspend fun mainTwin(base: Session, now: Long): Session =
+        base.twin ?: create(base.owner, now, base.link, main = true).also { base.twin = it }
+
+    /** [s] is the live gadget session, or the twin of it on the phone's own screen. */
+    private fun isLiveGadget(s: Session): Boolean {
+        val link = s.link ?: return true
+        val live = gadgetSession(link) ?: return false
+        return live === s || live.twin === s
+    }
 
     private fun gadgetSession(link: GadgetPhoneLease): Session? =
         sessions[link.owner]?.takeIf {
@@ -305,14 +325,14 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * retries) or, for a window that stays unreadable, a specific `window_unreadable` error with a diagnosis in
      * the log and the audit, never an empty tree with a success face.
      */
-    internal suspend fun readForGadget(link: GadgetPhoneLease, screenshot: Boolean, full: Boolean): JsonObject = try {
+    internal suspend fun readForGadget(link: GadgetPhoneLease, screenshot: Boolean, full: Boolean, main: Boolean = false): JsonObject = try {
         DirectPhoneStaleRetry.run(
             finalize = { e, retries ->
                 if (e.detail == DirectPhoneReads.WINDOW_UNREADABLE) CommandException(ErrorCode.EXECUTOR_ERROR, DirectPhoneReads.WINDOW_UNREADABLE)
                 else CommandException(ErrorCode.STALE_SNAPSHOT, if (retries > 0) DirectPhoneStaleRetry.retriesDetail(retries) else e.detail)
             },
             settled = { retries, ok -> auditStaleRetry(if (screenshot) "phone_screenshot" else "phone_observe", retries, ok) },
-        ) { readForGadgetOnce(link, screenshot, full) }
+        ) { readForGadgetOnce(link, screenshot, full, main) }
     } catch (e: CommandException) {
         if (e.detail == DirectPhoneReads.WINDOW_UNREADABLE) recordUnreadableWindow(link, if (screenshot) "phone_screenshot" else "phone_observe")
         throw e
@@ -343,9 +363,15 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         runCatching { audit("window_unreadable", command, line) }
     }
 
-    private suspend fun readForGadgetOnce(link: GadgetPhoneLease, screenshot: Boolean, full: Boolean): JsonObject = lock.withLock {
+    private suspend fun readForGadgetOnce(link: GadgetPhoneLease, screenshot: Boolean, full: Boolean, main: Boolean): JsonObject = lock.withLock {
         if (!remoteEnabled(link)) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "remote_access_disabled")
-        val session = gadgetSession(link) ?: throw CommandException(ErrorCode.UNAVAILABLE, gadgetSessionBlocker(link))
+        val base = gadgetSession(link) ?: throw CommandException(ErrorCode.UNAVAILABLE, gadgetSessionBlocker(link))
+        // Build 60: the agent's window by default; the phone's own screen only when the call names it.
+        val session = if (main) {
+            try { mainTwin(base, System.currentTimeMillis()) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { throw CommandException(ErrorCode.UNAVAILABLE, "session_create_failed") }
+        } else base
         // The phone's own screen is only readable lit and unlocked (a dark or locked phone shows the lock screen): say
         // which, so the Muse can wake or unlock it (phone.wake / phone.unlock) instead of reading the wrong screen.
         if (session.main && !ready(session)) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, phoneStateCause() ?: "needs_user")
@@ -354,7 +380,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val reader = reader(session)
         val generation = ScreenAccessibility.windowGeneration()
         val result = if (screenshot) reader.screenshot() else reader.tree(full)
-        if (gadgetSession(link) !== session) throw CommandException(ErrorCode.UNAVAILABLE, "session_replaced")
+        if (gadgetSession(link) !== base) throw CommandException(ErrorCode.UNAVAILABLE, "session_replaced")
         if (app.appAccess.current() != access || app.appAccess.sensitiveUi != guarded)
             throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "app_access_changed")
         if (!screenshot) {
@@ -426,7 +452,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     internal suspend fun callGadget(link: GadgetPhoneLease, name: String, args: JsonObject): JsonObject =
         call(link.owner, name, args, link)
 
-    private suspend fun call(owner: String, name: String, args: JsonObject, link: GadgetPhoneLease?): JsonObject {
+    private suspend fun call(owner: String, name: String, rawArgs: JsonObject, link: GadgetPhoneLease?): JsonObject {
+        // Build 60: `screen=main` sends this call to the phone's own screen; the rest of the call never sees the key.
+        val onMain = link != null && onMainScreen(rawArgs)
+        val args = if (SCREEN_ARG in rawArgs) JsonObject(rawArgs - SCREEN_ARG) else rawArgs
         // A gadget call is authorized by its live registration, not by its session: a session retired
         // for a local task or a helper restart is re-created by maintainGadget, and until then queued
         // calls wait ("phone_session_pending"), while reconcile, status and cancel answer at once.
@@ -527,7 +556,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     return@attempt GerIntentAttempt.Blocked(SESSION_PENDING)
                 }
                 val s = try {
-                    sessions[owner] ?: create(owner, now).also { sessions[owner] = it }
+                    (sessions[owner] ?: create(owner, now).also { sessions[owner] = it })
+                        .let { base -> if (onMain) mainTwin(base, now) else base }
                 } catch (e: CancellationException) {
                     if (!sessions.containsKey(owner)) scheduler.ger.releaseSlot(sessionOwner)
                     throw e
@@ -1194,7 +1224,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             screenRefusal = { refusal(s)?.let(::refused) },
         )?.let { return GerIntentAttempt.Done(it) }
         val actionArgs = if (s.link != null) {
-            if (gadgetSession(s.link) !== s) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
+            if (!isLiveGadget(s)) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
             // Nothing has executed for this step yet: report the refusal as this step's result
             // (a batch then still says how many earlier steps ran) instead of throwing past it.
             // A busy screen gets a few settles before the caller hears about it. Nothing has executed yet at this
@@ -1256,7 +1286,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // A still-running launch must not commit another request's PENDING.
         if (launchBoundary.isInFlight() || closeAfterLaunch)
             return GerIntentAttempt.Done(fail("launch_in_flight"))
-        if (s.link != null && gadgetSession(s.link) !== s) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
+        if (s.link != null && !isLiveGadget(s)) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
         val key = digest(s.owner + "|" + request)
         // The PENDING marker records where an opening went, next to the argument names it always kept. (The
         // completion record keeps its fixed vocabulary: the journal inspection reads it strictly.)
@@ -1457,6 +1487,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     companion object {
         /** The hands word of a session on the phone's own screen (build 58). */
         const val MAIN_HANDS = "principal"
+        /** The call argument naming the screen (build 60): absent or "agent" = the agent's window, "main" = the phone's. */
+        const val SCREEN_ARG = "screen"
+        const val SCREEN_MAIN = "main"
         /** How many windows the agent keeps (build 60): the principal one in front and the rest held behind. */
         const val AGENT_WINDOWS = 5
         private const val TAG = "MikaDirectPhone"

@@ -45,7 +45,9 @@ object GadgetLinkCommands {
         val scope = { host.gadgetReadScope(lease) }
         return CommandCatalog.museManus(
             includeStubs = measureStubs(context),
-            readCommands = GadgetPhoneReadCommands.specs(scope, note = { GadgetLink.log(it) }) { screenshot, full ->
+            readCommands = GadgetPhoneReadCommands.specs(scope, note = { GadgetLink.log(it) },
+                readMain = { screenshot, full -> host.readForGadget(lease, screenshot, full, main = true) },
+            ) { screenshot, full ->
                 host.readForGadget(lease, screenshot, full)
             },
             controlCommands = GadgetPhoneActions.specs(
