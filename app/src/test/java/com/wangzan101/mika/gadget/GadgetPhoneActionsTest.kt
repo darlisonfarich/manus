@@ -82,6 +82,29 @@ class GadgetPhoneActionsTest {
         assertEquals(ErrorCode.LOCAL_GATE_DENIED, off.code)
     }
 
+    @Test fun volumeTakesALevelAndAnswersWhatThePhoneNowHas() {
+        // Build 61: one call sets the level; the answer is the level read back, the media key answers its action.
+        val calls = mutableListOf<Pair<String, JsonObject>>()
+        val specs = GadgetPhoneActions.specs({ "active" }) { name, args ->
+            calls += name to args
+            if (name == "phone_volume") json("""{"ok":true,"level":35,"index":5,"max":15,"muted":false,"secret":"x"}""")
+            else json("""{"ok":true,"action":"next"}""")
+        }
+        val catalog = CommandCatalog.museManus(emptyList(), controlCommands = specs)
+        val volume = catalog.find("phone.volume")!!
+        assertEquals(setOf("request_id"), volume.required.keys)
+        assertTrue("level" in volume.optional && "direction" in volume.optional)
+        assertEquals(ParamType.INTEGER, volume.optional.getValue("level").type)
+        val args = json("""{"level":35,"request_id":"vol-0001"}""")
+        assertEquals(json("""{"ok":true,"level":35,"index":5,"max":15,"muted":false}"""), (volume.handler.run(args) as CommandResult.Ok).payload)
+        assertEquals("phone_volume" to args, calls.single())
+        val media = catalog.find("phone.media")!!
+        assertEquals(json("""{"ok":true,"action":"next"}"""),
+            (media.handler.run(json("""{"action":"next","request_id":"med-0001"}""")) as CommandResult.Ok).payload)
+        val held = GadgetPhoneActions.result("phone.volume", json("""{"ok":false,"error":"volume_not_applied","level":60}""")) as CommandResult.Err
+        assertEquals("volume_not_applied", held.detail)
+    }
+
     @Test fun mapsNestedFailuresWithoutEchoingPrivateData() {
         fun code(raw: String) = (GadgetPhoneActions.result("phone.run_batch", json(raw)) as CommandResult.Err)
         assertEquals(ErrorCode.LOCAL_GATE_DENIED, code("""{"ok":false,"results":[{"ok":false,"error":"needs_user"}]}""").code)

@@ -225,7 +225,7 @@ object PhoneCatalog {
         ),
         CommandSpec.stub(
             name = "phone.tap",
-            description = "Tap an element ref/snapshot pair or normalized 0?999 coordinates. Consequential taps are denied by the action gate.",
+            description = "Tap an element ref/snapshot pair or normalized 0–999 coordinates. Consequential taps are denied by the action gate.",
             required = linkedMapOf(
                 "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for this action. Never reuse for a different operation. [max 64 chars]"),
             ),
@@ -267,7 +267,7 @@ object PhoneCatalog {
                 "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for this action. Never reuse for a different operation. [max 64 chars]"),
             ),
             optional = linkedMapOf(
-                "amount" to ParamSpec(ParamType.INTEGER, "Amount 1?20 (default 3) [1–20]"),
+                "amount" to ParamSpec(ParamType.INTEGER, "Amount 1–20 (default 3) [1–20]"),
                 "x" to ParamSpec(ParamType.INTEGER, "Normalized X [0–999]"),
                 "y" to ParamSpec(ParamType.INTEGER, "Normalized Y [0–999]"),
                 "approval_token" to ParamSpec(ParamType.STRING, "Single-use chat approval token (GER PR-6) minted by phone_approval_issue for exactly this tool + arguments. Authorizes that one gated action once; never authorizes payment. [max 512 chars]"),
@@ -277,7 +277,7 @@ object PhoneCatalog {
         ),
         CommandSpec.stub(
             name = "phone.swipe",
-            description = "Swipe using 0?999 normalized endpoints.",
+            description = "Swipe using 0–999 normalized endpoints.",
             required = linkedMapOf(
                 "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for this action. Never reuse for a different operation. [max 64 chars]"),
             ),
@@ -321,12 +321,13 @@ object PhoneCatalog {
         ),
         CommandSpec.stub(
             name = "phone.volume",
-            description = "Adjust virtual-session volume by one scoped volume step.",
+            description = "Set the phone's media volume in one call: level 0-100 sets it directly; direction up, down or mute moves one step. Give exactly one of the two. Works with no app open and the screen off; answers the level the phone now has.",
             required = linkedMapOf(
-                "direction" to ParamSpec(ParamType.STRING, "up, down or mute"),
                 "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for this action. Never reuse for a different operation. [max 64 chars]"),
             ),
             optional = linkedMapOf(
+                "direction" to ParamSpec(ParamType.STRING, "up, down or mute (one step)"),
+                "level" to ParamSpec(ParamType.INTEGER, "Media volume to set, in percent [0–100]"),
                 "approval_token" to ParamSpec(ParamType.STRING, "Single-use chat approval token (GER PR-6) minted by phone_approval_issue for exactly this tool + arguments. Authorizes that one gated action once; never authorizes payment. [max 512 chars]"),
             ),
             timeoutMs = 30_000L,
@@ -334,7 +335,7 @@ object PhoneCatalog {
         ),
         CommandSpec.stub(
             name = "phone.media",
-            description = "Send a scoped media control key to the virtual session.",
+            description = "Send a media control to the phone's active player (the music playing, wherever it is). Works with no app open and the screen off.",
             required = linkedMapOf(
                 "action" to ParamSpec(ParamType.STRING, "play_pause, stop, next or previous"),
                 "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for this action. Never reuse for a different operation. [max 64 chars]"),

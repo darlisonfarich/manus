@@ -33,6 +33,7 @@ import com.wangzan101.mika.core.shell.OpenGate
 import com.wangzan101.mika.core.shell.PhoneState
 import com.wangzan101.mika.core.shell.SessionReadiness
 import com.wangzan101.mika.core.shell.ShellOwner
+import com.wangzan101.mika.core.shell.PhoneAudio
 import com.wangzan101.mika.core.shell.TouchOverlays
 import com.wangzan101.mika.core.uistate.PressKeys
 import com.wangzan101.mika.core.action.ActionRecorder
@@ -504,6 +505,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             if (!writesEnabled(link)) return fail("write_disabled")
             return touchOverlays(owner, args)
         }
+        // Build 61, speed: volume and media are the phone's, not a screen's (see [PhoneAudio]): no session, no queue behind
+        // screen actions, no unlocked screen. One call sets a level; a media key goes to the player that is playing.
+        if (name in AUDIO_TOOLS) {
+            if (!remoteEnabled(link)) return fail("remote_access_disabled")
+            if (!writesEnabled(link)) return fail("write_disabled")
+            return audio(owner, name, args)
+        }
         if (name == "phone_cancel") {
             val cancelled = scheduler.ger.intentions.cancelOwner(sessionOwner)
             return lock.withLock {
@@ -927,7 +935,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 ownPackage = context.packageName,
                 windowToken = { ScreenAccessibility.windowGeneration() },
             )
-            val tools = toolDispatcher(safe, stableRefs = true, inlineScreen = true)
+            // Build 61, speed: the Gadget Link answers an action with `ok` only (screen content comes from the two checked
+            // reads), so its session builds neither the inline screen (a settle and a full read after every action), nor
+            // the frame, nor the judged effect (a look before and after, and a second look when nothing seemed to change).
+            // The MCP bridge keeps them: its client reads the inline screen.
+            val lean = link != null
+            val tools = toolDispatcher(safe, stableRefs = true, inlineScreen = !lean, adaptiveVision = lean, reportEffects = !lean)
             val sink = object : RunSink {
                 override fun event(e: RunEvent) {
                     // Only class name, not possibly sensitive event text/arguments.
@@ -1143,13 +1156,14 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             val name = (cmd["name"] as? JsonPrimitive)?.contentOrNull ?: return GerIntentAttempt.Done(fail("invalid_commands"))
             if (name !in ACTIONS) return GerIntentAttempt.Done(fail("invalid_commands"))
             val params = cmd["arguments"] as? JsonObject ?: JsonObject(emptyMap())
-            DirectPhonePreflight.first(
+            // Volume and media need no screen (build 61): the screen checks below would refuse them on a locked phone.
+            if (name !in AUDIO_TOOLS) DirectPhonePreflight.first(
                 opening = name == "phone_launch_app" && DirectPhoneMainLaunch.target(params) == DirectPhoneMainLaunch.Target.Virtual,
                 notReady = { if (ready(s)) null else fail("needs_user") },
                 openRefusal = { openRefusal(s) },
                 screenRefusal = { refusal(s)?.let(::refused) },
             )?.let { return GerIntentAttempt.Done(it) }
-            launchBlocker(s, name, params)?.let { return GerIntentAttempt.Blocked(it) }
+            if (name !in AUDIO_TOOLS) launchBlocker(s, name, params)?.let { return GerIntentAttempt.Blocked(it) }
             // A deterministic ID per step makes a completed step non-replayable,
             // even if the MCP connection dies after step N and before the reply.
             val key = UUID.nameUUIDFromBytes((id + ":" + progress.index).toByteArray()).toString()
@@ -1227,6 +1241,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
 
     private suspend fun action(s: Session, external: String, args: JsonObject): GerIntentAttempt<JsonObject> {
         val tool = ACTIONS[external] ?: return GerIntentAttempt.Done(fail("unknown_tool"))
+        // A batch step of volume or media (build 61): the phone's, like the single call, never a key on a screen.
+        if (external in AUDIO_TOOLS) {
+            if (!remoteEnabled(s.link) || !writesEnabled(s.link)) return GerIntentAttempt.Done(fail("write_disabled"))
+            return GerIntentAttempt.Done(audio(s.owner, external, args))
+        }
         val launchTarget = if (external == "phone_launch_app") DirectPhoneMainLaunch.target(args) ?: return GerIntentAttempt.Done(fail("invalid_target"))
             else DirectPhoneMainLaunch.Target.Virtual
         if (launchTarget == DirectPhoneMainLaunch.Target.Main) {
@@ -1401,7 +1420,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             it.length in 8..64 && it.matches(Regex("[A-Za-z0-9_-]+"))
         }
 
-    private fun markOnce(key: String, command: String, fields: String): Boolean {
+    private fun markOnce(key: String, command: String, fields: String): Boolean = synchronized(seen) {
+        // Synchronized on its own (build 61): volume and media mark outside the host lock.
         if (!loaded) {
             if (journal.isFile) journal.forEachLine { line ->
                 line.substringBefore('|').takeIf { it.length == 64 }?.let(seen::add)
@@ -1412,7 +1432,26 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // Durable PENDING before injecting a gesture; crashes return delivery_unknown.
         audit(key, command, fields)
         seen += key
-        return true
+        true
+    }
+
+    private val phoneAudio by lazy { AndroidPhoneAudio(context) }
+
+    /**
+     * Build 61: volume and media through the AudioManager (see [PhoneAudio]). Same request_id contract as the actions: the
+     * PENDING mark first (a repeated id answers `delivery_unknown`), the outcome after.
+     */
+    private suspend fun audio(owner: String, external: String, args: JsonObject): JsonObject {
+        val plan = if (external == "phone_volume") PhoneAudio.volume(args) else PhoneAudio.media(args)
+        if (plan is PhoneAudio.Plan.Invalid) return fail(plan.error)
+        val request = requestId(args) ?: return fail("request_id_required")
+        val key = digest(owner + "|" + request)
+        if (!markOnce(key, external, PhoneAudio.audited(plan))) return fail("delivery_unknown")
+        val result = withContext(Dispatchers.IO) {
+            runCatching { phoneAudio.apply(plan) }.getOrElse { fail("audio_unavailable") }
+        }
+        runCatching { audit(key, "completed", if (result["ok"] == JsonPrimitive(true)) "ok" else "not_applied") }
+        return result
     }
 
     /**
@@ -1577,6 +1616,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         private const val MAIN_VISIBLE_WAIT_MS = 4_000L
         private const val MAIN_VISIBLE_POLL_MS = 250L
         private val READS = DirectPhoneScreenPolicy.reads
+        /** Build 61: the phone's volume and media, never a key on a screen (see [PhoneAudio]). */
+        private val AUDIO_TOOLS = setOf("phone_volume", "phone_media")
         private val ACTIONS = mapOf(
             "phone_launch_app" to "phone_launch_app",
             "phone_tap" to "phone_tap",

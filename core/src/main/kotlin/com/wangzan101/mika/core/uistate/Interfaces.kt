@@ -161,7 +161,7 @@ internal class Interfaces(
         val session = this.session
         gateView.capture = if (captureTargets && tool.routable) gateView.captureTarget(session, tool.verb, o) else null
         // 改变界面的动作:动作前先看一眼(元素表 + 画面),动作后比出实际效果
-        val probe = if (tool.reportsEffect) session.probe(o.argStr("snapshotId")) else null
+        val probe = if (tool.reportsEffect && config.reportEffects) session.probe(o.argStr("snapshotId")) else null
         val aimed = probe?.let { effectTarget(session, tool.verb, o, it.before) }
         return Prep(session, probe, aimed)
     }

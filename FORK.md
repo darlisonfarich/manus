@@ -262,6 +262,11 @@ ponte do Muse e é independente da remoção OTLP.
   `phone_media` (play/pause, stop, next, previous). Ambos entram na fila por
   proprietário do GER e usam os mesmos `ready()`/`sensitive()` gates e journal
   PENDING fsync antes da execução, através da ferramenta de tecla já guardada.
+  **Build 61 (velocidade):** `phone_volume` aceita `level` (0–100 %) e põe o
+  volume de mídia numa chamada; `phone_volume` e `phone_media` passam a ser do
+  aparelho (AudioManager: volume de mídia e player ativo), fora da fila do GER,
+  sem sessão nem tela desbloqueada, com o mesmo PENDING no journal por
+  `request_id` (também como passo de `phone_run`). Ver `PhoneAudio`.
 - Limite: o Android pode tratar volume e transporte de mídia como controles
   globais do sistema, mesmo quando o evento é endereçado a um display virtual.
   O código impede injeção destinada ao display principal; o efeito isolado no

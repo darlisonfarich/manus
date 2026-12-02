@@ -390,7 +390,7 @@
  },
  {
   "name": "phone_tap",
-  "description": "Tap an element ref/snapshot pair or normalized 0?999 coordinates. Consequential taps are denied by the action gate.",
+  "description": "Tap an element ref/snapshot pair or normalized 0–999 coordinates. Consequential taps are denied by the action gate.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -518,7 +518,7 @@
      "type": "integer",
      "minimum": 1,
      "maximum": 20,
-     "description": "Amount 1?20 (default 3)"
+     "description": "Amount 1–20 (default 3)"
     },
     "x": {
      "type": "integer",
@@ -557,7 +557,7 @@
  },
  {
   "name": "phone_swipe",
-  "description": "Swipe using 0?999 normalized endpoints.",
+  "description": "Swipe using 0–999 normalized endpoints.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -703,13 +703,19 @@
  },
  {
   "name": "phone_volume",
-  "description": "Adjust virtual-session volume by one scoped volume step.",
+  "description": "Set the phone's media volume in one call: level 0-100 sets it directly; direction up, down or mute moves one step. Give exactly one of the two. Works with no app open and the screen off; answers the level the phone now has.",
   "inputSchema": {
    "type": "object",
    "properties": {
     "direction": {
      "type": "string",
-     "description": "up, down or mute"
+     "description": "up, down or mute (one step)"
+    },
+    "level": {
+     "type": "integer",
+     "minimum": 0,
+     "maximum": 100,
+     "description": "Media volume to set, in percent"
     },
     "request_id": {
      "type": "string",
@@ -723,7 +729,6 @@
     }
    },
    "required": [
-    "direction",
     "request_id"
    ],
    "additionalProperties": false
@@ -736,7 +741,7 @@
  },
  {
   "name": "phone_media",
-  "description": "Send a scoped media control key to the virtual session.",
+  "description": "Send a media control to the phone's active player (the music playing, wherever it is). Works with no app open and the screen off.",
   "inputSchema": {
    "type": "object",
    "properties": {

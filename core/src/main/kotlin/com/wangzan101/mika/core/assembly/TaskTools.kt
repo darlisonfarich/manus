@@ -79,6 +79,8 @@ fun toolDispatcher(
     inlineScreen: Boolean = false,
     /** 先给模型元素表；只在元素信息明显不足时自动附图。动作仍带回元素变化。 */
     adaptiveVision: Boolean = false,
+    /** 动作前后看界面判实际效果;远端代理的会话不要效果时关掉(见 ToolConfig.reportEffects)。 */
+    reportEffects: Boolean = true,
     /** 提速开关 deepLinks:提供打开链接的工具。 */
     deepLinks: Boolean = false,
     /** 记忆;和 [utterances] 都给了才提供 memory_search / memory_save / memory_edit。 */
@@ -124,7 +126,8 @@ fun toolDispatcher(
     webSearch: com.wangzan101.mika.core.search.WebSearch? = null,
 ): ToolDispatcher {
     val config = ToolConfig(visionEnabled, skills, recordFrames, vision, inlineScreen, adaptiveVision, memory, profile, utterances, conversationId,
-        imageOps, scheduleTrigger, scheduleAdmin, runSpec, childHost, userScreens, personalSkills, selfConfig, runRecords, webSearch)
+        imageOps, scheduleTrigger, scheduleAdmin, runSpec, childHost, userScreens, personalSkills, selfConfig, runRecords, webSearch,
+        reportEffects = reportEffects)
     val providers: List<CapabilityProvider> = listOf(
         object : CapabilityProvider {
             override val id = PHONE
