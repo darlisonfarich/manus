@@ -82,7 +82,8 @@ internal class DirectPhoneReads(
                 runCatching { onRefusal(CAUSE_WINDOW_SECURE) }
                 throw CommandException(ErrorCode.LOCAL_GATE_DENIED, NEEDS_USER)
             }
-            VirtualWindowProtection.Unknown -> throw CommandException(ErrorCode.EXECUTOR_ERROR)
+            // Fail closed, but named (build 61): a bare executor_error could not be told apart from an unreadable window.
+            VirtualWindowProtection.Unknown -> throw CommandException(ErrorCode.EXECUTOR_ERROR, WINDOW_CHECK_FAILED)
             else -> Unit
         }
         val snapshot = screen.peek()
@@ -138,6 +139,13 @@ internal class DirectPhoneReads(
 
         /** Detail of the `stale_snapshot` raised for, and of the final error about, a window that cannot be read. */
         const val WINDOW_UNREADABLE = "window_unreadable"
+
+        /**
+         * Detail of the `executor_error` when the window manager's verdict on the agent's window could not be had (the
+         * helper's dump timed out, failed or had a shape the reader does not know): the read is refused, since a secure
+         * window cannot be ruled out, and says why, apart from [WINDOW_UNREADABLE].
+         */
+        const val WINDOW_CHECK_FAILED = "window_check_failed"
 
         /**
          * True when the window manager shows windows on the display (a clear verdict), accessibility enumerates an

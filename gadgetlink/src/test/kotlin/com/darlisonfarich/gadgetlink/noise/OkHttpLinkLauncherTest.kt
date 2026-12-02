@@ -240,6 +240,21 @@ class OkHttpLinkLauncherTest {
     }
 
     @Test
+    fun theEndOfAConnectionLogsItsPingCountsOnce() {
+        // Build 61: the next drop says whether our pings were still answered and whether the server pings us too.
+        val muse = MuseSocket { m, reg -> m.ack(reg) }
+        val server = museServer(muse)
+        val events = Events()
+        val logs = java.util.Collections.synchronizedList(ArrayList<String>())
+        launcher(logs = logs).launch(vm, pairing.at(server), events)
+        assertTrue(events.registered.await(10, TimeUnit.SECONDS))
+        muse.socket!!.close(1000, "bye")
+        assertEquals(LinkOutcome.CLOSED, events.ended.poll(10, TimeUnit.SECONDS)!!.first)
+        val lines = synchronized(logs) { logs.filter { it.startsWith("pings: ") } }
+        assertEquals(logs.toString(), listOf("pings: sent 0, pongs 0, from server 0"), lines)
+    }
+
+    @Test
     fun aRejectedRegistrationEndsForbidden() {
         val muse = MuseSocket { m, reg -> m.ack(reg, ok = false) }
         val server = museServer(muse)

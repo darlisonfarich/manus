@@ -44,6 +44,17 @@ private class FakeWorld {
     }
 
     fun runDue() = advance(0)
+
+    /**
+     * The phone asleep for [ms] with nothing holding the CPU: the link's clock (elapsedRealtime) moves on, but the
+     * scheduler's timers count only the time the CPU was awake, so every pending deadline moves out by the same [ms].
+     */
+    fun sleep(ms: Long) {
+        now += ms
+        val moved = queue.map { Task(it.at + ms, it.seq, it.run) }
+        queue.clear()
+        queue += moved
+    }
 }
 
 private class FakeStore(var state: PairingLoad) : PairingStore {
@@ -476,5 +487,83 @@ class LinkSupervisorTest {
         r.supervisor.start()
         r.world.runDue()
         assertEquals(1, r.launcher.launches.size)
+    }
+
+    // ---- o vigia (build 61): uma espera parada pelo sono profundo roda quando ele chega ----------------
+    @Test
+    fun aReconnectWaitStalledBySleepRunsWhenTheWatchdogComes() {
+        val r = rig()
+        r.start()
+        r.last().events.onRegistered(); r.world.runDue()
+        // 02:21: the session dropped and the 1 s reconnect was scheduled, then the phone slept with the timer stopped.
+        r.last().events.onEnded(LinkOutcome.CLOSED, 3_600_000); r.world.runDue()
+        assertEquals(1_000L, r.world.delays.last())
+        r.world.sleep(13 * 60_000L)
+        assertEquals(1, r.launcher.launches.size)
+        val late = ArrayList<Long>()
+        r.supervisor.nudge { late += it }
+        r.world.runDue()
+        assertEquals("reconnected at the watchdog, not when the owner touched the phone", 2, r.launcher.launches.size)
+        assertEquals(listOf(13 * 60_000L - 1_000L), late)
+        assertTrue(r.spy.logs.any { it.startsWith("watchdog: wait 779 s late") })
+        // The stalled timer firing later is a no-op: one reconnect, not two.
+        r.world.advance(5_000)
+        assertEquals(2, r.launcher.launches.size)
+    }
+
+    @Test
+    fun aWaitThatIsNotLateIsLeftToItsTimer() {
+        val r = rig()
+        r.start()
+        r.last().events.onEnded(LinkOutcome.CLOSED, 0); r.world.runDue()
+        assertEquals(2_000L, r.world.delays.last())
+        r.world.sleep(2_000 + LinkSupervisor.NUDGE_GRACE_MS - 1)
+        var nudged = false
+        r.supervisor.nudge { nudged = true }
+        r.world.runDue()
+        assertFalse(nudged)
+        assertEquals(1, r.launcher.launches.size)
+        r.world.advance(2_000)
+        assertEquals(2, r.launcher.launches.size)
+    }
+
+    @Test
+    fun theWatchdogLeavesALiveOrConnectingSessionAlone() {
+        val r = rig()
+        r.start()
+        r.world.sleep(10 * 60_000L) // connecting, nothing pending
+        r.supervisor.nudge(); r.world.runDue()
+        r.last().events.onRegistered(); r.world.runDue()
+        r.world.sleep(10 * 60_000L)
+        r.supervisor.nudge(); r.world.runDue()
+        assertEquals(1, r.launcher.launches.size)
+        assertFalse(r.last().stopped)
+        assertEquals(SupervisorState.REGISTERED, r.spy.last())
+    }
+
+    @Test
+    fun theWatchdogDoesNothingAfterAStop() {
+        val r = rig()
+        r.start()
+        r.last().events.onEnded(LinkOutcome.CLOSED, 0); r.world.runDue()
+        r.supervisor.stop(); r.world.runDue()
+        r.world.sleep(10 * 60_000L)
+        r.supervisor.nudge(); r.world.runDue()
+        r.world.advance(120_000)
+        assertEquals(1, r.launcher.launches.size)
+        assertEquals(SupervisorState.STOPPED, r.spy.last())
+    }
+
+    @Test
+    fun aLongWaitStalledBySleepIsAlsoRunLate() {
+        // The token retry (5 min) and the backoff waits go through the same path as the reconnect.
+        val r = rig()
+        r.api.defaultFetch = VmList(emptyList(), 200)
+        r.start()
+        assertEquals(SupervisorState.NO_VM, r.spy.last())
+        r.world.sleep(30 * 60_000L)
+        r.supervisor.nudge(); r.world.runDue()
+        assertEquals(2, r.api.fetches.size)
+        assertEquals(4_000L, r.world.delays.last())
     }
 }
