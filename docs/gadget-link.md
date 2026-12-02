@@ -251,3 +251,28 @@ Custo: o processador não entra em sono profundo enquanto o link estiver ligado 
 ### Opções do desenvolvedor na janela do agente
 
 Só essa página falha (`get_tree` e `get_screenshot` com `executor_error`, pelos três caminhos); as outras páginas das Configurações leem. Há dois caminhos que dão esse erro nas duas leituras, e o detalhe diz qual: `window_unreadable` (o gerenciador de janelas mostra a janela, a acessibilidade não devolve nada dela) ou, desde a build 61, `window_check_failed` (o veredito do gerenciador de janelas não saiu; antes era um `executor_error` sem detalhe). A hipótese principal é a primeira, por desenho do Android 14+: uma tela que usa `filterTouchesWhenObscured` (ou se marca `accessibilityDataSensitive`) só é lida e tocada por serviço declarado ferramenta de acessibilidade (`isAccessibilityTool`), justamente para malware não ligar a depuração USB. O app não se declara ferramenta de acessibilidade (ver "Bancos" acima). Para desligar "Mostrar toques" e "Localização do ponteiro" sem tocar na página, o dono decidiu pelo comando estreito `phone.touch_overlays` (no MCP direto, phone_touch_overlays): pelo ajudante, `settings put system show_touches|pointer_location 0|1`, depois `settings get` dos dois para responder o estado que o sistema tem. Sem argumentos, só lê. A tabela fixa (`TouchOverlays.KEYS`) tem só essas duas chaves; qualquer outra (a depuração USB e toda outra opção do desenvolvedor) ou valor que não seja booleano recusa a chamada inteira com `invalid_arguments` antes de qualquer comando chegar ao shell, e nenhum texto de quem chama vai para o shell. É uma escrita: interruptor "escrita" do link ligado; sem ajudante, `unavailable` com `helper_required`. Fora de lote (`phone.run_batch`) e sem token de aprovação. Log: `link: touch overlays show_touches=0,pointer_location=0 -> ok`. O dono não quis declarar o app ferramenta de acessibilidade, então a página continua fechada ao agente, por desenho.
+
+## Macro dentro do app — `phone.macro` (uma viagem por tarefa)
+
+Medido pelo dono: cada `phone.*` custa ~5–7 s de ida e volta, e "trocar a música por busca" levou 1:09 em 11 comandos. A regra é ≤10 s da mensagem ao efeito, então tarefa conhecida tem que caber em **uma** viagem. `phone.macro` recebe a sequência inteira e o app executa os passos localmente, sem voltar à VM entre eles.
+
+Diferença para o `phone.run_batch`: o lote executa passos com `ref`/coordenada já conhecidos; a macro **acha o alvo na tela por texto** a cada passo (lê, procura, toca), então serve quando o resultado muda de uma vez para outra (lista de busca).
+
+- Passos: `open_app{package,cold?,target?}`, `tap_text`/`tap_desc{text|any,match?,role?,index?,timeout_ms?}`, `type_text{text,field?,field_match?,enter?,timeout_ms?}`, `wait_text{text|any,match?,role?,timeout_ms?}`, `media{action: next|previous|play_pause}`, `key{key: back|home|enter}`, `wait_ms{ms ≤ 10000}`. `match`: `exact` (padrão), `contains` ou `prefix`, sem diferenciar maiúsculas; a primeira ocorrência é a mais alta da tela. `tap_desc` também casa pelo id de recurso legível. `{{nome}}` em qualquer texto vira `vars.nome`. Até 30 passos; campo desconhecido, op desconhecida ou variável faltando = `executor_error` `invalid_macro …` sem executar nada.
+- Espera: cada passo lê a tela de 200 em 200 ms até ela assentar (`screenChangedDuringRead` falso) e o alvo aparecer, com prazo por passo (padrão 5 s, máx. 20 s). `type_text` sem `field` digita no primeiro campo editável da árvore (por `ref`, sem coordenada); se nenhum aparece em 1,5 s, digita no campo com foco de entrada.
+- Travas: cada passo passa pelas **mesmas portas** dos comandos avulsos — a leitura passiva checada do `phone.get_tree` e a ação `phone.*` com `request_id` próprio (derivado do da macro: reenvio idêntico = mesmos ids no diário). Portão do despachante na entrada (é escrita), controle/escrita reconferidos pelo host a cada passo, guard de ações sem efeito, tela protegida, senha, frame preto e tela em uso pelo dono recusam o passo e **param a macro**. Toque que ficou velho (`stale_snapshot`) é relido e repetido dentro do prazo do passo.
+- Falha: código da taxonomia do passo que parou e `detail` = `failed_step=N op=<op> completed=K/T reason=<código>` (ex.: `reason=text_not_found`, `field_not_found`, `screen_unsettled`, `guard_warning`, `write_disabled`, `macro_budget`). `completed > 0` = os passos anteriores tiveram efeito: conferir a tela antes de repetir.
+- Sucesso: `completed`, `elapsed_ms`, `steps` (por passo: `ms`, e `tapped`/`found` com o texto do elemento), `tapped` + `tapped_row` (os textos da mesma linha do último toque — num resultado de busca, o título da faixa) e, com `report`, os textos que casaram numa leitura final (falta de relatório nunca vira falha: `report_missing`).
+- Prazo: `timeout_ms` 60 s no despachante; o motor encerra em 55 s (`macro_budget`) para devolver o progresso.
+
+Macro da música (aceite):
+
+```json
+{"request_id":"<uuid>","vars":{"query":"sex music"},"steps":[
+  {"op":"open_app","package":"app.morphe.android.apps.youtube.music"},
+  {"op":"tap_desc","text":"Pesquisar","timeout_ms":6000},
+  {"op":"type_text","text":"{{query}}","enter":true,"timeout_ms":5000},
+  {"op":"tap_text","any":["Música •","Song •"],"match":"prefix","timeout_ms":8000}]}
+```
+
+A confirmar no POCO: o texto exato do subtítulo das linhas de música no Morphe em pt-BR (`Música • Artista • 3:20` é o formato esperado; se vier diferente, só o `any` do passo 4 muda) e o tempo total da macro com o cronômetro do dono.
