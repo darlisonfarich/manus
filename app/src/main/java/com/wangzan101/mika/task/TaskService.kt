@@ -3,6 +3,8 @@ package com.wangzan101.mika.task
 import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.i18n.trPlural
 import android.app.ActivityManager
+import android.media.AudioAttributes
+import android.net.Uri
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -924,9 +926,17 @@ class TaskService : Service() {
         internal fun ensureChannels(context: Context) {
             val nm = context.getSystemService(NotificationManager::class.java)
             val names = mapOf(CHANNEL_PROGRESS to tr(R.string.channel_progress), CHANNEL_RESULT to tr(R.string.channel_result), CHANNEL_ATTENTION to tr(R.string.channel_attention))
-            // 旧的结果频道建成了较低级别,App 调不高;换新 id,旧的删掉免得设置里多一项
-            nm.deleteNotificationChannel(OLD_CHANNEL_RESULT)
-            CHANNEL_IMPORTANCE.forEach { (id, importance) -> nm.createNotificationChannel(NotificationChannel(id, names.getValue(id), importance)) }
+            // 频道建好后 App 改不了级别和声音:要改就换新 id,旧的删掉免得设置里多一项
+            OLD_CHANNELS.forEach(nm::deleteNotificationChannel)
+            val audio = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+            CHANNEL_IMPORTANCE.forEach { (id, importance) ->
+                nm.createNotificationChannel(NotificationChannel(id, names.getValue(id), importance).apply {
+                    CHANNEL_SOUND[id]?.let { setSound(Uri.parse("android.resource://${context.packageName}/raw/$it"), audio) }
+                })
+            }
         }
 
         internal fun openApp(context: Context, threadId: String? = null): PendingIntent = PendingIntent.getActivity(
@@ -1007,10 +1017,22 @@ class TaskService : Service() {
         /** 等用户回答确认最多这么久,到时按不同意(不在手机旁时任务不会一直挂着,也绝不自动同意)。 */
         const val CONFIRM_TIMEOUT_MS = 15 * 60_000L
         private const val KEY_REPLY = "reply"
-        const val CHANNEL_ATTENTION = "task_attention"
+        // Build 58: o som do sistema (no aparelho do dono, a bolha de mensagem) dava as confirmações e os resultados
+        // por uma mensagem qualquer. Os dois canais que tocam ganharam som próprio e, por isso, id novo.
+        const val CHANNEL_ATTENTION = "task_attention_v2"
         const val CHANNEL_PROGRESS = "task_progress"
-        const val CHANNEL_RESULT = "task_result_v2"
+        const val CHANNEL_RESULT = "task_result_v3"
         internal const val OLD_CHANNEL_RESULT = "task_result"
+        /** Canais de builds anteriores, apagados ao criar os atuais. */
+        internal val OLD_CHANNELS = listOf(OLD_CHANNEL_RESULT, "task_result_v2", "task_attention")
+        /**
+         * Som próprio (res/raw, sintetizado para o app) dos canais que tocam: resultado/arquivo pronto sobe três notas,
+         * "precisa de você" (confirmação, pergunta, assumir) desce duas. O canal de progresso fica sem som.
+         */
+        internal val CHANNEL_SOUND = mapOf(
+            CHANNEL_RESULT to "muse_done",
+            CHANNEL_ATTENTION to "muse_confirm",
+        )
         /** 各通知频道建立时的级别;「需要你」(接管、提问、确认)和结果要弹出,进度保持安静。用户之后调低的,App 改不回来。 */
         internal val CHANNEL_IMPORTANCE = mapOf(
             CHANNEL_PROGRESS to NotificationManager.IMPORTANCE_LOW,
