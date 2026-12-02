@@ -55,4 +55,4 @@ class LazyDisplay<T : Any>(
     }
 }
 
-typealias LazyAgentDisplay = LazyDisplay<AgentDisplay>
+typealias LazyAgentDisplay = LazyDisplay<AgentSurface>

@@ -283,9 +283,12 @@ class AndroidScreen(
         (captureVirtualPng() as? VirtualScreenshot.Png)?.bytes
 
     internal suspend fun captureVirtualPng(): VirtualScreenshot = withContext(Dispatchers.IO) {
+        val generation = ScreenAccessibility.windowGeneration()
+        // The phone's own screen is looked at on demand (build 58): the picture must be taken after this request,
+        // not be the last look from before an action. The agent's virtual display streams frames: no wait.
+        if (display.current?.awaitFrameSince(System.nanoTime(), FRESH_FRAME_WAIT_MS) == false) return@withContext VirtualScreenshot.Stale
         if (!frameServable()) return@withContext VirtualScreenshot.Stale
         if (frameBlack() == true) return@withContext VirtualScreenshot.Failed
-        val generation = ScreenAccessibility.windowGeneration()
         val before = read()
         val raw = display.current?.latestFrameBitmap() ?: return@withContext VirtualScreenshot.Failed
         try {
@@ -2338,6 +2341,12 @@ class AndroidScreen(
     }
 
     /**
+     * 屏上有不许截图的窗口(FLAG_SECURE),由系统亲口说的(build 58 起用户的主屏:安卓 14+ 截图返回专门的错误码)。
+     * Mika 自己的虚拟屏没有这个信号,照旧靠黑帧和助手看窗口标志。
+     */
+    override suspend fun isProtected(): Boolean = display.current?.secureWindow == true
+
+    /**
      * 拒绝时写进链路日志:输入法窗口在哪块屏上。`agent` = 在 Mika 的屏上,`main` = 在用户的主屏上(不可信的虚拟屏
      * 上点了输入框,系统一般把键盘放到主屏),`none` = 没有。只看窗口类型,不读内容。
      */
@@ -2392,6 +2401,8 @@ class AndroidScreen(
     }
 
     private companion object {
+        /** How long a screenshot of the phone's own screen waits for a look taken after the request (build 58). */
+        const val FRESH_FRAME_WAIT_MS = 1_500L
         const val TAG = "MikaScreen"
         /** 动作开始后多久之内主屏冒出来的任务算这个动作开出来的。 */
         const val SPILL_WINDOW_MS = 6_000L
