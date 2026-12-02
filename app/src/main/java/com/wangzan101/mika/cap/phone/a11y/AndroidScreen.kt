@@ -675,7 +675,8 @@ class AndroidScreen(
         // 网页编辑区要粘贴才收得到输入;密码框不经剪贴板
         // Without the helper's keys (a screen the app made gets no keyboard) a web field takes SET_TEXT only.
         val byKeys = entryByKeys()
-        var pasteUnavailable = web && (field.isPassword || !byKeys)
+        // The accessibility input method (Android 13+) types into a web field too, helper or not (see [imeCommit]).
+        var pasteUnavailable = web && (field.isPassword || (!byKeys && a11y.inputConnection() == null))
         var inputUncertain = false
         val placeholder = ScreenReader.placeholderOf(field)
         fun writeByInput(value: String): Boolean = when (val r = inputText(field, value)) {
@@ -906,8 +907,7 @@ class AndroidScreen(
      * 什么都没动。按键结果沿用 [AsciiTextKeys] 三态;只有正文按下确定没投递才是 NOT_SENT。
      * 标准粘贴动作存在时只调它一次,返回 false 也按不确定处理,不再补发 Ctrl+V。
      */
-    private fun pasteUnseen(text: String): Int? =
-        withClipboardText(text) {
+    private fun pasteUnseen(text: String): Int? = imeCommit(null, text) ?: withClipboardText(text) {
             when (ctrlKey(KeyEvent.KEYCODE_A)) {
                 AsciiTextKeys.NOT_SENT -> return@withClipboardText AsciiTextKeys.NOT_SENT
                 AsciiTextKeys.UNCONFIRMED -> return@withClipboardText AsciiTextKeys.UNCONFIRMED
@@ -1047,6 +1047,8 @@ class AndroidScreen(
     /** 和 [typeUnseen] 同样的前提;全选确认投递后才按删除,不确定时停止,不换路径重试。 */
     private suspend fun clearUnseen(atPoint: Boolean = false): ActionResult {
         val keyboardUp = imeBox() != null
+        // Without the helper's keys: select all and commit nothing through the accessibility input method (build 58).
+        if (imeCommit(null, "") == AsciiTextKeys.DISPATCHED) return UnseenField.cleared(verified { true }, keyboardUp, atPoint)
         when (ctrlKey(KeyEvent.KEYCODE_A)) {
             AsciiTextKeys.NOT_SENT -> return ActionResult.Failed(
                 INPUT_NOT_SENT, "The select-all key-down was not delivered; delete was not sent.",
@@ -2248,6 +2250,7 @@ class AndroidScreen(
      */
     private fun inputText(node: AccessibilityNodeInfo, text: String): Int? {
         node.refresh()
+        imeCommit(node, text)?.let { return it }
         val before = node.text?.toString().orEmpty()
         fun selectAll(): Boolean {
             if (before.isEmpty()) return true
@@ -2274,6 +2277,26 @@ class AndroidScreen(
             }
             AsciiTextKeys.DISPATCHED
         }
+    }
+
+    /**
+     * Build 58: without the helper's keys, text goes into the focused field through the accessibility service's own
+     * input method (Android 13+): select all, then commit, so the field ends with exactly [text] (empty clears it). No
+     * clipboard is touched and no helper is needed. Only into the field holding input focus on THIS screen — [target]
+     * itself when given — and never into a password field. The usual read-back decides whether it took. Null when the
+     * route is not available here; the caller then goes its old way.
+     */
+    private fun imeCommit(target: AccessibilityNodeInfo?, text: String): Int? {
+        if (entryByKeys()) return null
+        val connection = a11y.inputConnection() ?: return null
+        val focused = focusedInput() ?: return null
+        if (focused.isPassword) return null
+        if (target != null && focused != target && descendant(focused) { it == target } == null) return null
+        return runCatching {
+            connection.performContextMenuAction(android.R.id.selectAll)
+            connection.commitText(text, 1, null)
+            AsciiTextKeys.DISPATCHED
+        }.getOrDefault(AsciiTextKeys.UNCONFIRMED)
     }
 
     /** 持有全局剪贴板锁同步执行;设置后不论结果都尽量留底,只有确认恢复完成才清除持有标记和加密留底。 */

@@ -17,6 +17,7 @@ import android.util.Log
 import android.view.Display
 import android.view.KeyEvent
 import android.view.Surface
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.core.shell.DisplayLadder
@@ -309,6 +310,8 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
             KeyPath.AppGlobalBack -> globalBack(displayId)
             KeyPath.AppGlobalDpad -> globalDpad(displayId, keyCode)
             KeyPath.AppGlobalAction -> globalKeyAction(displayId, keyCode)
+            KeyPath.AppImeEnter -> imeEnter(displayId)
+            KeyPath.AppImeKey -> imeKey(displayId, keyCode)
             else -> {
                 Log.w(TAG, "key $keyCode needs the helper")
                 false
@@ -365,6 +368,39 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
             else -> return false
         }
         return runCatching { service.performGlobalAction(action) }.getOrDefault(false)
+    }
+
+    /**
+     * ENTER without the helper (build 58): the keyboard's action (search, send, go) on the field that holds input focus
+     * on [displayId], through ACTION_IME_ENTER. Only an editable focused field takes it; nothing else is pressed.
+     */
+    private fun imeEnter(displayId: Int): Boolean {
+        val service = a11y() ?: return false
+        val field = runCatching {
+            service.windowsOn(displayId).firstNotNullOfOrNull { it.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+        }.getOrNull() ?: return false
+        if (!field.isEditable) return false
+        return runCatching { field.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id) }.getOrDefault(false)
+    }
+
+    /**
+     * An editing key without the helper (build 58, Android 13+): sent through the accessibility service's own input
+     * method, only while an editable, non-password field holds input focus on [displayId] (the connection goes to
+     * whatever field is focused, so the check keeps the key on this screen).
+     */
+    private fun imeKey(displayId: Int, keyCode: Int): Boolean {
+        val service = a11y() ?: return false
+        val field = runCatching {
+            service.windowsOn(displayId).firstNotNullOfOrNull { it.root?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) }
+        }.getOrNull() ?: return false
+        if (!field.isEditable || field.isPassword) return false
+        val connection = service.inputConnection() ?: return false
+        val now = SystemClock.uptimeMillis()
+        return runCatching {
+            connection.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, keyCode, 0))
+            connection.sendKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, keyCode, 0))
+            true
+        }.getOrDefault(false)
     }
 
     /** Android global navigation actions are allowed only when this agent display alone owns focus. */
