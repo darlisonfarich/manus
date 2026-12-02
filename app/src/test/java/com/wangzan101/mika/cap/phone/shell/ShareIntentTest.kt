@@ -8,7 +8,7 @@ class ShareIntentTest {
 
     @Test fun singleShareScreenIsNamedDirectly() {
         assertEquals(
-            listOf("am", "start", "--display", "7", "-a", "android.intent.action.SEND", "-t", "text/plain",
+            listOf("am", "start", "--display", "7", "--activity-exclude-from-recents", "-a", "android.intent.action.SEND", "-t", "text/plain",
                 "--es", "android.intent.extra.TEXT", text, "-n", "com.example.chat/.ShareActivity"),
             ShareIntent.amArgs(7, "com.example.chat", text, "com.example.chat/.ShareActivity"),
         )

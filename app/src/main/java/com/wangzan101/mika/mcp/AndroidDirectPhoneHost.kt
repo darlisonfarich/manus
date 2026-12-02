@@ -769,14 +769,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         point.takeIf { it.x > 0 && it.y > 0 }?.let { it.x to it.y }
     }.getOrNull() ?: (fallbackWidth to fallbackHeight)
 
-    private suspend fun create(owner: String, now: Long, link: GadgetPhoneLease? = null): Session {
+    private suspend fun create(owner: String, now: Long, link: GadgetPhoneLease? = null, main: Boolean = false): Session {
         val services = PhoneServices.of(context)
-        // Build 58: the Muse's hands (a Gadget Link session) are the accessibility service on the phone's own screen:
-        // no helper, no cable, no debugging, and no virtual screen for other apps (banks among them) to see. Android
-        // reserves opening another app on a screen of ours for the shell (InAppShell.launch); on the phone's own
-        // screen the accessibility service opens, reads, taps and types by itself. MCP bridge sessions keep the
-        // agent's own screen.
-        val main = link != null
+        // Build 60: the agent works on its own virtual screens, invisible to the owner; the phone's own screen ([main],
+        // the build-59 mode: accessibility only, no helper) is used only for a call that names it (target=main).
+        // Android reserves opening another app on a screen of ours for the shell, so on the agent's screens the helper
+        // opens the apps (InAppShell.launch); the accessibility service reads, taps and types.
         // Holding the shared connection keeps asking the watchdog for the optional helper; nothing waits on it.
         // The phone's-own-screen hands never ask for it.
         if (!main) services.sharedShell.acquire()

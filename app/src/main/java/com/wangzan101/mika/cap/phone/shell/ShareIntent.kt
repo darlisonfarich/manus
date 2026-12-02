@@ -14,6 +14,6 @@ object ShareIntent {
      * 它的短名,直接指定;有几个时只限定包,由系统问用哪一个。
      */
     fun amArgs(displayId: Int, packageName: String, text: String, component: String?): List<String> =
-        listOf("am", "start", "--display", "$displayId", "-a", Intent.ACTION_SEND, "-t", TYPE, "--es", Intent.EXTRA_TEXT, text) +
+        listOf("am", "start", "--display", "$displayId", ShellService.AM_EXCLUDE_FROM_RECENTS, "-a", Intent.ACTION_SEND, "-t", TYPE, "--es", Intent.EXTRA_TEXT, text) +
             (component?.let { listOf("-n", it) } ?: listOf("-p", packageName))
 }
