@@ -35,11 +35,16 @@ object HelperWarmup {
         debuggingReachable: Boolean?,
         wifiConnected: Boolean,
         sinceLastAskMs: Long?,
+        /**
+         * The local adb tcp port (127.0.0.1) is the way back: no pairing, so asking never reaches the wireless path or
+         * its debugging switch. No Wi-Fi, no switch; a closed port costs one loopback connect.
+         */
+        localPort: Boolean = false,
     ): Decision {
         if (helperUp) return Decision.Idle("helper_up")
         val throttled = sinceLastAskMs != null && sinceLastAskMs in 0 until MIN_GAP_MS
-        // Root starts the helper without Wi-Fi and without the debugging switch.
-        if (rootReady) return if (throttled) Decision.Idle("asked_recently") else Decision.Ask
+        // Root starts the helper without Wi-Fi and without the debugging switch; so does the local adb tcp port.
+        if (rootReady || localPort) return if (throttled) Decision.Idle("asked_recently") else Decision.Ask
         if (!paired) return Decision.Dormant("not_paired")
         if (developerOptions == false) return Decision.Dormant("developer_options_off")
         if (!wifiConnected) return Decision.Dormant("wifi_off")

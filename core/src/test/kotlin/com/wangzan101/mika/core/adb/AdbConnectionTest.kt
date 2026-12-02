@@ -27,12 +27,16 @@ class FakeAdbd(
     private val authorized: List<AdbIdentity>,
     private val mode: Mode = Mode.TLS,
     private val maxData: Int = 4096,
+    /** LEGACY_AUTH: the person taps "Allow" when a key is offered (otherwise the dialog is never answered). */
+    private val approveOfferedKeys: Boolean = false,
 ) : AutoCloseable {
     enum class Mode { TLS, PLAIN, LEGACY_AUTH }
 
     private val server = ServerSocket(0, 4, InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1)))
     val port: Int get() = server.localPort
     val received = CopyOnWriteArrayList<AdbMessage>()
+    /** LEGACY_AUTH: public keys the client offered (the "Allow USB debugging?" dialog). */
+    val offeredKeys = CopyOnWriteArrayList<String>()
     @Volatile var error: Throwable? = null
     @Volatile private var current: Socket? = null
     private val sessionsEnded = LinkedBlockingQueue<Unit>()
@@ -65,7 +69,7 @@ class FakeAdbd(
         val cnxn = readMsg(input) ?: return
         check(cnxn.command == AdbMessage.CNXN && cnxn.arg0 == AdbMessage.VERSION && cnxn.data.toString(Charsets.US_ASCII) == "host::\u0000")
         when (mode) {
-            Mode.LEGACY_AUTH -> { out.write(AdbMessage(AdbMessage.AUTH, 1, 0, ByteArray(20)).encode()); out.flush(); input.read(); return }
+            Mode.LEGACY_AUTH -> if (!legacyAuth(input, out)) return
             Mode.PLAIN -> Unit
             Mode.TLS -> {
                 out.write(AdbMessage(AdbMessage.STLS, AdbMessage.STLS_VERSION, 0).encode()); out.flush()
@@ -119,6 +123,35 @@ class FakeAdbd(
                     if (st.service == "cat") { st.pending += m.data; pump(st) }
                 }
                 AdbMessage.CLSE -> streams.remove(m.arg1)?.let { send(AdbMessage(AdbMessage.CLSE, it.local, it.remote)) }
+            }
+        }
+    }
+
+    /**
+     * adbd's RSA auth (the `adb tcpip` port): AUTH(TOKEN) → client signs → a known key gets CNXN, an unknown one a new
+     * TOKEN; an offered public key gets CNXN only if the person approves. Returns false when the session ends unauthorized.
+     */
+    private fun legacyAuth(input: DataInputStream, out: OutputStream): Boolean {
+        var token = ByteArray(0)
+        fun sendToken() {
+            token = ByteArray(AdbLegacyAuth.TOKEN_SIZE).also { java.security.SecureRandom().nextBytes(it) }
+            out.write(AdbMessage(AdbMessage.AUTH, AdbLegacyAuth.TOKEN, 0, token).encode())
+            out.flush()
+        }
+        sendToken()
+        while (true) {
+            val m = readMsg(input) ?: return false
+            check(m.command == AdbMessage.AUTH) { "expected AUTH, got $m" }
+            when (m.arg0) {
+                AdbLegacyAuth.SIGNATURE ->
+                    if (authorized.any { AdbLegacyAuth.verify(it.publicKey, token, m.data) }) return true else sendToken()
+                AdbLegacyAuth.RSAPUBLICKEY -> {
+                    offeredKeys += m.data.toString(Charsets.UTF_8).trimEnd('\u0000')
+                    if (approveOfferedKeys) return true
+                    input.read() // the dialog is never answered: wait for the client to give up
+                    return false
+                }
+                else -> error("unexpected AUTH type ${m.arg0}")
             }
         }
     }
@@ -220,12 +253,57 @@ class AdbConnectionTest {
         }
     }
 
+    /** The `adb tcpip` port: a key the device already trusts signs the token and connects, no dialog. */
     @Test
-    fun legacyAuthPortIsUnauthorized() {
+    fun legacyAuthSignsWithAKnownKey() {
         FakeAdbd(listOf(TestTls.client), FakeAdbd.Mode.LEGACY_AUTH).use { d ->
+            AdbConnection.open("127.0.0.1", d.port, tls).use { c -> assertEquals("l\n", c.exec("echo l").readText()) }
+            d.awaitSessionEnd()
+            assertNull(d.error)
+            val auths = d.received.filter { it.command == AdbMessage.AUTH }
+            assertEquals(listOf(AdbLegacyAuth.SIGNATURE), auths.map { it.arg0 })
+            assertTrue(d.offeredKeys.isEmpty())
+        }
+    }
+
+    /** Unknown key and no permission to ask: unauthorized, and the device never shows a dialog. */
+    @Test
+    fun legacyAuthUnknownKeyIsUnauthorizedWithoutOfferingIt() {
+        FakeAdbd(emptyList(), FakeAdbd.Mode.LEGACY_AUTH).use { d ->
             val e = assertThrows(AdbConnectionException::class.java) { AdbConnection.open("127.0.0.1", d.port, tls) }
             assertEquals(AdbConnectionException.Reason.UNAUTHORIZED, e.reason)
+            d.awaitSessionEnd()
+            assertTrue(d.offeredKeys.isEmpty())
         }
+    }
+
+    /** Unknown key, allowed to ask: offers our public key and connects once the person taps Allow. */
+    @Test
+    fun legacyAuthOffersTheKeyAndConnectsWhenApproved() {
+        FakeAdbd(emptyList(), FakeAdbd.Mode.LEGACY_AUTH, approveOfferedKeys = true).use { d ->
+            AdbConnection.open("127.0.0.1", d.port, tls, offerKeyMs = 5_000).use { c -> assertEquals("ok\n", c.exec("echo ok").readText()) }
+            assertEquals(listOf(TestTls.client.adbPublicKey), d.offeredKeys.toList())
+        }
+    }
+
+    /** Nobody answers the dialog in time: unauthorized, not a hang. */
+    @Test
+    fun legacyAuthOfferedKeyNotApprovedIsUnauthorized() {
+        FakeAdbd(emptyList(), FakeAdbd.Mode.LEGACY_AUTH).use { d ->
+            val e = assertThrows(AdbConnectionException::class.java) { AdbConnection.open("127.0.0.1", d.port, tls, offerKeyMs = 300) }
+            assertEquals(AdbConnectionException.Reason.UNAUTHORIZED, e.reason)
+            assertEquals(1, d.offeredKeys.size)
+        }
+    }
+
+    @Test
+    fun legacySignatureIsPkcs1Sha1OverTheToken() {
+        val token = ByteArray(AdbLegacyAuth.TOKEN_SIZE) { it.toByte() }
+        val sig = AdbLegacyAuth.sign(TestTls.client.keyPair.private, token)
+        assertEquals(256, sig.size)
+        assertTrue(AdbLegacyAuth.verify(TestTls.client.publicKey, token, sig))
+        assertEquals(false, AdbLegacyAuth.verify(TestTls.device.publicKey, token, sig))
+        assertThrows(IllegalArgumentException::class.java) { AdbLegacyAuth.sign(TestTls.client.keyPair.private, ByteArray(19)) }
     }
 
     @Test

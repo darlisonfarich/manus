@@ -198,8 +198,13 @@ class AdbConnection private constructor(
         private val EOF = ByteArray(0)
         private val HOST_BANNER = "host::\u0000".toByteArray(Charsets.US_ASCII)
 
-        /** 连上本机 [host]:[port] 的 adbd。校验结果同时就是实际连接地址,不再解析原 host。 */
-        fun open(host: String, port: Int, tls: AdbTls, timeoutMs: Int = 10_000): AdbConnection {
+        /**
+         * 连上本机 [host]:[port] 的 adbd。校验结果同时就是实际连接地址,不再解析原 host。
+         * A port that asks for RSA auth (`adb tcpip`) gets a signature with the same key; when the device does not know
+         * the key, [offerKeyMs] > 0 offers it (the phone shows "Allow debugging?") and waits that long for the answer,
+         * 0 fails at once with UNAUTHORIZED so no dialog appears behind the person's back.
+         */
+        fun open(host: String, port: Int, tls: AdbTls, timeoutMs: Int = 10_000, offerKeyMs: Int = 0): AdbConnection {
             val target = AdbHosts.ownSocketAddress(host, port) ?: throw AdbConnectionException(
                 AdbConnectionException.Reason.NOT_LOCAL,
                 "refusing to connect to $host: adb is only reachable on this device",
@@ -214,21 +219,22 @@ class AdbConnection private constructor(
                 throw AdbConnectionException(AdbConnectionException.Reason.CONNECT_FAILED, "cannot connect to $host:$port", e)
             }
             try {
-                return handshake(plain, target, tls, timeoutMs)
+                return handshake(plain, target, tls, timeoutMs, offerKeyMs)
             } catch (e: Throwable) {
                 runCatching { plain.close() }
                 throw e
             }
         }
 
-        private fun handshake(plain: Socket, target: InetSocketAddress, tls: AdbTls, timeoutMs: Int): AdbConnection {
+        private fun handshake(plain: Socket, target: InetSocketAddress, tls: AdbTls, timeoutMs: Int, offerKeyMs: Int): AdbConnection {
             val out = plain.getOutputStream()
             out.write(AdbMessage(AdbMessage.CNXN, AdbMessage.VERSION, AdbMessage.MAX_PAYLOAD, HOST_BANNER).encode())
             out.flush()
-            val first = AdbMessage.read(DataInputStream(plain.getInputStream()))
+            val plainIn = DataInputStream(plain.getInputStream())
+            val first = AdbMessage.read(plainIn)
                 ?: throw AdbConnectionException(AdbConnectionException.Reason.PROTOCOL, "device closed the connection")
             return when (first.command) {
-                AdbMessage.CNXN -> finish(plain, DataInputStream(plain.getInputStream()), out, first, timeoutMs)
+                AdbMessage.CNXN -> finish(plain, plainIn, out, first, timeoutMs)
                 AdbMessage.STLS -> {
                     out.write(AdbMessage(AdbMessage.STLS, AdbMessage.STLS_VERSION, 0).encode())
                     out.flush()
@@ -251,9 +257,39 @@ class AdbConnection private constructor(
                     if (cnxn.command != AdbMessage.CNXN) throw AdbConnectionException(AdbConnectionException.Reason.PROTOCOL, "expected CNXN, got $cnxn")
                     finish(ssl, input, ssl.outputStream, cnxn, timeoutMs)
                 }
-                AdbMessage.AUTH -> throw AdbConnectionException(AdbConnectionException.Reason.UNAUTHORIZED, "device asks for legacy RSA auth (not a wireless-debugging port?)")
+                AdbMessage.AUTH -> legacyAuth(plain, plainIn, out, first, tls.identity, timeoutMs, offerKeyMs)
                 else -> throw AdbConnectionException(AdbConnectionException.Reason.PROTOCOL, "unexpected $first")
             }
+        }
+
+        /** RSA auth (see [AdbLegacyAuth]): sign the token; unknown key → offer it only if [offerKeyMs] > 0. */
+        private fun legacyAuth(
+            plain: Socket, input: DataInputStream, out: OutputStream, token: AdbMessage,
+            identity: AdbIdentity, timeoutMs: Int, offerKeyMs: Int,
+        ): AdbConnection {
+            fun unauthorized(why: String, cause: Throwable? = null) = AdbConnectionException(AdbConnectionException.Reason.UNAUTHORIZED, why, cause)
+            if (token.arg0 != AdbLegacyAuth.TOKEN || token.data.size != AdbLegacyAuth.TOKEN_SIZE) {
+                throw AdbConnectionException(AdbConnectionException.Reason.PROTOCOL, "unexpected auth request $token")
+            }
+            out.write(AdbMessage(AdbMessage.AUTH, AdbLegacyAuth.SIGNATURE, 0, AdbLegacyAuth.sign(identity.keyPair.private, token.data)).encode())
+            out.flush()
+            val reply = AdbMessage.read(input) ?: throw unauthorized("device closed the connection after our signature")
+            when {
+                reply.command == AdbMessage.CNXN -> return finish(plain, input, out, reply, timeoutMs)
+                reply.command == AdbMessage.AUTH && reply.arg0 == AdbLegacyAuth.TOKEN -> Unit
+                else -> throw AdbConnectionException(AdbConnectionException.Reason.PROTOCOL, "expected CNXN or AUTH, got $reply")
+            }
+            if (offerKeyMs <= 0) throw unauthorized("device does not trust this key on the adb tcp port (not offered)")
+            out.write(AdbMessage(AdbMessage.AUTH, AdbLegacyAuth.RSAPUBLICKEY, 0, (identity.adbPublicKey + "\u0000").toByteArray(Charsets.UTF_8)).encode())
+            out.flush()
+            plain.soTimeout = offerKeyMs
+            val cnxn = try {
+                AdbMessage.read(input)
+            } catch (e: java.net.SocketTimeoutException) {
+                throw unauthorized("key offered, not approved on the phone within $offerKeyMs ms", e)
+            } ?: throw unauthorized("key offered, the phone refused it")
+            if (cnxn.command != AdbMessage.CNXN) throw AdbConnectionException(AdbConnectionException.Reason.PROTOCOL, "expected CNXN, got $cnxn")
+            return finish(plain, input, out, cnxn, timeoutMs)
         }
 
         private fun finish(socket: Socket, input: DataInputStream, out: OutputStream, cnxn: AdbMessage, timeoutMs: Int): AdbConnection {
