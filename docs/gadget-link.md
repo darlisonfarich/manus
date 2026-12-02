@@ -199,3 +199,14 @@ Quatro defeitos provados ao vivo no POCO X8 Pro em 2026-11-21, pelo Gadget Link,
 2. `phone.open_app` com `target: "main"` para o WhatsApp: o dono confirma na tela dele. Sem `target`, a abertura continua na virtual. Com o app parado, `local_gate_denied` com `app_stopped`. Com o WhatsApp aberto na virtual, `app_open_on_virtual_display`.
 3. Com vídeo tocando no Morphe (mini player ativo): `phone.get_tree` e `phone.media` (pausar) 3 vezes cada, sem repetição do chamador; se algum devolver `stale_snapshot`, conferir `stale_retry` na auditoria.
 4. Opções do desenvolvedor: `phone.get_tree`. Se vier `window_unreadable`, copiar a linha `window_unreadable` do log/auditoria para o PR: é a evidência que falta para fechar a causa.
+
+## Pareamento que não morre (build 58)
+
+O estado do link (identidade `homelink-xxxxxx`, `pairing.json` com os tokens do aparelho, `sdk_token`) mora no diretório privado do app e some ao desinstalar. Duas camadas o trazem de volta, sem colar o token nem parear de novo:
+
+- **Manter dados ao desinstalar** (`android:hasFragileUserData`): o desinstalador do sistema pergunta se mantém os dados; mantidos, a reinstalação com a mesma assinatura volta exatamente como estava. Não vale para `adb uninstall` sem `-k`.
+- **Cópia de resgate na Block Store** (Google Play services, só no aparelho, sem nuvem): regravada a cada mudança do estado do link, inclusive a cada giro do refresh token (`GadgetState.onChange` → `PairingRescue.mirror`), apagada quando o estado é apagado. Na primeira abertura depois de reinstalar, antes de qualquer identidade nova, a cópia volta (`PairingRescue.onAppStart`, `GadgetStateSnapshot.restore`) e o link religa sozinho como depois de um boot. Nunca restaura por cima de estado local. Sem Google Play services, ou sem resposta em 5 s, nada é apagado e a próxima abertura tenta de novo.
+
+Log do link: `link: rescue restored|no_copy|local_state|invalid|unavailable` (a tentativa de trazer de volta) e `link: rescue copy stored|cleared|too_big|unavailable` (o espelho, só quando o resultado muda).
+
+Por que não as outras rotas: o porte do SDK não tem endpoint de "claim" (só `/fetch_vms` e `/device_token/refresh`), então re-claim sem o refresh token não existe aqui; o Auto Backup é periódico e voltaria com um refresh token já girado (401); um arquivo em armazenamento compartilhado exige escolher o arquivo de novo depois de reinstalar.

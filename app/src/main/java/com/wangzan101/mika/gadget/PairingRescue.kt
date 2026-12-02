@@ -1,0 +1,162 @@
+package com.wangzan101.mika.gadget
+
+import android.content.Context
+import android.os.Handler
+import android.os.Looper
+import com.darlisonfarich.gadgetlink.GadgetState
+import com.darlisonfarich.gadgetlink.GadgetStateSnapshot
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
+
+/**
+ * Onde a cópia de resgate do link mora: um lugar que sobrevive a desinstalar o app. No app é a Block Store
+ * ([BlockStoreVault]); nos testes, um falso. [read] e as escritas podem lançar (sem Google Play services, sem resposta
+ * no prazo): quem chama trata como "indisponível", nunca como "não há cópia".
+ */
+internal interface RescueVault {
+    val maxBytes: Int
+    fun read(timeoutMs: Long): ByteArray?
+    fun write(bytes: ByteArray)
+    fun clear()
+}
+
+/**
+ * O pareamento que não morre (build 58). A cada mudança do estado do link ([GadgetState] onChange) a cópia é regravada
+ * ([mirror]); numa instalação limpa, antes de o link criar uma identidade nova, a cópia é trazida de volta
+ * ([restoreThen]) e o link religa sozinho na primeira abertura do app ([onAppStart]).
+ *
+ * Tudo fica na linha `link: rescue …` do log do link, em vocabulário fixo, sem token nem conteúdo.
+ */
+internal object PairingRescue {
+    /** O resultado de uma tentativa de trazer a cópia de volta, em uma palavra para o log. */
+    enum class Outcome(val word: String) {
+        RESTORED("restored"), NO_COPY("no_copy"), LOCAL_STATE("local_state"), INVALID("invalid"), UNAVAILABLE("unavailable"),
+    }
+
+    const val READ_TIMEOUT_MS = 5_000L
+
+    /** Puro: traz a cópia de [vault] para [state] numa instalação limpa. */
+    fun restore(state: GadgetState, vault: RescueVault, timeoutMs: Long = READ_TIMEOUT_MS): Outcome {
+        if (!GadgetStateSnapshot.isFresh(state)) return Outcome.LOCAL_STATE
+        val bytes = try {
+            vault.read(timeoutMs)
+        } catch (_: Exception) {
+            return Outcome.UNAVAILABLE
+        } ?: return Outcome.NO_COPY
+        return when (GadgetStateSnapshot.restore(state, bytes)) {
+            GadgetStateSnapshot.Restore.Restored -> Outcome.RESTORED
+            GadgetStateSnapshot.Restore.LocalStateExists -> Outcome.LOCAL_STATE
+            is GadgetStateSnapshot.Restore.Invalid -> Outcome.INVALID
+        }
+    }
+
+    /**
+     * Puro: regrava a cópia com o estado atual. Nada local → a cópia é apagada (o dono apagou o link: reinstalar não
+     * pode trazê-lo de volta). Estado que não cabe nem enxuto → a cópia anterior fica e o log diz `too_big`.
+     */
+    fun mirrorOnce(state: GadgetState, vault: RescueVault): String = try {
+        if (GadgetStateSnapshot.isFresh(state)) {
+            vault.clear()
+            "cleared"
+        } else {
+            val bytes = GadgetStateSnapshot.capture(state, vault.maxBytes)
+            if (bytes == null) "too_big" else {
+                vault.write(bytes)
+                "stored"
+            }
+        }
+    } catch (e: Exception) {
+        "unavailable"
+    }
+
+    // -- No app ----------------------------------------------------------------------------------------
+    //
+    // Ordem que protege a cópia: enquanto a cópia não teve a chance de voltar nesta execução, o espelho NÃO grava
+    // (uma identidade nova criada por engano apagaria a cópia boa). "Teve a chance" = havia estado local na abertura,
+    // ou uma tentativa de restaurar terminou com resposta do cofre. Cofre que não respondeu (sem Google Play services,
+    // prazo estourado) não conta: a próxima abertura tenta de novo e nada é apagado.
+
+    @Volatile internal var vaultFactory: (Context) -> RescueVault = { BlockStoreVault(it) }
+
+    private val worker = Executors.newSingleThreadExecutor { Thread(it, "gadget-rescue").apply { isDaemon = true } }
+    private val main by lazy { Handler(Looper.getMainLooper()) }
+    private val mirrorQueued = AtomicBoolean(false)
+    private val lock = Any()
+    private var settled = false
+    private var running = false
+    private val waiting = mutableListOf<() -> Unit>()
+    @Volatile private var lastMirror: String? = null
+
+    private fun state(context: Context) = GadgetState(GadgetLink.stateDir(context))
+
+    /** O link precisa esperar [restoreThen] antes de criar uma identidade (instalação limpa, cópia ainda não buscada). */
+    fun pending(context: Context): Boolean = synchronized(lock) {
+        running || (!settled && GadgetStateSnapshot.isFresh(state(context)))
+    }
+
+    /**
+     * Fora da thread principal: traz a cópia (espera limitada), grava no log e então roda [then] na thread principal
+     * com o resultado. Quem chama enquanto uma tentativa corre espera a mesma (recebe null); sem nada pendente, [then]
+     * roda logo com null.
+     */
+    fun restoreThen(context: Context, then: (Outcome?) -> Unit) {
+        val app = context.applicationContext
+        synchronized(lock) {
+            if (running) { waiting += { then(null) }; return }
+            if (settled || !GadgetStateSnapshot.isFresh(state(app))) {
+                settled = true
+                main.post { then(null) }
+                return
+            }
+            running = true
+        }
+        worker.execute {
+            val outcome = runCatching { restore(state(app), vaultFactory(app)) }.getOrDefault(Outcome.UNAVAILABLE)
+            runCatching { GadgetLink.log("link: rescue ${outcome.word}") }
+            val queued = synchronized(lock) {
+                running = false
+                if (outcome != Outcome.UNAVAILABLE) settled = true
+                waiting.toList().also { waiting.clear() }
+            }
+            main.post {
+                runCatching { then(outcome) }
+                queued.forEach { runCatching(it) }
+            }
+            // A cópia teve sua chance: daqui em diante ela acompanha o estado local.
+            if (outcome != Outcome.UNAVAILABLE) mirror(app)
+        }
+    }
+
+    /**
+     * Primeira abertura depois de reinstalar (ou de apagar os dados): o Android não manda boot nem "atualizado" para um
+     * app recém-instalado, então é aqui que a cópia volta e o link religa sozinho, como depois de um boot. Chamar no
+     * começo do Application.onCreate, antes de qualquer coisa tocar no estado do link.
+     */
+    fun onAppStart(context: Context) {
+        val app = context.applicationContext
+        val fresh = GadgetStateSnapshot.isFresh(state(app))
+        if (!fresh) {
+            synchronized(lock) { settled = true }
+            return
+        }
+        restoreThen(app) { outcome ->
+            if (outcome == Outcome.RESTORED) GadgetLink.resumeLinkAfterBoot(app, "reinstall")
+        }
+    }
+
+    /** Depois de cada mudança do estado do link: regrava a cópia (a última vence), sem segurar quem gravou. */
+    fun mirror(context: Context) {
+        if (!synchronized(lock) { settled && !running }) return
+        val app = context.applicationContext
+        if (!mirrorQueued.compareAndSet(false, true)) return
+        worker.execute {
+            mirrorQueued.set(false)
+            val word = runCatching { mirrorOnce(state(app), vaultFactory(app)) }.getOrDefault("unavailable")
+            // Só as mudanças de resultado vão para o log: o giro do token não enche a lista de eventos.
+            if (word != lastMirror) {
+                lastMirror = word
+                runCatching { GadgetLink.log("link: rescue copy $word") }
+            }
+        }
+    }
+}

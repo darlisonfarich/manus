@@ -367,6 +367,9 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
 
     override fun onCreate() {
         super.onCreate()
+        // Build 58: reinstalado (ou dados apagados)? Antes de qualquer coisa tocar no estado do link, traz de volta a
+        // cópia de resgate do pareamento e religa o link sozinho (o Android não manda boot para um app recém-instalado).
+        runCatching { com.wangzan101.mika.gadget.PairingRescue.onAppStart(this) }
         // 上次进程在复制或绑定分享草稿途中退出时留下的临时文件;目录至多保留一份有效草稿。
         runCatching { sharedDrafts.cleanup() }
         // gadget-link:上次配对窗口没正常关(进程被杀)时,把蓝牙名改回用户原来的

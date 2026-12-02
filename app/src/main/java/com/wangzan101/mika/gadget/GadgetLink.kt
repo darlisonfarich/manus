@@ -58,7 +58,11 @@ object GadgetLink {
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.ROOT)
 
     fun stateDir(context: Context) = File(context.applicationContext.filesDir, "gadgetlink/state")
-    fun state(context: Context) = GadgetState(stateDir(context))
+    /** O estado do link; cada gravação ou remoção regrava a cópia de resgate do pareamento ([PairingRescue.mirror]). */
+    fun state(context: Context): GadgetState {
+        val app = context.applicationContext
+        return GadgetState(stateDir(app)) { PairingRescue.mirror(app) }
+    }
 
     /** Android 12+: anunciar e servir GATT são runtime ("Dispositivos próximos"). SCAN não é usado. */
     fun requiredPermissions(): Array<String> =

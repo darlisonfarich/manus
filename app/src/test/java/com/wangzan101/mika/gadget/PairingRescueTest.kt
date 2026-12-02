@@ -1,0 +1,83 @@
+package com.wangzan101.mika.gadget
+
+import com.darlisonfarich.gadgetlink.GadgetState
+import com.darlisonfarich.gadgetlink.GadgetStateSnapshot
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+
+class PairingRescueTest {
+    @get:Rule val tmp = TemporaryFolder()
+
+    private class FakeVault(var stored: ByteArray? = null, override val maxBytes: Int = 4096, var failing: Boolean = false) : RescueVault {
+        var reads = 0
+        var writes = 0
+        override fun read(timeoutMs: Long): ByteArray? { reads++; if (failing) error("no play services"); return stored }
+        override fun write(bytes: ByteArray) { if (failing) error("no play services"); writes++; stored = bytes }
+        override fun clear() { if (failing) error("no play services"); writes++; stored = null }
+    }
+
+    private val token = "mgst_" + "A".repeat(42) + "A"
+
+    private fun paired() = GadgetState(tmp.newFolder()).apply {
+        saveJson(GadgetState.IDENTITY_FILE, buildJsonObject { put("mac", "02:a4:35:c4:a4:35") })
+        saveSdkToken(token)
+        saveJson(GadgetState.PAIRING_FILE, buildJsonObject {
+            put("access_token", "access-1"); put("refresh_token", "hatch_refresh:r1"); put("access_token_saved_at", 1L)
+        })
+    }
+
+    @Test fun reinstallBringsTheSameGadgetBack() {
+        val vault = FakeVault()
+        assertEquals("stored", PairingRescue.mirrorOnce(paired(), vault))
+        val fresh = GadgetState(tmp.newFolder())
+        assertEquals(PairingRescue.Outcome.RESTORED, PairingRescue.restore(fresh, vault))
+        assertEquals("02:a4:35:c4:a4:35", fresh.loadOrCreateIdentity().mac)
+        assertEquals(token, fresh.sdkToken())
+    }
+
+    @Test fun localStateIsNotEvenAskedAbout() {
+        val vault = FakeVault(stored = "anything".toByteArray())
+        assertEquals(PairingRescue.Outcome.LOCAL_STATE, PairingRescue.restore(paired(), vault))
+        assertEquals(0, vault.reads)
+    }
+
+    @Test fun noCopyAndBrokenCopyAndNoVaultAreNamedApart() {
+        assertEquals(PairingRescue.Outcome.NO_COPY, PairingRescue.restore(GadgetState(tmp.newFolder()), FakeVault()))
+        assertEquals(PairingRescue.Outcome.INVALID,
+            PairingRescue.restore(GadgetState(tmp.newFolder()), FakeVault(stored = "{\"v\":9}".toByteArray())))
+        val fresh = GadgetState(tmp.newFolder())
+        assertEquals(PairingRescue.Outcome.UNAVAILABLE, PairingRescue.restore(fresh, FakeVault(failing = true)))
+        assertTrue(GadgetStateSnapshot.isFresh(fresh))
+    }
+
+    @Test fun theCopyFollowsTheLocalStateIncludingItsRemoval() {
+        val vault = FakeVault()
+        val state = paired()
+        PairingRescue.mirrorOnce(state, vault)
+        // Token rotated: the copy must carry the new refresh token, not the old one.
+        state.saveJson(GadgetState.PAIRING_FILE, buildJsonObject {
+            put("access_token", "access-2"); put("refresh_token", "hatch_refresh:r2"); put("access_token_saved_at", 2L)
+        })
+        PairingRescue.mirrorOnce(state, vault)
+        assertArrayEquals(GadgetStateSnapshot.capture(state), vault.stored)
+        // Everything removed on purpose: a reinstall must not bring it back.
+        listOf(GadgetState.IDENTITY_FILE, GadgetState.PAIRING_FILE, GadgetState.SDK_TOKEN_FILE).forEach(state::delete)
+        assertEquals("cleared", PairingRescue.mirrorOnce(state, vault))
+        assertNull(vault.stored)
+    }
+
+    @Test fun aCopyThatDoesNotFitKeepsTheOldOneAndAFailingVaultChangesNothing() {
+        val old = "old".toByteArray()
+        val tiny = FakeVault(stored = old, maxBytes = 16)
+        assertEquals("too_big", PairingRescue.mirrorOnce(paired(), tiny))
+        assertArrayEquals(old, tiny.stored)
+        assertEquals("unavailable", PairingRescue.mirrorOnce(paired(), FakeVault(failing = true)))
+    }
+}
