@@ -53,6 +53,35 @@ class GadgetPhoneActionsTest {
         assertEquals("helper_required_for_credential_unlock", unavailable.detail)
     }
 
+    @Test fun touchOverlaysIsAWriteThatAnswersOnlyTheTwoSettings() {
+        // Build 61: Show taps and Pointer location through the helper; the host answers the state read back.
+        val calls = mutableListOf<Pair<String, JsonObject>>()
+        val specs = GadgetPhoneActions.specs({ "active" }) { name, args ->
+            calls += name to args
+            json("""{"ok":true,"show_touches":false,"pointer_location":false,"output":"anything else"}""")
+        }
+        val catalog = CommandCatalog.museManus(emptyList(), controlCommands = specs)
+        val overlays = catalog.find("phone.touch_overlays")!!
+        assertTrue(overlays.writes)
+        assertEquals(setOf("show_touches", "pointer_location"), overlays.optional.keys)
+        assertTrue(overlays.required.isEmpty())
+        assertTrue(overlays.optional.values.all { it.type == ParamType.BOOLEAN })
+        val args = json("""{"show_touches":false,"pointer_location":false}""")
+        val ok = overlays.handler.run(args) as CommandResult.Ok
+        assertEquals(json("""{"ok":true,"show_touches":false,"pointer_location":false}"""), ok.payload)
+        assertEquals(listOf("phone_touch_overlays" to args), calls)
+        // Not a screen action: no screen to pick, and never a step of a batch.
+        assertFalse("screen" in overlays.optional)
+        val helperless = GadgetPhoneActions.result("phone.touch_overlays", json("""{"ok":false,"error":"helper_required"}""")) as CommandResult.Err
+        assertEquals(ErrorCode.UNAVAILABLE, helperless.code)
+        assertEquals("helper_required", helperless.detail)
+        val refused = GadgetPhoneActions.result("phone.touch_overlays", json("""{"ok":false,"error":"invalid_arguments"}""")) as CommandResult.Err
+        assertEquals(ErrorCode.EXECUTOR_ERROR, refused.code)
+        assertEquals("invalid_arguments", refused.detail)
+        val off = GadgetPhoneActions.result("phone.touch_overlays", json("""{"ok":false,"error":"write_disabled"}""")) as CommandResult.Err
+        assertEquals(ErrorCode.LOCAL_GATE_DENIED, off.code)
+    }
+
     @Test fun mapsNestedFailuresWithoutEchoingPrivateData() {
         fun code(raw: String) = (GadgetPhoneActions.result("phone.run_batch", json(raw)) as CommandResult.Err)
         assertEquals(ErrorCode.LOCAL_GATE_DENIED, code("""{"ok":false,"results":[{"ok":false,"error":"needs_user"}]}""").code)

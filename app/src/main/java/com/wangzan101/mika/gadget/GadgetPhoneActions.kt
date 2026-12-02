@@ -30,6 +30,8 @@ internal object GadgetPhoneActions {
         "phone.list_apps" to setOf("apps"),
         "phone.run_batch" to setOf("completed"),
         "phone.cancel" to setOf("closed", "cancelledIntents", "closePending"),
+        // Build 61: Show taps and Pointer location through the helper (TouchOverlays); not a screen action, never a batch step.
+        "phone.touch_overlays" to setOf("show_touches", "pointer_location"),
     )
 
     /**

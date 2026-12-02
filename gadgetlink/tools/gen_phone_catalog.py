@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gera PhoneCatalog.kt (os 29 stubs phone.*) a partir do tools/list real do servidor mika.
+"""Gera PhoneCatalog.kt (os 30 stubs phone.*) a partir do tools/list real do servidor mika.
 
 Entrada: gadgetlink/src/test/resources/mika_tools.json (saída de tools/mika-dump/dump_mika_tools.sh).
 Saída: gadgetlink/src/main/kotlin/com/darlisonfarich/gadgetlink/commands/PhoneCatalog.kt
@@ -52,6 +52,7 @@ MAPPING = {
     "phone_back": ("phone.press_back", 30_000),
     "phone_run": ("phone.run_batch", 300_000),
     "phone_cancel": ("phone.cancel", 10_000),
+    "phone_touch_overlays": ("phone.touch_overlays", 15_000),  # build 61: só Mostrar toques e Localização do ponteiro
 }
 
 # Descrições para parâmetros que o mika declara sem "description" (só o tipo).
@@ -118,7 +119,7 @@ def main():
     w = out.append
     w("// GERADO por gadgetlink/tools/gen_phone_catalog.py a partir de src/test/resources/mika_tools.json")
     w("// (o tools/list real do servidor mika). Não editar à mão: rodar o gerador; o CommandCatalogTest")
-    w("// confere este arquivo contra o golden. Os 29 comandos são STUBS da medição da Etapa 1: anunciados só")
+    w("// confere este arquivo contra o golden. Os 30 comandos são STUBS da medição da Etapa 1: anunciados só")
     w("// com includeStubs e sem nenhum efeito — todo handler devolve not_implemented.")
     w("package com.darlisonfarich.gadgetlink.commands")
     w("")

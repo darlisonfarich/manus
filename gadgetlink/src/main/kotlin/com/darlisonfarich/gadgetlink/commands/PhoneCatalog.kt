@@ -1,6 +1,6 @@
 // GERADO por gadgetlink/tools/gen_phone_catalog.py a partir de src/test/resources/mika_tools.json
 // (o tools/list real do servidor mika). Não editar à mão: rodar o gerador; o CommandCatalogTest
-// confere este arquivo contra o golden. Os 29 comandos são STUBS da medição da Etapa 1: anunciados só
+// confere este arquivo contra o golden. Os 30 comandos são STUBS da medição da Etapa 1: anunciados só
 // com includeStubs e sem nenhum efeito — todo handler devolve not_implemented.
 package com.darlisonfarich.gadgetlink.commands
 
@@ -38,6 +38,7 @@ object PhoneCatalog {
         "phone.press_back" to "phone_back",
         "phone.run_batch" to "phone_run",
         "phone.cancel" to "phone_cancel",
+        "phone.touch_overlays" to "phone_touch_overlays",
     )
 
     fun stubs(): List<CommandSpec> = listOf(
@@ -373,6 +374,17 @@ object PhoneCatalog {
             required = emptyMap(),
             optional = emptyMap(),
             timeoutMs = 10_000L,
+            writes = true,
+        ),
+        CommandSpec.stub(
+            name = "phone.touch_overlays",
+            description = "Turn the Show taps and Pointer location developer overlays on or off through the helper, and answer the state the phone now has; without arguments, only read it. Only these two settings are reachable: never USB debugging or any other developer option. Needs the helper.",
+            required = emptyMap(),
+            optional = linkedMapOf(
+                "show_touches" to ParamSpec(ParamType.BOOLEAN, "Show taps: true turns it on, false turns it off."),
+                "pointer_location" to ParamSpec(ParamType.BOOLEAN, "Pointer location: true turns it on, false turns it off."),
+            ),
+            timeoutMs = 15_000L,
             writes = true,
         ),
     )
