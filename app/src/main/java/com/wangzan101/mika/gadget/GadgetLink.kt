@@ -189,6 +189,20 @@ object GadgetLink {
     }
 
     /** Texto da Diagnostics e da notificação; nunca leva token nem dado da conta. */
+    /**
+     * As três linhas de estado da Diagnostics (build 58). `link` é o estado real da conexão com o Muse; antes era a fase
+     * do pareamento por Bluetooth, que fica "off" o tempo todo depois de pareado e fazia um link de pé parecer caído.
+     * A fase do Bluetooth tem linha própria (`link ble setup`); `link to Muse` continua igual para quem já lê essa linha.
+     */
+    internal fun stateLines(
+        phase: Phase, phaseError: String?, link: SupervisorState?, detail: String, linkError: String?,
+    ): List<Pair<String, String>> {
+        val real = linkLabel(link, detail) + (linkError?.let { " — error: $it" } ?: "")
+        val ble = (if (phase == Phase.OFF) "idle (only used to pair)" else phase.label) +
+            (phaseError?.let { " — last error: $it" } ?: "")
+        return listOf("link" to real, "link to Muse" to real, "link ble setup" to ble)
+    }
+
     fun linkLabel(state: SupervisorState?, detail: String): String = when (state) {
         null, SupervisorState.STOPPED -> "off"
         SupervisorState.IDLE -> "starting"
@@ -247,8 +261,7 @@ object GadgetLink {
     fun diagnosticsLines(context: Context): List<Pair<String, String>> {
         val lines = mutableListOf<Pair<String, String>>()
         val state = state(context)
-        lines += "link" to (_phase.value.label + (lastError?.let { " — last error: $it" } ?: ""))
-        lines += "link to Muse" to (linkLabel(_link.value, linkDetail) + (linkError?.let { " — error: $it" } ?: ""))
+        lines += stateLines(_phase.value, lastError, _link.value, linkDetail, linkError)
         runCatching { state.loadJson(GadgetState.IDENTITY_FILE) }.getOrNull()
             ?.let { (it["mac"] as? JsonPrimitive)?.content }
             ?.takeIf { com.darlisonfarich.gadgetlink.Identity.isValidMac(it) }
