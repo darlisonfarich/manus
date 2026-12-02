@@ -26,6 +26,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -39,6 +40,7 @@ import com.darlisonfarich.gadgetlink.noise.GadgetPairingStore
 import com.darlisonfarich.gadgetlink.noise.LinkClock
 import com.darlisonfarich.gadgetlink.noise.LinkScheduler
 import com.darlisonfarich.gadgetlink.noise.LinkSupervisor
+import com.darlisonfarich.gadgetlink.noise.LinkWake
 import com.darlisonfarich.gadgetlink.noise.OkHttpLinkLauncher
 import com.darlisonfarich.gadgetlink.noise.RealMuseApi
 import com.darlisonfarich.gadgetlink.noise.SupervisorListener
@@ -70,6 +72,24 @@ class GadgetConnectService : Service() {
         private const val CHANNEL = "gadget_link"
         private const val NOTIFICATION_ID = 0x6d76
         private const val RESTART_INSURANCE_MS = 5_000L
+
+        /** O serviço de pé neste processo, para o alarme do vigia (null = nenhum, ou o processo acabou de nascer). */
+        @Volatile private var live: GadgetConnectService? = null
+
+        /** O alarme do vigia do link (build 61, ver [LinkWatchdogPlan]). */
+        internal fun onWatchdog(context: Context) {
+            val app = context.applicationContext
+            val service = live
+            when (LinkWatchdogPlan.onFire(service != null, GadgetLink.linkEnabled(app), GadgetLink.hasPairing(app))) {
+                LinkWatchdogPlan.Fire.NUDGE -> service?.watchdogTick()
+                // O processo morreu sem o serviço parar: o link volta sozinho; o vigia segue até o serviço assumir.
+                LinkWatchdogPlan.Fire.RESUME -> {
+                    GadgetLink.resumeLinkAfterBoot(app, "watchdog")
+                    LinkWatchdog.arm(app)
+                }
+                LinkWatchdogPlan.Fire.END -> LinkWatchdog.cancel(app)
+            }
+        }
     }
 
     private var executor: ScheduledExecutorService? = null
@@ -81,8 +101,27 @@ class GadgetConnectService : Service() {
     private val phoneHost get() = (applicationContext as MikaApp).mcp.directHost
     private var started = false
     @Volatile private var destroyed = false
+    /** Build 61: the link holds the CPU while it is up or coming back (see `LinkWake`), so its timers run with the screen off. */
+    private var cpuHold: LinkCpuHold? = null
+    @Volatile private var lastState: SupervisorState? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        cpuHold = LinkCpuHold(this) { GadgetLink.log(it) }
+        live = this
+    }
+
+    /**
+     * The watchdog's pass with the service up: the CPU hold renewed, and a reconnect wait the sleep stalled run now
+     * (`LinkSupervisor.nudge`). With nothing to keep alive (not paired, link stopped) the watchdog simply ends here.
+     */
+    private fun watchdogTick() {
+        if (destroyed || !LinkWake.needsCpu(lastState)) return
+        cpuHold?.hold()
+        supervisor?.nudge { late -> GadgetBackgroundLog.record(this, "watchdog_nudge", "late_s=${late / 1000}") }
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // Null intent = the system restarted this sticky service after killing the process (low memory, OEM cleanup).
@@ -244,6 +283,10 @@ class GadgetConnectService : Service() {
             clock = clock,
             listener = object : SupervisorListener {
                 override fun onState(state: SupervisorState, detail: String) {
+                    lastState = state
+                    // First the CPU: a session that just dropped with the screen off must not lose the CPU before
+                    // its reconnect is even scheduled.
+                    if (!destroyed && LinkWake.needsCpu(state)) cpuHold?.hold() else cpuHold?.release()
                     GadgetLink.onLinkState(state, detail)
                     updateNotification(GadgetLink.linkLabel(state, detail))
                 }
@@ -329,6 +372,8 @@ class GadgetConnectService : Service() {
     override fun onDestroy() {
         GadgetBackgroundLog.record(this, "service_destroyed")
         destroyed = true
+        cpuHold?.close()
+        if (live === this) live = null
         stopControl(lease)
         controlScope.cancel()
         supervisor?.stop()

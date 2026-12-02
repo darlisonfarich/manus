@@ -330,6 +330,8 @@
             </intent-filter>
         </receiver>
         <receiver android:name=".task.TriggerAlarmReceiver" android:exported="false" />
+        <!-- Vigia do link (build 61): alarme exato que acorda o celular mesmo no Doze e roda a reconexão parada pelo sono -->
+        <receiver android:name=".gadget.LinkWatchdogReceiver" android:exported="false" />
         <receiver android:name=".teach.TeachReceiver" android:exported="false" />
     </application>
 

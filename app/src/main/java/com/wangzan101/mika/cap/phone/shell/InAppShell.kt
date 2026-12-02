@@ -145,6 +145,15 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
         return win?.displayId ?: -1
     }
 
+    /**
+     * Build 60: gives [displayId] the [surface] to render into, or none (null: the system stops composing it; the apps on
+     * it stay open). Only for a screen this shell made; false otherwise.
+     */
+    fun setDisplaySurface(displayId: Int, surface: Surface?): Boolean {
+        val vd = synchronized(displays) { displays[displayId] } ?: return false
+        return runCatching { vd.setSurface(surface); true }.getOrDefault(false)
+    }
+
     /** The app keeps its own screens; only the helper takes screens over. */
     override fun adoptDisplay(displayId: Int): Boolean = false
 

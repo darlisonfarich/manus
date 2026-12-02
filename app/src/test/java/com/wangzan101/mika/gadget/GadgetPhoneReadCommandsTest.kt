@@ -299,6 +299,10 @@ class GadgetPhoneReadCommandsTest {
             phone.occupied = false
             phone.protection = { VirtualWindowProtection.Unknown }
             assertEquals("executor_error", dispatcher.invoke("unknown").error())
+            // Build 61: the window check that could not decide says so, apart from an unreadable window.
+            assertEquals(DirectPhoneReads.WINDOW_CHECK_FAILED, dispatcher.invoke("unknown-tree").detail())
+            assertEquals(DirectPhoneReads.WINDOW_CHECK_FAILED, dispatcher.invoke("unknown-shot", "phone.get_screenshot").detail())
+            assertEquals("window_check_failed", DirectPhoneReads.WINDOW_CHECK_FAILED)
             phone.protection = { VirtualWindowProtection.Clear }
             phone.capture = { VirtualScreenshot.Stale }
             assertEquals("stale_snapshot", dispatcher.invoke("stale", "phone.get_screenshot").error())

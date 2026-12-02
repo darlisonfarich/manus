@@ -111,6 +111,9 @@ class LinkSupervisor(
         /** O token do device vive ~4 h; gira com 3 h. */
         const val TOKEN_REFRESH_AGE_S = 3 * 3600L
         const val TOKEN_RETRY_MS = 300_000L
+
+        /** Uma espera atrasada além disto é rodada pelo vigia ([nudge]); atraso menor é só o agendador normal. */
+        const val NUDGE_GRACE_MS = 5_000L
     }
 
     /** Espera crescente: 2 s, 4 s, ... até 60 s; o piso sobe depois de recusa de auth. */
@@ -145,6 +148,14 @@ class LinkSupervisor(
     @Volatile private var stopped = false
     @Volatile private var current: SessionLauncher.Handle? = null
 
+    /**
+     * A espera em curso ([later]): a ficha que o temporizador dela confere e quando ela vence no [clock] (que conta o
+     * tempo do celular dormindo, ao contrário do temporizador). null = nenhuma espera pendente. Só a thread do
+     * agendador mexe nos dois.
+     */
+    private var waitToken = 0L
+    private var waitDueMs: Long? = null
+
     /** Começa o laço. Os passos seguintes se agendam sozinhos. */
     fun start() {
         scheduler.schedule(0) {
@@ -173,7 +184,34 @@ class LinkSupervisor(
 
     private fun later(delayMs: Long, state: SupervisorState = SupervisorState.WAITING_TO_RECONNECT, detail: String = "") {
         listener.onState(state, detail.ifEmpty { "${delayMs / 1000} s" })
-        scheduler.schedule(delayMs) { step() }
+        val token = ++waitToken
+        waitDueMs = clock.nowMs() + delayMs
+        scheduler.schedule(delayMs) {
+            if (token != waitToken) return@schedule // o vigia já rodou esta espera ([nudge])
+            waitDueMs = null
+            step()
+        }
+    }
+
+    /**
+     * O vigia (build 61), de qualquer thread: uma espera que devia ter acabado há [NUDGE_GRACE_MS] ou mais e não
+     * acabou roda agora. O temporizador do agendador só conta o tempo em que o processador esteve acordado; com o
+     * celular dormindo e nada segurando o processador, uma reconexão de 1 s esperava até alguém acordar o aparelho
+     * (a queda das 02:21 voltou só às 02:34, quando o dono mexeu no celular). Sem espera pendente, sem atraso ou
+     * depois do [stop], não faz nada. [onLate] recebe o atraso, na thread do agendador, quando rodou.
+     */
+    fun nudge(onLate: (lateMs: Long) -> Unit = {}) {
+        scheduler.schedule(0) {
+            val due = waitDueMs ?: return@schedule
+            if (stopped) return@schedule
+            val late = clock.nowMs() - due
+            if (late < NUDGE_GRACE_MS) return@schedule
+            waitToken++ // o temporizador parado vira nada quando enfim disparar
+            waitDueMs = null
+            listener.log("watchdog: wait ${late / 1000} s late; running it now")
+            runCatching { onLate(late) }
+            step()
+        }
     }
 
     private fun step() {
