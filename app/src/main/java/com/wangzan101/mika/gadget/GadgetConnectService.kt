@@ -311,6 +311,9 @@ class GadgetConnectService : Service() {
             var lastHelper: String? = null
             var lastAskAt: Long? = null
             var lastWarmWord: String? = null
+            // One "warm-up asked" line per helper-down stretch: the event log keeps only the last few lines, and an ask
+            // every 30 s (the local adb port is watched for as long as the helper is down) would push everything else out.
+            var warmAskLogged = false
             var lastOff: com.wangzan101.mika.core.shell.AutoOffOutcome? = phone.shellManager.wirelessAutoOn.lastOff.value
             try {
                 while (isActive) {
@@ -328,7 +331,8 @@ class GadgetConnectService : Service() {
                         val warm = phone.shellManager.engine.warm(sinceAsk)
                         if (warm is com.wangzan101.mika.core.shell.HelperWarmup.Decision.Ask) {
                             lastAskAt = android.os.SystemClock.elapsedRealtime()
-                            GadgetLink.log("link: helper warm-up asked")
+                            if (!warmAskLogged) GadgetLink.log("link: helper warm-up asked")
+                            warmAskLogged = true
                         }
                         val warmWord = (warm as? com.wangzan101.mika.core.shell.HelperWarmup.Decision.Dormant)?.reason
                         if (warmWord != lastWarmWord && warmWord != null) GadgetLink.log("link: helper dormant $warmWord")
@@ -341,7 +345,10 @@ class GadgetConnectService : Service() {
                         )
                         if (helper != lastHelper) GadgetLink.log("link: helper (optional) $helper")
                         lastHelper = helper
-                    } else lastHelper = null
+                    } else {
+                        lastHelper = null
+                        warmAskLogged = false
+                    }
                     val status = when {
                         ready -> "ready"
                         !GadgetPhoneAccess.controlEnabled(applicationContext) -> "remote_access_disabled"

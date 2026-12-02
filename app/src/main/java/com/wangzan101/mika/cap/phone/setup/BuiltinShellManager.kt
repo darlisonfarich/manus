@@ -306,14 +306,15 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
             launchStage("adb_connecting")
             val connection = connect(tls)
             launchStage("adb_connected")
-            // While there is a way in, open the local tcp port once per boot: from then on the helper comes back
-            // over 127.0.0.1 after any adbd restart, with no Wi-Fi. Opening restarts adbd, so this connection ends.
-            if (localPortEnabled() && !localPortListening() && openLocalPort(connection)) {
+            // Off unless the owner turns it on: open the local tcp port while there is a way in, so the helper comes
+            // back over 127.0.0.1 after any adbd restart, with no Wi-Fi. Off by default because adbd then listens on
+            // every interface (Wi-Fi and mobile data included) and, on some phones, keeps the port across reboots.
+            // Opening restarts adbd, which ends this connection, so the launch itself is left to the next attempt:
+            // the engine tries the port first and, if it refuses us (its key trust is adbd's own, not the wireless
+            // pairing), comes back here.
+            if (localPortAutoOpen() && localPortEnabled() && !localPortListening() && openLocalPort(connection)) {
                 runCatching { connection.close() }
-                if (!launchHelperOverLocalPort()) {
-                    throw AdbConnectionException(AdbConnectionException.Reason.CONNECT_FAILED, "local adb port opened but not reachable")
-                }
-                return
+                throw AdbConnectionException(AdbConnectionException.Reason.CONNECT_FAILED, "opened the local adb port; retrying through it")
             }
             startHelper(connection, command)
         }
@@ -332,9 +333,19 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
             }
         }
 
+        /** Use the local adb port when it is open (someone ran `adb tcpip 5555`): on by default, opens nothing. */
         override fun localPortEnabled() = Build.VERSION.SDK_INT >= MIN_SDK && prefs.getBoolean(KEY_LOCAL_PORT, true)
 
+        /** Open the local adb port by itself from a wireless-debugging connection: off by default (see [launchHelper]). */
+        private fun localPortAutoOpen() = prefs.getBoolean(KEY_LOCAL_PORT_AUTO_OPEN, false)
+
         override suspend fun launchHelperOverLocalPort(): Boolean {
+            // Probe first: a closed port must not spend the key-offer window, and this is the common case while the
+            // watchdog polls (right after a boot, or before the cable command has ever been run).
+            if (!localPortListening()) {
+                launchStage("local_port_closed")
+                return false
+            }
             launchStage("local_port_connecting")
             val tls = AndroidAdb.tls(AndroidAdb.identity(app))
             val command = HelperHandoff.command(app.applicationInfo.sourceDir, app.packageName, Process.myUid(), ownCertPin(app))
@@ -353,7 +364,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
             return true
         }
 
-        /** Something accepts connections on 127.0.0.1:[LOCAL_ADB_PORT] (adbd in tcp mode since this boot). */
+        /** Something accepts connections on 127.0.0.1:[LOCAL_ADB_PORT] (adbd in tcp mode). */
         private fun localPortListening(): Boolean = runCatching {
             Socket().use { it.connect(InetSocketAddress(LOCALHOST, LOCAL_ADB_PORT), LOCAL_PROBE_MS) }
             true
@@ -379,7 +390,8 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         /**
          * How long to wait for "Allow debugging?" when the phone does not know Mika's key on the tcp port yet. The dialog
          * is shown at most once per [KEY_OFFER_EVERY_MS]; in between an unknown key fails at once (no dialog storm
-         * while the watchdog retries).
+         * while the watchdog retries). Whether the dialog outlives our disconnect varies by system, so the gap stays
+         * short enough that a missed dialog gets another chance soon.
          */
         private fun keyOfferWindowMs(): Int {
             val now = System.currentTimeMillis()
@@ -439,6 +451,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         /** adbd's tcp port on this phone (`adb tcpip`); the same number the PC command uses. */
         const val LOCAL_ADB_PORT = 5555
         private const val KEY_LOCAL_PORT = "localPort"
+        private const val KEY_LOCAL_PORT_AUTO_OPEN = "localPortAutoOpen"
         private const val KEY_LAST_KEY_OFFER = "localPortKeyOfferedAt"
         private const val LOCAL_PROBE_MS = 300
         private const val LOCAL_PORT_UP_MS = 15_000L

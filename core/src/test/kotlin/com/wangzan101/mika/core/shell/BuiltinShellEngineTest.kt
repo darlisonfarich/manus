@@ -179,20 +179,138 @@ class BuiltinShellEngineTest {
         assertEquals(BuiltinShellStatus.Running, e.status.value)
     }
 
-    /** Closed port and no other way in: say the cable command is needed, and do not loop. */
+    /**
+     * Closed port and no other way in (right after boot, before adbd listens; or before `adb tcpip 5555`): say the cable
+     * command is needed, and keep looking at the port every [localPortPollMs]. When it opens, the helper comes back with
+     * no one opening the app. Seen on the phone: 19:40 boot, one try, `local_port_closed`, never again.
+     */
     @Test
-    fun closedLocalPortWithoutPairingWaitsForTheCable() = runTest {
+    fun closedLocalPortWithoutPairingKeepsLookingUntilItOpens() = runTest {
         platform.localPort = true
         platform.localListening = false
         platform.usb = true
         helper.value = "usb"
         val e = engine()
         e.start()
-        advanceUntilIdle()
+        runCurrent()
         helper.value = null
-        advanceUntilIdle()
+        advanceTimeBy(2_000)
         assertEquals(listOf("local"), platform.calls)
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.UsbHelperStopped), e.status.value)
+        // Right after the loss it looks every 5 s: adbd takes a few seconds to come back.
+        advanceTimeBy(5_000)
+        assertEquals(2, platform.calls.size)
+        platform.localListening = true
+        advanceTimeBy(5_000)
+        assertEquals(3, platform.calls.size)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+        // Up: the watching stops.
+        advanceUntilIdle()
+        assertEquals(3, platform.calls.size)
+    }
+
+    /** After the first minute of fast looks the port is watched every 30 s: cheap, and not a busy loop all night. */
+    @Test
+    fun localPortWatchSlowsDownAfterTheFirstMinute() = runTest {
+        platform.localPort = true
+        platform.localListening = false
+        platform.usb = true
+        helper.value = "usb"
+        val e = engine()
+        e.start()
+        runCurrent()
+        helper.value = null
+        // First try 1 s after the loss, then 12 fast looks 5 s apart: 13 tries by +61 s.
+        advanceTimeBy(62_000)
+        assertEquals(13, platform.calls.size)
+        // Then every 30 s.
+        advanceTimeBy(28_000)
+        assertEquals(13, platform.calls.size)
+        advanceTimeBy(2_000)
+        assertEquals(14, platform.calls.size)
+        // It opens: up, and the watching stops.
+        platform.localListening = true
+        advanceTimeBy(30_000)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+        advanceUntilIdle()
+        assertEquals(15, platform.calls.size)
+    }
+
+    /**
+     * The port refused us and there is no pairing to fall back on (the key is not approved on the phone yet): say so,
+     * but keep looking. Approving the dialog is picked up by the next poll, with no second dialog.
+     */
+    @Test
+    fun refusedLocalPortWithoutPairingKeepsLookingUntilApproved() = runTest {
+        platform.localPort = true
+        platform.usb = true
+        platform.localError = AdbConnectionException.Reason.UNAUTHORIZED
+        val e = engine()
+        e.start()
+        // Not advanceUntilIdle: the port is watched for as long as it refuses, so the scheduler is never idle.
+        advanceTimeBy(4_000)
+        assertEquals(listOf("local"), platform.calls)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.AuthorizationRevoked), e.status.value)
+        advanceTimeBy(5_000)
+        assertEquals(listOf("local", "local"), platform.calls)
+        platform.localError = null
+        advanceTimeBy(5_000)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+        advanceUntilIdle()
+        assertEquals(3, platform.calls.size)
+    }
+
+    /**
+     * A phone that never set phone control up is not put on a standing loop: the port is tried when something asks
+     * (the port may be open from `adb tcpip`), and a closed one is simply "not set up" until the next ask.
+     */
+    @Test
+    fun neverSetUpPhoneTriesTheLocalPortButDoesNotPoll() = runTest {
+        platform.localPort = true
+        platform.localListening = false
+        val e = engine()
+        e.start()
+        advanceUntilIdle()
+        assertEquals(listOf("local"), platform.calls)
+        assertEquals(BuiltinShellStatus.NotPaired, e.status.value)
+        // An open port is taken the next time something asks for the helper.
+        platform.localListening = true
+        e.need()
+        advanceUntilIdle()
+        assertEquals(listOf("local", "local"), platform.calls)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    /**
+     * The owner's rule for the proactive wake-up: a paired Mika never insists without Wi-Fi (it would reach the wireless
+     * path and its debugging switch), local port or not. Only where the local port is the way back does it ask.
+     */
+    @Test
+    fun localPortNeverMakesAPairedWakeUpInsist() = runTest {
+        platform.localPort = true
+        platform.pairedFlag = true
+        platform.wifi = false
+        val e = engine()
+        assertEquals(HelperWarmup.Decision.Dormant("wifi_off"), e.warm(null))
+        platform.wifi = true
+        platform.wireless = false
+        assertEquals(HelperWarmup.Decision.Dormant("debugging_off"), e.warm(null))
+        // Not paired, set up by cable: the local port is the way back, so it asks.
+        platform.pairedFlag = false
+        platform.usb = true
+        assertEquals(HelperWarmup.Decision.Ask, e.warm(null))
+    }
+
+    /** A paired Mika does not poll the port: the wireless path has its own watchdog and backoff. */
+    @Test
+    fun closedLocalPortDoesNotPollWhenPaired() = runTest {
+        platform.localPort = true
+        platform.localListening = false
+        platform.pairedFlag = true
+        val e = engine()
+        e.start()
+        advanceUntilIdle()
+        assertEquals(listOf("local", "launch"), platform.calls)
     }
 
     /** The port refused us (key not approved yet): a paired Mika still has wireless debugging. */

@@ -125,6 +125,14 @@ class BuiltinShellEngine(
     private val discoveryTimeoutMs: Long = 10 * 60_000L,
     private val pairingPortTimeoutMs: Long = 5_000,
     private val autoOn: WirelessDebuggingAutoOn? = null,
+    /** Closed local adb port and no pairing: how often to look again (it opens with the cable command, or late after boot). */
+    private val localPortPollMs: Long = 30_000,
+    /**
+     * The first [localPortFastPolls] looks after the helper went down come every [localPortFastPollMs]: adbd takes a few
+     * seconds to come back after a USB reconfiguration (11 s seen on the phone), longer than the first retry waits.
+     */
+    private val localPortFastPollMs: Long = 5_000,
+    private val localPortFastPolls: Int = 12,
 ) : BuiltinShellControl {
     private val _status = MutableStateFlow(initialStatus())
     override val status: StateFlow<BuiltinShellStatus> = _status.asStateFlow()
@@ -137,6 +145,8 @@ class BuiltinShellEngine(
 
     private val launchLock = Mutex()
     private var failures = 0
+    /** Looks at the local adb port since the helper was last up (picks the fast or the slow interval). */
+    private var localPolls = 0
     private var retryJob: Job? = null
     private var discoveryJob: Job? = null
     private var started = false
@@ -153,6 +163,19 @@ class BuiltinShellEngine(
 
     /** Mika 自己起得来助手:经 su(打开了且能用)、经已配对的无线调试,或经本机的 adb tcp 端口(开着的话)。 */
     private fun selfStart(): Boolean = rootStart || platform.paired() || platform.localPortEnabled()
+
+    /**
+     * Whether to keep looking at the local adb port while the helper is down: only when it is the way back (no pairing,
+     * whose wireless path has its own watchdog and must not be pushed by this) and phone control was actually set up on
+     * this phone (one that never used the helper gets a try when something asks, never a standing loop).
+     */
+    private fun localPortPolls(): Boolean =
+        platform.localPortEnabled() && !platform.paired() && (platform.usbStarted() || rootStart)
+
+    /** Delay before the next look at the local adb port: fast right after the helper went down, then relaxed. */
+    private fun nextLocalPoll(): Long = synchronized(this) {
+        (if (localPolls < localPortFastPolls) localPortFastPollMs else localPortPollMs).also { localPolls++ }
+    }
 
     private fun initialStatus(): BuiltinShellStatus = when {
         helper.value != null -> BuiltinShellStatus.Running
@@ -181,7 +204,7 @@ class BuiltinShellEngine(
             helper.collect { h ->
                 if (h == null && !first) autoOn?.helperStopped()
                 if (h != null) {
-                    synchronized(this@BuiltinShellEngine) { failures = 0; retryJob?.cancel() }
+                    synchronized(this@BuiltinShellEngine) { failures = 0; localPolls = 0; retryJob?.cancel() }
                     autoOn?.reset()
                     // Leave the user's debugging setting as it was when only this launch needed it. Runs
                     // here, on its own job: the handoff cancels the launch job that opened the switch.
@@ -228,6 +251,7 @@ class BuiltinShellEngine(
             debuggingReachable = platform.wirelessDebugging(),
             wifiConnected = platform.wifiConnected(),
             sinceLastAskMs = sinceLastAskMs,
+            localPort = localPortPolls(),
         )
         if (decision is HelperWarmup.Decision.Ask) need()
         return decision
@@ -340,10 +364,10 @@ class BuiltinShellEngine(
                 return@withLock
             }
         }
-        // Then the local adb tcp port: no Wi-Fi, no pairing, no switch to open. Closed (rebooted since) or refused,
-        // a paired Mika goes on over wireless debugging; otherwise only the cable command is left.
+        // Then the local adb tcp port: no Wi-Fi, no pairing, no switch to open. Closed (adbd not back yet, never opened)
+        // or refused, a paired Mika goes on over wireless debugging; otherwise the port is watched until it opens.
+        // No status change before the try: while it is watched, the status stays put instead of flickering every poll.
         if (platform.localPortEnabled()) {
-            _status.value = BuiltinShellStatus.Connecting
             when (val r = attemptLocalPort()) {
                 LocalPortResult.Up -> {
                     lastError = null
@@ -351,14 +375,24 @@ class BuiltinShellEngine(
                     return@withLock
                 }
                 LocalPortResult.Closed -> Unit
+                // The port is the only way back and it refused us: say so, but keep looking instead of stopping.
+                // A refusal ends the moment the person approves the key, and the next poll connects without asking again.
                 is LocalPortResult.Failed -> if (!platform.paired()) {
-                    failed(r.failure)
+                    if (localPortPolls()) {
+                        _status.value = BuiltinShellStatus.Failed(r.failure)
+                        schedule(nextLocalPoll())
+                    } else {
+                        failed(r.failure)
+                    }
                     return@withLock
                 }
             }
         }
         if (!platform.paired()) {
             _status.value = idleStatus()
+            // The local port is the only way back and it is closed: keep looking at it (cheap: one loopback connect).
+            // It opens late after a boot, or with the cable command, and nothing else would tell us.
+            if (localPortPolls()) schedule(nextLocalPoll())
             return@withLock
         }
         // With developer options off adbd never serves the paired connection: retrying only loops on

@@ -13,7 +13,15 @@ class HelperWarmupTest {
         debuggingReachable: Boolean? = true,
         wifiConnected: Boolean = true,
         sinceLastAskMs: Long? = null,
-    ) = HelperWarmup.decide(helperUp, rootReady, paired, developerOptions, debuggingReachable, wifiConnected, sinceLastAskMs)
+        localPort: Boolean = false,
+    ) = HelperWarmup.decide(helperUp, rootReady, paired, developerOptions, debuggingReachable, wifiConnected, sinceLastAskMs, localPort)
+
+    /** The local adb tcp port needs no Wi-Fi, no pairing and no switch: ask (throttled), touching nothing. */
+    @Test fun localPortAsksWithoutWifiPairingOrDebugging() {
+        assertEquals(Decision.Ask, decide(localPort = true, paired = false, wifiConnected = false, debuggingReachable = false))
+        assertEquals(Decision.Idle("asked_recently"), decide(localPort = true, paired = false, sinceLastAskMs = 5_000))
+        assertEquals(Decision.Idle("helper_up"), decide(localPort = true, helperUp = true))
+    }
 
     @Test fun asksWhenDebuggingIsAlreadyReachableOnAnAlreadyConnectedWifi() {
         assertEquals(Decision.Ask, decide())
