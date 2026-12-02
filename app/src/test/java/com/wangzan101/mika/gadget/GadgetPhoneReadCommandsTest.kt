@@ -122,7 +122,7 @@ class GadgetPhoneReadCommandsTest {
         assertTrue(reads.all { it.implemented && !it.writes && it.timeoutMs == 30_000L })
         assertNull(catalog.find("phone.tap"))
         val measured = CommandCatalog.museManus(includeStubs = true, readCommands = reads)
-        assertEquals(27, measured.announcedStubs)
+        assertEquals(28, measured.announcedStubs) // 30 phone stubs (build 61 adds phone.touch_overlays) minus the 2 reads
         assertTrue(measured.find("phone.tap")!!.writes)
         assertFalse(measured.find("phone.tap")!!.implemented)
     }

@@ -33,6 +33,7 @@ import com.wangzan101.mika.core.shell.OpenGate
 import com.wangzan101.mika.core.shell.PhoneState
 import com.wangzan101.mika.core.shell.SessionReadiness
 import com.wangzan101.mika.core.shell.ShellOwner
+import com.wangzan101.mika.core.shell.TouchOverlays
 import com.wangzan101.mika.core.uistate.PressKeys
 import com.wangzan101.mika.core.action.ActionRecorder
 import com.wangzan101.mika.core.action.ApprovalSettings
@@ -44,6 +45,7 @@ import com.wangzan101.mika.core.gate.ChatApprovalSlot
 import com.wangzan101.mika.core.gate.ChatApprovalTokens
 import com.wangzan101.mika.core.guard.OperationGuards
 import com.wangzan101.mika.core.mcp.DirectPhoneHost
+import com.wangzan101.mika.core.mcp.McpPhoneTools
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.record.RunEvent
 import com.wangzan101.mika.core.record.RunSink
@@ -494,6 +496,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // created and nothing executes. The token only takes effect when
             // the approval gate consumes it for the exact bound action.
             return lock.withLock { issueApproval(owner, args) }
+        }
+        // Build 61 (the owner's order): Show taps and Pointer location, through the helper only (TouchOverlays). No session
+        // and no screen: Developer options is never opened or touched, and nothing else of it is reachable.
+        if (name == McpPhoneTools.TOUCH_OVERLAYS) {
+            if (!remoteEnabled(link)) return fail("remote_access_disabled")
+            if (!writesEnabled(link)) return fail("write_disabled")
+            return touchOverlays(owner, args)
         }
         if (name == "phone_cancel") {
             val cancelled = scheduler.ger.intentions.cancelOwner(sessionOwner)
@@ -1404,6 +1413,25 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         audit(key, command, fields)
         seen += key
         return true
+    }
+
+    /**
+     * Build 61: the two developer overlays through the helper's shell (see [TouchOverlays] for the fixed table). Without the
+     * helper, or with a helper that died mid-call, nothing runs and the answer is `helper_required`. Audited and logged
+     * with what was asked and the outcome only.
+     */
+    private suspend fun touchOverlays(owner: String, args: JsonObject): JsonObject = withContext(Dispatchers.IO) {
+        val helper = PhoneServices.of(context).hub.shell.value
+        val result = TouchOverlays.run(args) { command ->
+            val reply = helper?.let { runCatching { it.runCommand(command) }.getOrNull() }
+            reply?.let { it.getInt("exitCode", -1) to it.getString("output").orEmpty() }
+        }
+        val asked = TouchOverlays.request(args)?.entries
+            ?.joinToString(",") { "${it.key}=${if (it.value) 1 else 0}" }?.ifEmpty { "read" } ?: "invalid"
+        val outcome = if (result["ok"] == JsonPrimitive(true)) "ok" else (result["error"] as? JsonPrimitive)?.contentOrNull ?: "failed"
+        runCatching { audit(digest("overlays|$owner|${System.nanoTime()}"), "touch_overlays", "$asked;result=$outcome") }
+        runCatching { GadgetLink.log("link: touch overlays $asked -> $outcome") }
+        result
     }
 
     private fun audit(key: String, command: String, fields: String) {
