@@ -41,6 +41,15 @@ internal object GadgetPhoneActions {
     private val openAppDescription = "Open an installed application. It opens in the agent's virtual display unless " +
         "target is \"main\": then it opens on the phone's main screen, in front of the user. The local app, stop and " +
         "write authorization applies to both."
+    /**
+     * Build 60: which screen the call works on. Absent or "agent": the agent's own window (invisible to the owner).
+     * "main": the phone's own screen, in front of the owner, only when the owner asked for it in the conversation.
+     */
+    internal val screenParam = ParamSpec(ParamType.STRING,
+        "Screen: agent (default, the agent's own invisible window) or main (the phone's own screen, in front of the user; only when the user asked for it now).")
+    private val screenActions = setOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",
+        "phone.gesture", "phone.press_key", "phone.press_back", "phone.run_batch")
+
     private val openAppTarget = ParamSpec(ParamType.STRING,
         "Display that receives the app: virtual (default, the agent's virtual display) or main (the phone's main screen, in front of the user).")
 
@@ -60,7 +69,9 @@ internal object GadgetPhoneActions {
         PhoneCatalog.stubs().filter { it.name in actions || it.name in metadata || it.name in deviceActions }.map { stub ->
             val openApp = stub.name == "phone.open_app"
             CommandSpec(stub.name, if (openApp) openAppDescription else stub.description.removePrefix(CommandSpec.STUB_PREFIX),
-                stub.required, if (openApp) stub.optional + ("target" to openAppTarget) else stub.optional,
+                stub.required,
+                (if (openApp) stub.optional + ("target" to openAppTarget) else stub.optional) +
+                    (if (stub.name in screenActions) mapOf("screen" to screenParam) else emptyMap()),
                 stub.timeoutMs, stub.writes, implemented = true,
                 // Cancel ends the registration's pending work as its expected effect.
                 replayScope = if (stub.name == "phone.cancel") null else scope,

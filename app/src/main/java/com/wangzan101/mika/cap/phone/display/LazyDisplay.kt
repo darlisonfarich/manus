@@ -13,17 +13,17 @@ import kotlinx.coroutines.sync.withLock
  * display and [get] builds a new one. Without [unhealthy] the display is never replaced, as before.
  */
 class LazyDisplay<T : Any>(
-    val width: Int,
-    val height: Int,
+    override val width: Int,
+    override val height: Int,
     private val unhealthy: (T) -> String? = { null },
     private val dispose: (T) -> Unit = {},
     private val create: suspend () -> T,
-) {
+) : ScreenSlot<T> {
     private val lock = Mutex()
     @Volatile private var made: T? = null
 
     /** 已经建好的屏;还没建时为 null。不会去建。 */
-    val current: T? get() = made
+    override val current: T? get() = made
 
     /** How many times a dead display was dropped, and the last cause word; for the link's log. */
     @Volatile var replaced: Int = 0
@@ -35,7 +35,7 @@ class LazyDisplay<T : Any>(
      * Drops the display when it is dead: returns the cause word, or null when there is none or it is fine. Cheap
      * and non-suspending, so the link's maintenance loop can call it every pass. The next [get] builds a new one.
      */
-    fun check(): String? {
+    override fun check(): String? {
         val display = made ?: return null
         val cause = unhealthy(display) ?: return null
         synchronized(this) {
@@ -49,10 +49,32 @@ class LazyDisplay<T : Any>(
     }
 
     /** 取屏,第一次调用时建(或上一块已死时重建);建失败抛出,下次再调会重试。 */
-    suspend fun get(): T {
+    override suspend fun get(): T {
         check()
         return made ?: lock.withLock { made ?: create().also { made = it } }
     }
+
+    override fun all(): List<T> = listOfNotNull(made)
 }
 
 typealias LazyAgentDisplay = LazyDisplay<AgentSurface>
+
+/**
+ * Where a session's screen lives, as the reader sees it: the screen in use now ([current], built by [get]), and
+ * every screen it holds ([all], released when the session ends). One lazily made screen ([LazyDisplay]) or the
+ * agent's set of windows ([AgentWindows], build 60).
+ */
+interface ScreenSlot<T : Any> {
+    val width: Int
+    val height: Int
+    /** The screen in use now; null before it is made. Never makes one. */
+    val current: T?
+    /** Drops the screen in use when it is dead and says why (null when fine); the next [get] makes a new one. */
+    fun check(): String?
+    /** The screen in use, made on first use. */
+    suspend fun get(): T
+    /** Every screen held now (the session releases them when it ends). */
+    fun all(): List<T>
+}
+
+typealias AgentScreenSlot = ScreenSlot<AgentSurface>

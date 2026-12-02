@@ -116,7 +116,9 @@ class GadgetPhoneReadCommandsTest {
         val catalog = CommandCatalog.museManus(readCommands = reads)
         assertEquals(listOf("phone.get_tree", "phone.get_screenshot"),
             catalog.announced.filter { it.name.startsWith("phone.") }.map { it.name })
-        assertEquals(setOf("detail"), catalog.find("phone.get_tree")!!.optional.keys)
+        // Build 60: both reads name the screen they look at (agent window by default, main only on the owner's order).
+        assertEquals(setOf("detail", "screen"), catalog.find("phone.get_tree")!!.optional.keys)
+        assertEquals(setOf("screen"), catalog.find("phone.get_screenshot")!!.optional.keys)
         assertTrue(reads.all { it.implemented && !it.writes && it.timeoutMs == 30_000L })
         assertNull(catalog.find("phone.tap"))
         val measured = CommandCatalog.museManus(includeStubs = true, readCommands = reads)
@@ -214,6 +216,34 @@ class GadgetPhoneReadCommandsTest {
         assertTrue(DirectPhoneReads.refusalWorthLogging(key, 1_000, key, 61_000))
         // Anything that changes (the keyboard closed, the helper came back) is logged at once.
         assertTrue(DirectPhoneReads.refusalWorthLogging(key, 1_000, "display_capture_unavailable ime=none hands=parciais", 2_000))
+    }
+
+    @Test fun aReadNamingTheMainScreenGoesThereAndOnlyThere() {
+        fun reply(where: String) = buildJsonObject { put("ok", true); put("where", where) }
+        fun dispatcherWith(readMain: (suspend (Boolean, Boolean) -> JsonObject)?) = CommandDispatcher(
+            CommandCatalog.museManus(readCommands = GadgetPhoneReadCommands.specs({ "scope" }, readMain = readMain) { _, _ -> reply("agent") }),
+            LocalGate { null },
+        )
+        fun CommandDispatcher.read(id: String, command: String, screen: String?): JsonObject {
+            val replies = LinkedBlockingQueue<JsonObject>()
+            onInvokeFromSession("noise-1", buildJsonObject {
+                put("method", "link.invoke"); put("id", id); put("command", command)
+                put("params", buildJsonObject { screen?.let { put("screen", it) } })
+            }) { replies.offer(it) }
+            return checkNotNull(replies.poll(5, TimeUnit.SECONDS))
+        }
+        dispatcherWith { _, _ -> reply("main") }.withDispatcher { d ->
+            assertEquals("agent", d.read("a", "phone.get_tree", null).payload()["where"]!!.jsonPrimitive.content)
+            assertEquals("agent", d.read("b", "phone.get_screenshot", "agent").payload()["where"]!!.jsonPrimitive.content)
+            assertEquals("main", d.read("c", "phone.get_tree", "main").payload()["where"]!!.jsonPrimitive.content)
+            assertEquals("main", d.read("d", "phone.get_screenshot", "main").payload()["where"]!!.jsonPrimitive.content)
+        }
+        // Not offered: refused by name, never answered from the agent's window as if it were the main screen.
+        dispatcherWith(null).withDispatcher { d ->
+            val refused = d.read("e", "phone.get_tree", "main")
+            assertEquals("unavailable", refused.error())
+            assertEquals("screen_main_unavailable", refused.detail())
+        }
     }
 
     @Test fun passwordOutranksBlackFrame() {

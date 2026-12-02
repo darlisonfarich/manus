@@ -296,7 +296,7 @@ class ShellService(
         // 上次任务留下的那个任务还在主屏后面:整个挪回来,接着那一页做,不另开一个从头来
         if (resumeKept(displayId, packageName, userId)) return START_OK
         val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        intent.addFlags(AGENT_TASK_FLAGS)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
         // 另一份用户里的先走桌面打开图标的那条路:有的系统对程序启动的另一份先弹「用哪一个打开」,桌面这条路不弹
         val component = intent.component
@@ -315,7 +315,7 @@ class ShellService(
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
             val component = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
             val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
-            exec("am", "start", *user, "--display", "$displayId", "-n", component) == 0
+            exec("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component) == 0
         }
         if (ok) START_OK else startFailure(displayId)
     }
@@ -503,7 +503,7 @@ class ShellService(
     override fun startView(displayId: Int, action: String?, uri: String?, packageName: String?): Int = synchronized(launchLock) {
         if (!ownDisplay(displayId)) return START_ERROR
         ShellLinks.refuse(action, uri, packageName)?.let { return it }
-        val intent = Intent(action ?: Intent.ACTION_VIEW).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val intent = Intent(action ?: Intent.ACTION_VIEW).addFlags(AGENT_TASK_FLAGS)
         uri?.let { intent.data = Uri.parse(it) }
         packageName?.let { intent.setPackage(it) }
         // 网页式链接只交给声明了可从链接打开的页面,不碰 App 的内部页面
@@ -533,7 +533,7 @@ class ShellService(
             val target = intent.component?.let { listOf("-n", it.flattenToShortString()) }
                 ?: (listOf("-a", intent.action!!) + listOfNotNull(uri?.let { "-d" }, uri) + listOfNotNull(packageName?.let { "-p" }, packageName) +
                     (if (action == null) listOf("-c", Intent.CATEGORY_BROWSABLE) else emptyList()))
-            exec("am", "start", "--display", "$displayId", *target.toTypedArray()) == 0
+            exec("am", "start", "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, *target.toTypedArray()) == 0
         }
         if (ok) START_OK else startFailure(displayId)
     }
@@ -544,7 +544,7 @@ class ShellService(
      */
     override fun startShare(displayId: Int, packageName: String, text: String): Int = synchronized(launchLock) {
         if (!ownDisplay(displayId)) return START_ERROR
-        val intent = ShareIntent.of(packageName, text)
+        val intent = ShareIntent.of(packageName, text).addFlags(AGENT_TASK_FLAGS)
         val candidates = activitiesFor(intent, ShareIntent.TYPE) ?: return START_ERROR
         if (candidates.isEmpty()) return START_UNRESOLVED
         try {
@@ -581,7 +581,7 @@ class ShellService(
         // Mika 自己的兼容性自检页:以 shell 身份直接开到这块屏
         if (intent.component?.className == SystemIntents.OWN_PAGE_CLASS) return startOwnPage(displayId, intent)
         if (!SystemIntents.allowed(intent.action, intent.dataString)) return START_INVALID_LINK
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        intent.addFlags(AGENT_TASK_FLAGS)
         val candidates = activitiesFor(intent, intent.type) ?: return START_ERROR
         if (candidates.isEmpty()) return START_UNRESOLVED
         try {
@@ -631,7 +631,7 @@ class ShellService(
         // 只有 Mika 调得到这个服务;包名再核一次(查不到 Mika 的包名时只认类名)
         if (component.className != SystemIntents.OWN_PAGE_CLASS || (mine.isNotEmpty() && component.packageName !in mine)) return START_INVALID_LINK
         // 每次都从头开一页:旧的那一页连同它的任务清掉,新的一定在 Mika 屏的最上面
-        val page = Intent().setComponent(component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+        val page = Intent().setComponent(component).addFlags(AGENT_TASK_FLAGS or Intent.FLAG_ACTIVITY_CLEAR_TASK)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
         val ok = try {
             val start = taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
@@ -643,7 +643,7 @@ class ShellService(
             result >= 0
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
-            exec("am", "start", "--display", "$displayId", "--activity-clear-task", "-n", component.flattenToShortString()) == 0
+            exec("am", "start", "--display", "$displayId", "--activity-clear-task", AM_EXCLUDE_FROM_RECENTS, "-n", component.flattenToShortString()) == 0
         }
         return if (ok) START_OK else START_ERROR
     }
@@ -1754,6 +1754,12 @@ class ShellService(
          */
         private const val TYPE_VIRTUAL = 5
 
+        /**
+         * Build 60: what the agent opens on its own screens never lands in the owner's recents (a task on an ordinary
+         * virtual display is listed there, RecentTasks.isVisibleRecentTask on Android 15). Only for the agent's screens.
+         */
+        const val AGENT_TASK_FLAGS = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+        const val AM_EXCLUDE_FROM_RECENTS = "--activity-exclude-from-recents"
         const val START_OK = 0
         const val START_IN_USE_ON_MAIN = 1
         const val START_NOT_FOUND = 2

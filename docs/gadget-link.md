@@ -211,9 +211,15 @@ Log do link: `link: rescue restored|no_copy|local_state|invalid|unavailable` (a 
 
 Por que não as outras rotas: o porte do SDK não tem endpoint de "claim" (só `/fetch_vms` e `/device_token/refresh`), então re-claim sem o refresh token não existe aqui; o Auto Backup é periódico e voltaria com um refresh token já girado (401); um arquivo em armazenamento compartilhado exige escolher o arquivo de novo depois de reinstalar.
 
-## Mãos na tela principal, sem ajudante (build 58)
+## Janelas do agente e tela principal (build 60)
 
-O Android só deixa o shell abrir app de outro pacote numa tela virtual não confiável (`ActivityTaskSupervisor.isCallerAllowedToLaunchOnDisplay`; até um lançamento sem NEW_TASK a partir de activity residente leva a task inteira para a tela principal). Por isso as mãos do Muse (sessões do Gadget Link) trabalham na tela do próprio telefone, só com o serviço de acessibilidade: sem cabo, sem depuração USB ou Wi-Fi, sem tela virtual. As sessões da ponte MCP continuam com a tela virtual.
+O agente trabalha nas próprias janelas, invisível ao dono: até 5 telas virtuais (`AgentWindows`), como uma cópia do celular dentro do agente. A **principal** é a que ele usa agora (árvore, screenshot, toques e teclas vão para ela); as outras ficam atrás segurando os apps abertos. Abrir um app já guardado traz a janela dele para a frente, sem abrir de novo; um app novo ocupa a principal vazia ou uma janela nova; com as 5 ocupadas, a mais antiga do fundo é liberada (os apps dela fecham junto). Log: `link: windows principal=<app> fundo=<apps> (n/5)`.
+
+O Android só deixa o shell abrir app de outro pacote numa tela virtual não confiável (`ActivityTaskSupervisor.isCallerAllowedToLaunchOnDisplay`), então nas janelas do agente quem abre os apps é o ajudante (depuração USB + cabo + um comando depois de cada reboot); a acessibilidade lê, toca e digita. Tudo o que o agente abre nas janelas dele vai com `FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS`: no Android 15 uma tarefa em tela virtual comum apareceria nos recentes do dono.
+
+A tela do próprio telefone só entra quando a chamada pede `screen=main` (leituras e ações; `phone.open_app` também aceita o antigo `target=main`), e o Muse só pede isso por ordem do dono na conversa. Essa chamada vai para uma sessão gêmea na tela principal, só pela acessibilidade, sem ajudante, como descrito abaixo.
+
+### A tela principal pela acessibilidade (build 59)
 
 - **Ver**: árvore da acessibilidade da tela 0; imagem pela captura da acessibilidade, sob demanda e no ritmo que o sistema aceita (333 ms no Android 14+), então tela parada nunca fica com frame velho (`MainSurface`). Janela protegida é dita pelo próprio sistema (Android 14+) e recusa a leitura (`surface_protected`), sem guardar imagem dela.
 - **Abrir**: app, link, compartilhamento e páginas do sistema com `startActivity` (o sistema liga o serviço de acessibilidade com `BIND_ALLOW_BACKGROUND_ACTIVITY_STARTS`). No HyperOS, a permissão "exibir janelas pop-up em segundo plano" do Muse Manus precisa estar ligada.
@@ -222,6 +228,6 @@ O Android só deixa o shell abrir app de outro pacote numa tela virtual não con
 - **Teclas**: VOLTAR, HOME, recentes, notificações, ajustes rápidos, bloquear e print pelas ações globais; ENTER pela ação do teclado no campo focado (`ACTION_IME_ENTER`); apagar, tab, espaço, esc, início/fim e página acima/abaixo pelo editor de entrada (Android 13+).
 - **Tela apagada ou bloqueada**: a leitura responde `device_locked` ou `screen_off` para o Muse acordar ou desbloquear, em vez de ler a tela de bloqueio.
 
-Diagnóstico: `link: hands principal display_mode=main`.
+Diagnóstico: a primeira chamada com `screen=main` de uma sessão grava `link: hands principal display_mode=main (screen=main)`; o agente só deve chegar nela por ordem do dono.
 
-Bancos: o modo principal tira do caminho o que é do Muse Manus e banco costuma rejeitar (tela virtual visível a outros apps, depuração e opções do desenvolvedor ligadas). Um serviço de acessibilidade ativo de app instalado por fora continua visível para quem procura: o app não se disfarça de ferramenta de acessibilidade nem se esconde. Telas de banco com `FLAG_SECURE` não são lidas pelo agente; pagamento e senha continuam pedindo o dono.
+Bancos: o modo principal tirava do caminho o que é do Muse Manus e banco costuma rejeitar (tela virtual visível a outros apps, depuração e opções do desenvolvedor ligadas); com as janelas do agente e o ajudante de volta (build 60), as duas voltam a existir. Um serviço de acessibilidade ativo de app instalado por fora continua visível para quem procura: o app não se disfarça de ferramenta de acessibilidade nem se esconde. Telas de banco com `FLAG_SECURE` não são lidas pelo agente; pagamento e senha continuam pedindo o dono.

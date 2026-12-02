@@ -61,6 +61,16 @@ class GadgetPhoneActionsTest {
         assertNull(code("""{"ok":false,"error":"private user content"}""").detail)
     }
 
+    @Test fun screenActionsDeclareTheScreenArgument() {
+        val specs = GadgetPhoneActions.specs({ "scope" }) { _, _ -> JsonObject(emptyMap()) }.associateBy { it.name }
+        for (name in listOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",
+            "phone.gesture", "phone.press_key", "phone.press_back", "phone.run_batch")) {
+            assertTrue(name, "screen" in specs.getValue(name).optional)
+        }
+        // Global effects have no screen to pick.
+        for (name in listOf("phone.volume", "phone.media")) assertFalse(name, "screen" in specs.getValue(name).optional)
+    }
+
     @Test fun aBlackFrameRefusalKeepsItsNameOnTheWire() {
         fun err(raw: String) = GadgetPhoneActions.result("phone.tap", json(raw)) as CommandResult.Err
         // The host refuses with the stable `needs_user` and names the black frame as the cause; the link says which.
