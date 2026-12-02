@@ -25,6 +25,11 @@ class AgentWindows<T : Any>(
     private val newSlot: () -> LazyDisplay<T>,
     private val release: (T) -> Unit,
     private val log: (String) -> Unit = {},
+    /**
+     * Turns a window's screen on (the principal one) or off (a window behind: no frames copied, nothing composed where
+     * possible), so the windows behind hold their apps without costing the phone.
+     */
+    private val activate: (T, Boolean) -> Unit = { _, _ -> },
 ) : ScreenSlot<T> {
     init {
         require(max >= 1) { "at least one window" }
@@ -60,7 +65,14 @@ class AgentWindows<T : Any>(
 
     override val current: T? get() = synchronized(lock) { windows.firstOrNull()?.slot?.current }
 
-    override suspend fun get(): T = principal().slot.get()
+    override suspend fun get(): T = principal().slot.get().also { activeOnly() }
+
+    /** The principal window's screen on, every other one off (see [activate]). */
+    private fun activeOnly() {
+        val (front, behind) = synchronized(lock) { windows.firstOrNull()?.slot?.current to windows.drop(1).mapNotNull { it.slot.current } }
+        behind.forEach { screen -> runCatching { activate(screen, false) } }
+        front?.let { screen -> runCatching { activate(screen, true) } }
+    }
 
     override fun all(): List<T> = synchronized(lock) { windows.mapNotNull { it.slot.current } }
 
@@ -75,7 +87,7 @@ class AgentWindows<T : Any>(
             synchronized(lock) { windows.removeAll(dead.toSet()) }
             note()
         }
-        return front?.slot?.check()
+        return front?.slot?.check().also { activeOnly() }
     }
 
     /** The apps held, principal first (null = a window with no app yet). */
@@ -108,6 +120,7 @@ class AgentWindows<T : Any>(
             }
         }
         if (placement != Placement.InFront) note()
+        activeOnly()
         return placement
     }
 
@@ -129,6 +142,7 @@ class AgentWindows<T : Any>(
         }
         toRelease?.slot?.current?.let { screen -> runCatching { release(screen) } }
         if (toRelease != null || !opened) note()
+        activeOnly()
     }
 
     private fun note() {

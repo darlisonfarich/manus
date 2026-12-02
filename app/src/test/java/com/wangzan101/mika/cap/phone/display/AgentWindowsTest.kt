@@ -8,7 +8,7 @@ import org.junit.Test
 
 class AgentWindowsTest {
     /** A fake screen: a number, alive until marked dead. */
-    private class Screen(val id: Int) { var dead = false }
+    private class Screen(val id: Int) { var dead = false; var on = true }
 
     private var made = 0
     private val released = mutableListOf<Int>()
@@ -19,7 +19,14 @@ class AgentWindowsTest {
         newSlot = { LazyDisplay(1080, 2400, unhealthy = { s: Screen -> if (s.dead) "gone" else null }) { Screen(++made) } },
         release = { released += it.id },
         log = { logs += it },
+        activate = { screen, on -> screen.on = on },
     )
+
+    /** Only the principal window's screen is on. */
+    private fun AgentWindows<Screen>.onlyPrincipalOn() {
+        val front = current
+        all().forEach { assertEquals("screen ${it.id}", it === front, it.on) }
+    }
 
     /** An opening that happened: the window is chosen, its screen built, the launch reports success. */
     private fun AgentWindows<Screen>.open(app: String): AgentWindows.Placement =
@@ -109,5 +116,19 @@ class AgentWindowsTest {
         assertEquals(listOf(null), w.apps)
         assertTrue(released.isEmpty())
         assertEquals(AgentWindows.Placement.FirstInWindow, w.open("calc"))
+    }
+
+    @Test fun onlyThePrincipalWindowCostsTheWindowsBehindAreOff() {
+        val w = windows(max = 3)
+        w.open("a"); w.open("b"); w.open("c")
+        w.onlyPrincipalOn()
+        w.prepareOpen("a") // held behind: comes to the front and on, the others off
+        w.onlyPrincipalOn()
+        assertEquals(1, w.current?.id)
+        w.prepareOpen("blocked.app"); runBlocking { w.get() }; w.settleOpen(opened = false)
+        w.onlyPrincipalOn() // a refused opening leaves the previous principal on
+        assertEquals(1, w.current?.id)
+        w.prepareOpen("d"); runBlocking { w.get() }; w.settleOpen(opened = true)
+        w.onlyPrincipalOn() // after a rotation too
     }
 }

@@ -28,6 +28,11 @@ class AgentDisplay(
     private val bufferHeight: Int,
     dpi: Int,
     private val displayManager: DisplayManager,
+    /**
+     * Build 60: gives the display its surface back (true) or takes it away (false) while it is a window behind;
+     * false when the shell that made the display cannot (the helper's own screens): then the frames are only drained.
+     */
+    private val surfaceSwitch: ((displayId: Int, surface: Surface?) -> Boolean)? = null,
 ) : AgentSurface {
     private val thread = HandlerThread("agent-display").apply { start() }
     private val handler = Handler(thread.looper)
@@ -71,6 +76,10 @@ class AgentDisplay(
     /** 虚拟屏生产者的单调时钟纳秒时间戳，与整帧和缩略帧一起在 frameLock 下发布。 */
     private var frameTimestampNanos = 0L
     @Volatile private var released = false
+    /** False while this is a window behind (see [setActive]): no frame is copied, nobody reads it. */
+    @Volatile private var active = true
+    /** The surface was taken away while behind (the system stopped composing it): the last frame is stale. */
+    @Volatile private var surfaceDetached = false
 
     private val paint = Paint(Paint.FILTER_BITMAP_FLAG)
 
@@ -122,6 +131,11 @@ class AgentDisplay(
 
     private fun processLatest() {
         if (released) return
+        if (!active) {
+            // A window behind: drain the frame without copying it (an undrained queue would hold up the compositor).
+            runCatching { reader.acquireLatestImage()?.close() }
+            return
+        }
         val image = try {
             reader.acquireLatestImage()
         } catch (t: Throwable) {
@@ -150,6 +164,44 @@ class AgentDisplay(
         } finally {
             image.close()
         }
+    }
+
+    /**
+     * Build 60: a window behind stops costing ([on] false): no frame is copied, and where the shell can, the system stops
+     * composing it at all (no surface). The apps on it stay open. Back in front ([on] true) the surface returns and the
+     * old frame is forgotten, so nothing reads a picture from before it went behind.
+     */
+    fun setActive(on: Boolean) {
+        if (released || active == on) return
+        active = on
+        if (!on) {
+            surfaceDetached = runCatching { surfaceSwitch?.invoke(displayId, null) }.getOrNull() == true
+            return
+        }
+        if (surfaceDetached) {
+            // Nothing was composed while behind: the picture from before is stale. Reattaching makes a new frame.
+            synchronized(frameLock) {
+                hasFrame = false
+                frameTimestampNanos = 0L
+            }
+            _frames.value = null
+            runCatching { surfaceSwitch?.invoke(displayId, reader.surface) }
+            surfaceDetached = false
+        }
+        handler.post { schedule() }
+    }
+
+    /**
+     * Frames stream in, so any frame is current, but a window just back in front (or just made) has none yet: wait up to
+     * [timeoutMs] for the first one instead of answering "no picture".
+     */
+    override suspend fun awaitFrameSince(sinceNanos: Long, timeoutMs: Long): Boolean {
+        val deadline = SystemClock.uptimeMillis() + timeoutMs
+        while (lastFrameAt() == null) {
+            if (released || SystemClock.uptimeMillis() >= deadline) return false
+            kotlinx.coroutines.delay(FIRST_FRAME_POLL_MS)
+        }
+        return true
     }
 
     /** 最新已发布帧的单调时钟纳秒时间戳。 */
@@ -190,5 +242,6 @@ class AgentDisplay(
         const val TAG = "AgentDisplay"
         const val PREVIEW_SHORT_SIDE = 360
         const val FRAME_INTERVAL_MS = 100L
+        const val FIRST_FRAME_POLL_MS = 40L
     }
 }

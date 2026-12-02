@@ -101,7 +101,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     private val app get() = context.applicationContext as MikaApp
     private val lock = Mutex()
     private val launchScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val launchBoundary = DirectPhoneLaunchBoundary(launchScope, 10_000L, ::onLaunchSettled)
+    private val launchBoundary = DirectPhoneLaunchBoundary(launchScope, LAUNCH_ANSWER_MS, ::onLaunchSettled)
     private val pendingClose = mutableSetOf<String>()
     @Volatile private var closeAfterLaunch = false
     private val journal = File(context.filesDir, "direct-phone-audit.jsonl")
@@ -242,6 +242,16 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // The owner's screen in use is worth a line every time it starts: it should only happen on their order.
             runCatching { GadgetLink.log("link: hands $MAIN_HANDS display_mode=main (screen=main)") }
         }
+
+    /** [pkg] is open on [s]'s principal window now (the helper's task list, else the accessibility windows). */
+    private fun appOnPrincipal(s: Session, pkg: String?): Boolean {
+        if (pkg.isNullOrBlank()) return false
+        val id = s.display.current?.displayId ?: return false
+        if (runCatching { s.shell.displayOfPackage(pkg) }.getOrDefault(-1) == id) return true
+        return runCatching {
+            ScreenAccessibility.instance.value?.windowsOn(id)?.any { it.root?.packageName?.toString() == pkg }
+        }.getOrNull() == true
+    }
 
     /** [s] is the live gadget session, or the twin of it on the phone's own screen. */
     private fun isLiveGadget(s: Session): Boolean {
@@ -500,7 +510,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 }
             }
         }
-        if (name == "phone_status" || name == "phone_get_state") return lock.withLock {
+        // Build 60: status never waits for the host (a launch holds it for seconds): every field is a snapshot.
+        if (name == "phone_status" || name == "phone_get_state") return run {
             buildJsonObject {
                 put("ok", true); put("active", sessions.containsKey(owner))
                 put("writeEnabled", remoteEnabled(link) && writesEnabled(link))
@@ -858,7 +869,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     parked
                 } else {
                     AgentDisplay(shell, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
-                        context.getSystemService(DisplayManager::class.java))
+                        context.getSystemService(DisplayManager::class.java),
+                        // A window behind loses its surface on a screen the app made (build 60): nothing composed.
+                        surfaceSwitch = { id, surface -> inApp.setDisplaySurface(id, surface) })
                 }
             }
             val display: AgentScreenSlot = if (main) {
@@ -869,7 +882,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             } else if (link != null) {
                 // Build 60: the Muse's own windows, a copy of the phone inside the agent; the principal one in front.
                 AgentWindows(AGENT_WINDOWS, metrics.widthPixels, metrics.heightPixels, ::window,
-                    release = { runCatching { it.release() } }, log = { runCatching { GadgetLink.log(it) } })
+                    release = { runCatching { it.release() } }, log = { runCatching { GadgetLink.log(it) } },
+                    activate = { screen, on -> (screen as? AgentDisplay)?.setActive(on) })
             } else window() // MCP bridge sessions keep their single screen
             var physical: AndroidScreen? = null
             val lazy = LazyPhoneScreen(metrics.widthPixels, metrics.heightPixels,
@@ -1250,6 +1264,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // second opening), else the empty principal one, else a new one in front, the oldest behind giving way
             // when all are taken (see [AgentWindows]).
             (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }?.let { pkg ->
+                // A package nothing can open (a wrong name) is refused before any window moves or is made.
+                if ("user" !in args && runCatching { context.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull() == null)
+                    return GerIntentAttempt.Done(fail("app_not_found"))
                 (s.display as? AgentWindows<*>)?.prepareOpen(pkg)
             }
             // No helper: refuse now and by name, before anything is built or journaled (see [openRefusal]).
@@ -1314,9 +1331,15 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     } else try {
                         chatApprovalSlot.token = presentedToken
                         try {
-                            s.executor.run(Part.ToolCall(request, actualTool, executorTool.toString()), Origin.McpTool(sequence))
-                                .execution().content
+                            // Build 60: the work after Android took the opening is bounded, so a launch can never hold the
+                            // session for minutes (Gallery: ~2 min). A Binder call already under way still finishes.
+                            withTimeoutOrNull(LAUNCH_WORK_CAP_MS) {
+                                s.executor.run(Part.ToolCall(request, actualTool, executorTool.toString()), Origin.McpTool(sequence))
+                                    .execution().content
+                            } ?: uncertain("launch_work_timeout")
                         } finally { chatApprovalSlot.token = null }
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         auditLaunchException("launch_executor_exception", e)
                         uncertain("launch_executor_exception")
@@ -1328,8 +1351,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     })
                     // Build 60: the window chosen for this opening becomes final only now. An opening that may have
                     // happened (delivery unknown) counts as opened: never release an app, nor drop one, on a guess.
+                    // An answer that says "not opened" is checked against the window itself first: an app that arrived late
+                    // (after the wait gave up) is open there, and its window must stay.
                     if (launchTarget == DirectPhoneMainLaunch.Target.Virtual) (s.display as? AgentWindows<*>)?.settleOpen(
-                        opened = actual["ok"] == JsonPrimitive(true) || actual["error"] == JsonPrimitive("delivery_unknown"),
+                        opened = actual["ok"] == JsonPrimitive(true) || actual["error"] == JsonPrimitive("delivery_unknown") ||
+                            actual["executionUnknown"] == JsonPrimitive(true) ||
+                            appOnPrincipal(s, (args["package"] as? JsonPrimitive)?.contentOrNull),
                     )
                     actual
                 }
@@ -1500,11 +1527,19 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         /** The call argument naming the screen (build 60): absent or "agent" = the agent's window, "main" = the phone's. */
         const val SCREEN_ARG = "screen"
         const val SCREEN_MAIN = "main"
+        /**
+         * Build 60: how long an opening may take before its caller hears `start_app_timeout`. An opening in a new window
+         * (make the screen, the helper takes it, the app starts, settles and draws) passed the old 10 s on the device;
+         * 18 s still leaves the queue wait (8 s) inside the Muse's 30 s for phone.open_app.
+         */
+        const val LAUNCH_ANSWER_MS = 18_000L
+        /** The longest the work of one opening may hold the session, past the answer (build 60). */
+        const val LAUNCH_WORK_CAP_MS = 25_000L
         /** How many windows the agent keeps (build 60): the principal one in front and the rest held behind. */
         const val AGENT_WINDOWS = 5
         private const val TAG = "MikaDirectPhone"
         /** Longest a gadget command waits for the session or a free slot; shorter than every gadget command timeout. */
-        private const val GADGET_WAIT_MS = 8_000L
+        internal const val GADGET_WAIT_MS = 8_000L
 
         /** How long a gadget call waits for the maintenance loop to build a session nothing is blocking. */
         private const val SESSION_BUILD_WAIT_MS = 1_200L
