@@ -15,6 +15,8 @@ import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.a11y.VirtualScreenshot
 import com.wangzan101.mika.cap.phone.a11y.launchableApps
 import com.wangzan101.mika.cap.phone.display.AgentDisplay
+import com.wangzan101.mika.cap.phone.display.AgentScreenSlot
+import com.wangzan101.mika.cap.phone.display.AgentWindows
 import com.wangzan101.mika.cap.phone.display.AgentSurface
 import com.wangzan101.mika.cap.phone.display.LazyAgentDisplay
 import com.wangzan101.mika.cap.phone.shell.InAppShell
@@ -120,7 +122,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val link: GadgetPhoneLease?,
         val sourcesCurrent: () -> Boolean,
         val androidScreen: () -> AndroidScreen?,
-        val display: LazyAgentDisplay,
+        val display: AgentScreenSlot,
         val screen: ScreenPort,
         val tools: ToolDispatcher,
         val executor: ActionExecutor,
@@ -146,7 +148,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         var passiveTarget: PassiveTarget? = null
 
         fun close() {
-            try { display.current?.release() } finally {
+            try { display.all().forEach { runCatching { it.release() } } } finally {
                 try { releaseParked() } finally {
                     try { shell.releaseOwn() } finally { releaseBinding() }
                 }
@@ -701,6 +703,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (name != "phone_launch_app") return null
         // On the phone's own screen an app already in front is the normal case, not "in use by the user".
         if (s.main) return null
+        // An app held in one of the agent's own windows is not busy elsewhere: the opening brings its window forward.
+        val heldHere = (args["package"] as? JsonPrimitive)?.contentOrNull?.let { pkg -> (s.display as? AgentWindows<*>)?.apps?.contains(pkg) }
+        if (heldHere == true) return null
         // The user using the app on the main screen is no obstacle to opening it there.
         if (DirectPhoneMainLaunch.target(args) == DirectPhoneMainLaunch.Target.Main) return null
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
@@ -796,12 +801,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // it. It comes back as the session's screen when the helper's screen is lost and the wish returns to
             // app_owned; until then its apps read as in use by another screen, which they are.
             var parkedDisplay: AgentSurface? = null
-            val display = if (main) {
-                val (w, h) = realScreenSize(metrics.widthPixels, metrics.heightPixels)
-                LazyAgentDisplay(w, h) {
-                    MainSurface({ a11y.takeMainScreenshot() }, { realScreenSize(metrics.widthPixels, metrics.heightPixels) }, surfaceScope)
-                }.also { it.get() }
-            } else LazyAgentDisplay(
+            // One of the agent's windows: a virtual screen made on first use and rebuilt when it dies.
+            fun window() = LazyAgentDisplay(
                 metrics.widthPixels, metrics.heightPixels,
                 unhealthy = { shell.displayHealth(it.displayId) },
                 dispose = { dropped ->
@@ -825,6 +826,16 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     AgentDisplay(shell, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
                         context.getSystemService(DisplayManager::class.java))
                 }
+            }
+            val display: AgentScreenSlot = if (main) {
+                val (w, h) = realScreenSize(metrics.widthPixels, metrics.heightPixels)
+                LazyAgentDisplay(w, h) {
+                    MainSurface({ a11y.takeMainScreenshot() }, { realScreenSize(metrics.widthPixels, metrics.heightPixels) }, surfaceScope)
+                }.also { it.get() }
+            } else {
+                // Build 60: the agent's own windows, a copy of the phone inside the agent; the principal one in front.
+                AgentWindows(AGENT_WINDOWS, metrics.widthPixels, metrics.heightPixels, ::window,
+                    release = { runCatching { it.release() } }, log = { runCatching { GadgetLink.log(it) } })
             }
             var physical: AndroidScreen? = null
             val lazy = LazyPhoneScreen(metrics.widthPixels, metrics.heightPixels,
@@ -1201,6 +1212,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // The display is made BEFORE the journal marker for an opening on it: if the system refuses to create it, the
         // caller gets `unavailable` naming that, and the request_id stays usable (nothing has been committed).
         if (external == "phone_launch_app" && launchTarget == DirectPhoneMainLaunch.Target.Virtual) {
+            // Build 60: pick the agent's window for this app first: the one already holding it comes to the front (no
+            // second opening), else the empty principal one, else a new one in front, the oldest behind giving way
+            // when all are taken (see [AgentWindows]).
+            (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }?.let { pkg ->
+                (s.display as? AgentWindows<*>)?.prepareOpen(pkg)
+            }
             // No helper: refuse now and by name, before anything is built or journaled (see [openRefusal]).
             if (s.display.current == null) openRefusal(s)?.let { return GerIntentAttempt.Done(it) }
             try { s.display.get() }
@@ -1440,6 +1457,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     companion object {
         /** The hands word of a session on the phone's own screen (build 58). */
         const val MAIN_HANDS = "principal"
+        /** How many windows the agent keeps (build 60): the principal one in front and the rest held behind. */
+        const val AGENT_WINDOWS = 5
         private const val TAG = "MikaDirectPhone"
         /** Longest a gadget command waits for the session or a free slot; shorter than every gadget command timeout. */
         private const val GADGET_WAIT_MS = 8_000L

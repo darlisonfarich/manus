@@ -57,7 +57,7 @@ import com.wangzan101.mika.core.uistate.typeAndVerify
 import com.wangzan101.mika.core.uistate.relocate
 import com.wangzan101.mika.core.uistate.RELOCATE_MAX_SHIFT
 import com.wangzan101.mika.cap.phone.display.FrameMath
-import com.wangzan101.mika.cap.phone.display.LazyAgentDisplay
+import com.wangzan101.mika.cap.phone.display.AgentScreenSlot
 import com.wangzan101.mika.shell.IMikaShell
 import com.wangzan101.mika.cap.phone.shell.MainScreenWatch
 import com.wangzan101.mika.cap.phone.shell.ShellService
@@ -102,7 +102,7 @@ import kotlin.math.roundToInt
 class AndroidScreen(
     private val a11y: ScreenAccessibility,
     private val shell: IMikaShell,
-    private val display: LazyAgentDisplay,
+    private val display: AgentScreenSlot,
     /** 剪贴板暂时换成 Mika 的文字时为 true,还原后为 false;任务服务据此记下,进程意外结束后下次启动还原。 */
     private val clipHeld: (Boolean) -> Unit = {},
     /** 剪贴板是全局的:几个任务同时跑时粘贴兜底共用一把锁。 */
