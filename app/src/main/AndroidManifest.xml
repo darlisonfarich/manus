@@ -120,9 +120,13 @@
         </intent>
     </queries>
 
+    <!-- Build 58: hasFragileUserData faz o desinstalador do sistema (Configurações ou tela inicial) oferecer "manter os
+         dados do app". Marcado, a reinstalação com a mesma assinatura volta com tudo, inclusive o pareamento do link com
+         os tokens de agora. allowBackup continua false: tokens do aparelho não vão para backup na nuvem. -->
     <application
         android:name=".MikaApp"
         android:allowBackup="false"
+        android:hasFragileUserData="true"
         android:icon="@mipmap/ic_launcher"
         android:supportsRtl="true"
         android:label="@string/app_name"

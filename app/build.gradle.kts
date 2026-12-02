@@ -18,8 +18,8 @@ android {
         applicationId = "com.darlisonfarich.musemanus"
         minSdk = 30
         targetSdk = 35
-        versionCode = providers.gradleProperty("museManusVersionCode").orNull?.toInt() ?: 57
-        versionName = "0.1.56"
+        versionCode = providers.gradleProperty("museManusVersionCode").orNull?.toInt() ?: 58
+        versionName = "0.1.57"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
         // 关于页版本号后的 Beta 标记;出正式版时改成 false
@@ -107,6 +107,8 @@ kotlin {
 dependencies {
     implementation(project(":core"))
     implementation(project(":gadgetlink"))
+    // Build 58: cópia de resgate do pareamento do link (sobrevive a desinstalar). Sem Google Play services, só não há cópia.
+    implementation(libs.play.services.blockstore)
     implementation(libs.protobuf.lite)
     implementation(platform(libs.compose.bom))
     implementation(libs.compose.ui)

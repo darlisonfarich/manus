@@ -176,6 +176,12 @@ class GadgetConnectService : Service() {
             stopSelf()
             return
         }
+        // Reinstalação: a cópia de resgate tem de voltar ANTES de uma identidade nova ser sorteada aqui, senão o Muse
+        // veria outro gadget e a cópia nunca mais seria usada. Espera limitada, fora da thread principal.
+        if (PairingRescue.pending(this)) {
+            PairingRescue.restoreThen(this) { if (!destroyed) begin() }
+            return
+        }
         val state = GadgetLink.state(this)
         val identity = try {
             state.loadOrCreateIdentity()

@@ -21,6 +21,23 @@ class FrameMathTest {
         assertFalse(FrameMath.isBlack(w, h) { _, _ -> 0xff202020.toInt() })
     }
 
+    /** Dark mode as the preview really is (360x800): black page, a few thin text strokes between the old 24x24 grid points. */
+    private fun sparseDarkText(x: Int, y: Int): Int {
+        val inLine = (y in 52..53 || y in 122..123) && x in 20..200 && x % 7 != 0
+        val stem = (x == 18 || x == 210) && y in 40..130
+        return if (inLine || stem) 0xffd0d0d0.toInt() else black
+    }
+
+    @Test fun thinTextOnTrueBlackIsNotBlack() {
+        // The HyperOS dark theme paints pure black: what the old grid called "black" was a readable page.
+        assertFalse(FrameMath.isBlack(360, 800, ::sparseDarkText))
+    }
+
+    @Test fun aSecureLayerIsStillBlackEvenWithAFewStrayPixels() {
+        // SurfaceFlinger paints a FLAG_SECURE layer solid black on our display; a handful of odd pixels does not save it.
+        assertTrue(FrameMath.isBlack(360, 800) { x, y -> if (x == 100 && y in 10..20) white else black })
+    }
+
     @Test fun pageChangeDiffers() {
         val a = FrameMath.lumaGrid(w, h) { _, _ -> white }
         val b = FrameMath.lumaGrid(w, h) { _, y -> if (y < h / 2) black else white }
