@@ -80,4 +80,25 @@ class PairingRescueTest {
         assertArrayEquals(old, tiny.stored)
         assertEquals("unavailable", PairingRescue.mirrorOnce(paired(), FakeVault(failing = true)))
     }
+
+    @Test fun anExistingPairingIsCopiedAtStartWithoutWaitingForAChange() {
+        // The 0.1.57 update kept the pairing but wrote no copy: nothing changed, so the mirror never ran.
+        PairingRescue.resetForTest()
+        val state = paired()
+        val vault = FakeVault()
+        PairingRescue.seed(state.dir) { vault }
+        PairingRescue.awaitIdle()
+        assertArrayEquals(GadgetStateSnapshot.capture(state, vault.maxBytes), vault.stored)
+    }
+
+    @Test fun beforeTheCopyHadItsChanceTheMirrorWritesNothing() {
+        // A fresh install that made a new identity before the restore must not overwrite the good copy.
+        PairingRescue.resetForTest()
+        val good = "good copy".toByteArray()
+        val vault = FakeVault(stored = good)
+        PairingRescue.mirrorDir(paired().dir) { vault }
+        PairingRescue.awaitIdle()
+        assertArrayEquals(good, vault.stored)
+        assertEquals(0, vault.writes)
+    }
 }
