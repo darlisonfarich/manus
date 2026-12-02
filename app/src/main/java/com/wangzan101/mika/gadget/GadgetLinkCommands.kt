@@ -7,6 +7,7 @@ import com.darlisonfarich.gadgetlink.commands.CommandDispatcher
 import com.darlisonfarich.gadgetlink.commands.CommandSpec
 import com.darlisonfarich.gadgetlink.commands.InvokeAuditLog
 import com.darlisonfarich.gadgetlink.commands.LocalGate
+import com.darlisonfarich.gadgetlink.commands.PhoneMacro
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.core.device.toJson
@@ -65,6 +66,15 @@ object GadgetLinkCommands {
                     }
                 },
             ) { name, args -> host.callGadget(lease, name, args) },
+            // phone.macro: a tarefa inteira numa viagem. Cada passo passa pelas MESMAS portas dos comandos
+            // avulsos (leitura passiva checada + ação com request_id próprio): nenhum portão a menos.
+            extraCommands = listOf(
+                PhoneMacro.spec(
+                    device = { GadgetPhoneMacroDevice(note = { GadgetLink.log(it) }, read = { host.readForGadget(lease, false, false) }) { name, args -> host.callGadget(lease, name, args) } },
+                    replayScope = lease::scope,
+                    note = { GadgetLink.log(it) },
+                ),
+            ),
         )
     }
 
