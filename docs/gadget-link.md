@@ -228,6 +228,6 @@ A tela do próprio telefone só entra quando a chamada pede `screen=main` (leitu
 - **Teclas**: VOLTAR, HOME, recentes, notificações, ajustes rápidos, bloquear e print pelas ações globais; ENTER pela ação do teclado no campo focado (`ACTION_IME_ENTER`); apagar, tab, espaço, esc, início/fim e página acima/abaixo pelo editor de entrada (Android 13+).
 - **Tela apagada ou bloqueada**: a leitura responde `device_locked` ou `screen_off` para o Muse acordar ou desbloquear, em vez de ler a tela de bloqueio.
 
-Diagnóstico da sessão na tela principal: `link: hands principal display_mode=main`.
+Diagnóstico: a primeira chamada com `screen=main` de uma sessão grava `link: hands principal display_mode=main (screen=main)`; o agente só deve chegar nela por ordem do dono.
 
 Bancos: o modo principal tirava do caminho o que é do Muse Manus e banco costuma rejeitar (tela virtual visível a outros apps, depuração e opções do desenvolvedor ligadas); com as janelas do agente e o ajudante de volta (build 60), as duas voltam a existir. Um serviço de acessibilidade ativo de app instalado por fora continua visível para quem procura: o app não se disfarça de ferramenta de acessibilidade nem se esconde. Telas de banco com `FLAG_SECURE` não são lidas pelo agente; pagamento e senha continuam pedindo o dono.

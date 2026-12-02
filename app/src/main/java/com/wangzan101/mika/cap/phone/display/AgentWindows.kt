@@ -7,8 +7,13 @@ package com.wangzan101.mika.cap.phone.display
  *
  * Opening an app ([prepareOpen]) picks the window before the opening: an app already held in a window brings that
  * window to the front instead of opening again; otherwise the principal window takes it when it has no app yet, or a
- * new window is made in front. When all [max] are taken, the oldest window behind is released (its apps close with it)
- * and a new one takes its place.
+ * new window is made in front. When all [max] are taken, the oldest window behind gives way to the new one.
+ *
+ * The choice is provisional until [settleOpen] says whether the app really opened (the opening can still be refused
+ * after the choice: an app blocked by the owner, an approval denied, a screen the system refused). Only an opening that
+ * happened releases the oldest window (its apps close with it); one that did not drops the new window and leaves every
+ * window as it was. A choice left unsettled (refused before it reached the launch) counts as not opened at the next
+ * [prepareOpen].
  *
  * Each window is a [LazyDisplay] made by [newSlot]: its screen is built on first use and rebuilt when it dies, like the
  * single screen before. [release] frees a window's screen when it leaves the set. Thread-safe.
@@ -41,9 +46,13 @@ class AgentWindows<T : Any>(
 
     private class Window<T : Any>(val slot: LazyDisplay<T>, var app: String?)
 
+    /** An opening chosen but not settled yet: what to undo or to finish (see [settleOpen]). */
+    private class Pending<T : Any>(val made: Window<T>?, val labeled: Window<T>?, val oldest: Window<T>?)
+
     private val lock = Any()
     /** Front first: [0] is the principal window, then the ones behind, most recently used first. */
     private val windows = ArrayList<Window<T>>()
+    private var pending: Pending<T>? = null
 
     private fun principal(): Window<T> = synchronized(lock) {
         windows.firstOrNull() ?: Window(newSlot(), null).also { windows.add(it) }
@@ -72,9 +81,9 @@ class AgentWindows<T : Any>(
     /** The apps held, principal first (null = a window with no app yet). */
     val apps: List<String?> get() = synchronized(lock) { windows.map { it.app } }
 
-    /** Picks the window [app] opens in, before the opening (see the class comment). */
+    /** Picks the window [app] opens in, before the opening (see the class comment); [settleOpen] makes it final. */
     fun prepareOpen(app: String): Placement {
-        var released: Window<T>? = null
+        settleOpen(opened = false) // a choice never settled was refused before it reached the launch
         val placement = synchronized(lock) {
             val held = windows.indexOfFirst { it.app == app }
             when {
@@ -85,18 +94,41 @@ class AgentWindows<T : Any>(
                 }
                 windows.firstOrNull()?.app == null && windows.isNotEmpty() -> {
                     windows[0].app = app
+                    pending = Pending(made = null, labeled = windows[0], oldest = null)
                     Placement.FirstInWindow
                 }
                 else -> {
-                    if (windows.size >= max) released = windows.removeAt(windows.lastIndex)
-                    windows.add(0, Window(newSlot(), app))
-                    released?.let { Placement.Rotated(it.app) } ?: Placement.NewWindow
+                    // The oldest window behind stays until the opening happened (see [settleOpen]).
+                    val oldest = if (windows.size >= max) windows.last() else null
+                    val made = Window(newSlot(), app)
+                    windows.add(0, made)
+                    pending = Pending(made = made, labeled = null, oldest = oldest)
+                    oldest?.let { Placement.Rotated(it.app) } ?: Placement.NewWindow
                 }
             }
         }
-        released?.slot?.current?.let { screen -> runCatching { release(screen) } }
         if (placement != Placement.InFront) note()
         return placement
+    }
+
+    /**
+     * The opening chosen by [prepareOpen] happened ([opened]) or not. Happened: the oldest window behind, if one gave way,
+     * is released now. Did not: the new window is dropped (its screen released if it was made) and the principal window
+     * that had no app gets none, so every window is as it was. Nothing pending: nothing to do.
+     */
+    fun settleOpen(opened: Boolean) {
+        val toRelease = synchronized(lock) {
+            val p = pending ?: return
+            pending = null
+            if (opened) {
+                p.oldest?.takeIf { windows.remove(it) }
+            } else {
+                p.labeled?.app = null
+                p.made?.takeIf { windows.remove(it) }
+            }
+        }
+        toRelease?.slot?.current?.let { screen -> runCatching { release(screen) } }
+        if (toRelease != null || !opened) note()
     }
 
     private fun note() {

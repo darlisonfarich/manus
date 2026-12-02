@@ -237,7 +237,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
 
     /** [base]'s hands on the phone's own screen, made on first use (see [Session.twin]). */
     private suspend fun mainTwin(base: Session, now: Long): Session =
-        base.twin ?: create(base.owner, now, base.link, main = true).also { base.twin = it }
+        base.twin ?: create(base.owner, now, base.link, main = true).also {
+            base.twin = it
+            // The owner's screen in use is worth a line every time it starts: it should only happen on their order.
+            runCatching { GadgetLink.log("link: hands $MAIN_HANDS display_mode=main (screen=main)") }
+        }
 
     /** [s] is the live gadget session, or the twin of it on the phone's own screen. */
     private fun isLiveGadget(s: Session): Boolean {
@@ -654,7 +658,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val binding = if (external == "phone_volume" || external == "phone_media") {
             val keyName = scopedKeyFor(external, raw) ?: return fail("invalid_arguments")
             buildJsonObject { put("key", keyName) }
-        } else JsonObject(raw.filterKeys { it != "request_id" && it != "approval_token" })
+        } else JsonObject(raw.filterKeys { it != "request_id" && it != "approval_token" && it != SCREEN_ARG })
         val token = chatApprovalStore.tokens.issue(directOwner(owner), internal, binding, "direct")
         audit(digest("issue|" + owner + "|" + internal), "approval_issue", internal)
         return buildJsonObject {
@@ -807,7 +811,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     private suspend fun create(owner: String, now: Long, link: GadgetPhoneLease? = null, main: Boolean = false): Session {
         val services = PhoneServices.of(context)
         // Build 60: the agent works on its own virtual screens, invisible to the owner; the phone's own screen ([main],
-        // the build-59 mode: accessibility only, no helper) is used only for a call that names it (target=main).
+        // the build-59 mode: accessibility only, no helper) is used only for a call that names it (screen=main).
         // Android reserves opening another app on a screen of ours for the shell, so on the agent's screens the helper
         // opens the apps (InAppShell.launch); the accessibility service reads, taps and types.
         // Holding the shared connection keeps asking the watchdog for the optional helper; nothing waits on it.
@@ -862,11 +866,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 LazyAgentDisplay(w, h) {
                     MainSurface({ a11y.takeMainScreenshot() }, { realScreenSize(metrics.widthPixels, metrics.heightPixels) }, surfaceScope)
                 }.also { it.get() }
-            } else {
-                // Build 60: the agent's own windows, a copy of the phone inside the agent; the principal one in front.
+            } else if (link != null) {
+                // Build 60: the Muse's own windows, a copy of the phone inside the agent; the principal one in front.
                 AgentWindows(AGENT_WINDOWS, metrics.widthPixels, metrics.heightPixels, ::window,
                     release = { runCatching { it.release() } }, log = { runCatching { GadgetLink.log(it) } })
-            }
+            } else window() // MCP bridge sessions keep their single screen
             var physical: AndroidScreen? = null
             val lazy = LazyPhoneScreen(metrics.widthPixels, metrics.heightPixels,
                 listApps = { withContext(Dispatchers.IO) { launchableApps(context.packageManager, context.packageName) } },
@@ -1260,8 +1264,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // from the exact-args digest the token was bound to at issuance.
         val presentedToken = (args["approval_token"] as? JsonPrimitive)?.contentOrNull
         // `target` is this host's own routing argument for an opening; for phone_tap it is a real argument.
+        // `screen` (build 60) only picks the session: a batch step may carry it too, and it never reaches the executor.
         val clean = JsonObject(actionArgs.filterKeys {
-            it != "request_id" && it != "approval_token" && !(external == "phone_launch_app" && it == "target")
+            it != "request_id" && it != "approval_token" && it != SCREEN_ARG && !(external == "phone_launch_app" && it == "target")
         })
         // GER PR-7: volume/media execute as one scoped phone_press_key whose
         // arguments are the translated {key} object — the same shape the
@@ -1321,6 +1326,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                         actual["error"] == JsonPrimitive("delivery_unknown") -> "unknown"
                         else -> "not_applied"
                     })
+                    // Build 60: the window chosen for this opening becomes final only now. An opening that may have
+                    // happened (delivery unknown) counts as opened: never release an app, nor drop one, on a guess.
+                    if (launchTarget == DirectPhoneMainLaunch.Target.Virtual) (s.display as? AgentWindows<*>)?.settleOpen(
+                        opened = actual["ok"] == JsonPrimitive(true) || actual["error"] == JsonPrimitive("delivery_unknown"),
+                    )
                     actual
                 }
             } catch (e: CancellationException) { throw e }

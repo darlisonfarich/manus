@@ -21,8 +21,9 @@ class AgentWindowsTest {
         log = { logs += it },
     )
 
+    /** An opening that happened: the window is chosen, its screen built, the launch reports success. */
     private fun AgentWindows<Screen>.open(app: String): AgentWindows.Placement =
-        prepareOpen(app).also { runBlocking { get() } } // the opening builds the principal window's screen
+        prepareOpen(app).also { runBlocking { get() }; settleOpen(opened = true) }
 
     @Test fun theFirstAppTakesThePrincipalWindowAndTheNextOnesOpenInFront() {
         val w = windows()
@@ -50,7 +51,10 @@ class AgentWindowsTest {
         assertEquals(listOf("e", "d", "c", "b", "a"), w.apps)
         // "a" is used again: it is the most recent now, "b" is the oldest behind.
         w.prepareOpen("a")
-        assertEquals(AgentWindows.Placement.Rotated("b"), w.open("f"))
+        assertEquals(AgentWindows.Placement.Rotated("b"), w.prepareOpen("f"))
+        assertTrue(released.isEmpty()) // nothing closes before the opening happened
+        runBlocking { w.get() }
+        w.settleOpen(opened = true)
         assertEquals(listOf("f", "a", "e", "d", "c"), w.apps)
         assertEquals(listOf(2), released) // b's screen was the second made
         assertTrue(logs.last().startsWith("link: windows principal=f fundo=a,e,d,c (5/5)"))
@@ -73,5 +77,37 @@ class AgentWindowsTest {
         val w = windows()
         w.open("a"); w.open("b"); w.open("c")
         assertEquals(setOf(1, 2, 3), w.all().map { it.id }.toSet())
+    }
+
+    @Test fun aRefusedOpeningWithAllWindowsTakenClosesNothing() {
+        val w = windows(max = 3)
+        for (app in listOf("a", "b", "c")) w.open(app)
+        assertEquals(AgentWindows.Placement.Rotated("a"), w.prepareOpen("blocked.app"))
+        runBlocking { w.get() } // the new window's screen was already built when the refusal came
+        w.settleOpen(opened = false)
+        assertEquals(listOf("c", "b", "a"), w.apps)
+        assertEquals(listOf(4), released) // only the new, empty window's screen
+        assertEquals(3, w.current?.id) // the principal window is the one before the attempt
+    }
+
+    @Test fun anOpeningRefusedBeforeTheLaunchIsUndoneAtTheNextOne() {
+        val w = windows(max = 2)
+        w.open("a"); w.open("b")
+        w.prepareOpen("never.launched") // refused before the launch: nobody settles it
+        assertEquals(AgentWindows.Placement.Rotated("a"), w.prepareOpen("c"))
+        runBlocking { w.get() }
+        w.settleOpen(opened = true)
+        assertEquals(listOf("c", "b"), w.apps)
+        assertEquals(listOf(1), released) // only "a", which gave way to an opening that happened
+    }
+
+    @Test fun theEmptyPrincipalWindowGivesBackTheNameOfAnAppThatDidNotOpen() {
+        val w = windows()
+        runBlocking { w.get() }
+        assertEquals(AgentWindows.Placement.FirstInWindow, w.prepareOpen("blocked.app"))
+        w.settleOpen(opened = false)
+        assertEquals(listOf(null), w.apps)
+        assertTrue(released.isEmpty())
+        assertEquals(AgentWindows.Placement.FirstInWindow, w.open("calc"))
     }
 }

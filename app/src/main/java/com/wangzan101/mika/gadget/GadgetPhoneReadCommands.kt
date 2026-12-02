@@ -7,6 +7,8 @@ import com.darlisonfarich.gadgetlink.commands.ErrorCode
 import com.darlisonfarich.gadgetlink.commands.PhoneCatalog
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonPrimitive
 
 internal object GadgetPhoneReadCommands {
@@ -29,7 +31,7 @@ internal object GadgetPhoneReadCommands {
         read: suspend (screenshot: Boolean, full: Boolean) -> JsonObject,
     ): List<CommandSpec> {
         fun reader(params: JsonObject): suspend (Boolean, Boolean) -> JsonObject =
-            if (params["screen"]?.jsonPrimitive?.content == "main") readMain ?: throw CommandException(ErrorCode.UNAVAILABLE, "screen_main_unavailable")
+            if ((params["screen"] as? JsonPrimitive)?.contentOrNull == "main") readMain ?: throw CommandException(ErrorCode.UNAVAILABLE, "screen_main_unavailable")
             else read
         val screen = mapOf("screen" to GadgetPhoneActions.screenParam)
         fun noted(name: String, block: () -> JsonObject): JsonObject = try {
