@@ -128,6 +128,7 @@ internal object PairingRescue {
         }
         worker.execute {
             val outcome = runCatching { restore(GadgetState(dir), vault()) }.getOrDefault(Outcome.UNAVAILABLE)
+            blockStoreWord = outcome.word
             runCatching { GadgetLink.log("link: rescue ${outcome.word}") }
             val queued = synchronized(lock) {
                 running = false
@@ -175,7 +176,109 @@ internal object PairingRescue {
     fun mirror(context: Context) {
         val app = context.applicationContext
         mirrorDir(GadgetLink.stateDir(app)) { vaultFactory(app) }
+        mirrorHelperDir(GadgetLink.stateDir(app)) { helperVaultFactory(app) }
     }
+
+    // -- Build 65: a segunda cópia, com o ajudante -----------------------------------------------------------------------
+    //
+    // A reinstalação de 03/12 voltou sem pareamento: a Block Store não devolveu nada (nunca provada neste aparelho) e o
+    // motivo saiu do registro. A segunda cópia fica com o ajudante (shell), fora dos dados do app ([HelperRescueVault]).
+    // Regras, para nunca trazer de volta o que não devia:
+    //  - ela só guarda link PAREADO: a identidade nova e sem pareamento de uma reinstalação nunca a sobrescreve;
+    //  - ela é apagada quando o pareamento some com o app aberto (o dono desfez o link, ou o Muse o recusou), então um
+    //    link desfeito não volta;
+    //  - ela volta só por cima de link SEM pareamento e com o pareamento por Bluetooth parado ([setupIdle]), e o link
+    //    religa com a identidade trazida.
+
+    @Volatile internal var helperVaultFactory: (Context) -> RescueVault = { HelperRescueVault(it) }
+    /** O link estava pareado na última vez que a cópia do ajudante olhou, nesta execução (null: ainda não olhou). */
+    @Volatile private var helperSawPaired: Boolean? = null
+    private val helperQueued = AtomicBoolean(false)
+    @Volatile private var blockStoreWord: String? = null
+    @Volatile private var helperWord: String? = null
+    @Volatile private var helperAt: Long = 0L
+
+    /**
+     * Puro: acompanha a cópia do ajudante. Pareado: grava. Sem pareamento depois de ter estado pareado ([sawPaired]):
+     * apaga. Sem pareamento desde o começo (reinstalação, link nunca pareado): não toca, e a resposta é null.
+     */
+    fun mirrorHelperOnce(state: GadgetState, vault: RescueVault, sawPaired: Boolean?): String? = try {
+        when {
+            GadgetStateSnapshot.isPaired(state) ->
+                GadgetStateSnapshot.capture(state, vault.maxBytes)?.let { vault.write(it); "stored" } ?: "too_big"
+            sawPaired == true -> { vault.clear(); "cleared" }
+            else -> null
+        }
+    } catch (_: Exception) {
+        "unavailable"
+    }
+
+    /** Puro: traz a cópia do ajudante para um link sem pareamento (ver [GadgetStateSnapshot.restoreOverUnpaired]). */
+    fun restoreFromHelperOnce(state: GadgetState, vault: RescueVault): Outcome {
+        if (GadgetStateSnapshot.isPaired(state)) return Outcome.LOCAL_STATE
+        val bytes = try {
+            vault.read(READ_TIMEOUT_MS)
+        } catch (_: Exception) {
+            return Outcome.UNAVAILABLE
+        }?.takeIf { it.isNotEmpty() } ?: return Outcome.NO_COPY
+        return when (GadgetStateSnapshot.restoreOverUnpaired(state, bytes)) {
+            GadgetStateSnapshot.Restore.Restored -> Outcome.RESTORED
+            GadgetStateSnapshot.Restore.LocalStateExists -> Outcome.LOCAL_STATE
+            is GadgetStateSnapshot.Restore.Invalid -> Outcome.INVALID
+        }
+    }
+
+    internal fun mirrorHelperDir(dir: File, vault: () -> RescueVault) {
+        if (!helperQueued.compareAndSet(false, true)) return
+        worker.execute {
+            helperQueued.set(false)
+            val state = GadgetState(dir)
+            val word = runCatching { mirrorHelperOnce(state, vault(), helperSawPaired) }.getOrDefault("unavailable")
+            if (word != "unavailable") helperSawPaired = GadgetStateSnapshot.isPaired(state)
+            word?.let { noteHelper("copy $it") }
+        }
+    }
+
+    /** O pareamento por Bluetooth não está em andamento: trocar a identidade agora não atrapalha o dono. */
+    private fun setupIdle(): Boolean = GadgetLink.phase.value.let { it == GadgetLink.Phase.OFF || it == GadgetLink.Phase.ERROR }
+
+    /**
+     * O ajudante acabou de subir (ver MikaApp). Link pareado: a cópia dele é gravada agora (o token pode ter girado com o
+     * ajudante fora). Sem pareamento e sem pareamento por Bluetooth em andamento: a cópia volta e o link religa sozinho.
+     */
+    fun onHelperUp(context: Context) {
+        val app = context.applicationContext
+        val dir = GadgetLink.stateDir(app)
+        worker.execute {
+            val state = GadgetState(dir)
+            if (GadgetStateSnapshot.isPaired(state)) {
+                mirrorHelperDir(dir) { helperVaultFactory(app) }
+                return@execute
+            }
+            if (!setupIdle()) return@execute
+            val outcome = runCatching { restoreFromHelperOnce(state, helperVaultFactory(app)) }.getOrDefault(Outcome.UNAVAILABLE)
+            noteHelper(outcome.word)
+            if (outcome == Outcome.RESTORED) {
+                helperSawPaired = true
+                // A Block Store passa a acompanhar o gadget trazido.
+                synchronized(lock) { settled = true }
+                mirrorDir(dir) { vaultFactory(app) }
+                post { runCatching { GadgetConnectService.restartAfterRescue(app) } }
+            }
+        }
+    }
+
+    private fun noteHelper(word: String) {
+        val changed = word != helperWord
+        helperWord = word
+        helperAt = System.currentTimeMillis()
+        if (changed) runCatching { GadgetLink.log("link: rescue helper $word") }
+    }
+
+    /** A linha fixa do Diagnóstico: o que cada cópia fez por último nesta execução, em vocabulário fixo. */
+    fun diagnosticsLine(format: (Long) -> String): String =
+        "block store: ${blockStoreWord ?: "not needed"}${lastMirror?.let { " (copy $it)" } ?: ""} · " +
+            "helper: ${helperWord?.let { "$it at ${format(helperAt)}" } ?: "waiting for the helper"}"
 
     internal fun mirrorDir(dir: File, vault: () -> RescueVault) {
         if (!synchronized(lock) { settled && !running }) return
@@ -206,5 +309,8 @@ internal object PairingRescue {
             waiting.clear()
         }
         lastMirror = null
+        helperSawPaired = null
+        helperWord = null
+        blockStoreWord = null
     }
 }

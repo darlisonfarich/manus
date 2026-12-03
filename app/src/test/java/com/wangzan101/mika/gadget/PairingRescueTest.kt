@@ -149,4 +149,45 @@ class PairingRescueTest {
             PairingRescue.post = original
         }
     }
+    // -- Build 65: a segunda cópia, com o ajudante ----------------------------------------------------------------------
+
+    @Test fun theHelperCopyFollowsOnlyAPairedLink() {
+        val helper = FakeVault()
+        assertEquals("stored", PairingRescue.mirrorHelperOnce(paired(), helper, sawPaired = null))
+        val stored = helper.stored!!
+        // A reinstalação sobe sem pareamento e sorteia outra identidade: a cópia boa não é tocada.
+        val reinstalled = GadgetState(tmp.newFolder()).apply { loadOrCreateIdentity() }
+        assertNull(PairingRescue.mirrorHelperOnce(reinstalled, helper, sawPaired = false))
+        assertArrayEquals(stored, helper.stored)
+    }
+
+    @Test fun aLinkUndoneWithTheAppOpenTakesTheHelperCopyWithIt() {
+        val helper = FakeVault()
+        val state = paired()
+        PairingRescue.mirrorHelperOnce(state, helper, sawPaired = null)
+        state.delete(GadgetState.PAIRING_FILE)
+        assertEquals("cleared", PairingRescue.mirrorHelperOnce(state, helper, sawPaired = true))
+        assertNull(helper.stored)
+    }
+
+    @Test fun aReinstallThatCameUpUnpairedGetsTheSameGadgetBackFromTheHelper() {
+        val helper = FakeVault()
+        PairingRescue.mirrorHelperOnce(paired(), helper, sawPaired = null)
+        val reinstalled = GadgetState(tmp.newFolder()).apply { loadOrCreateIdentity() }
+        assertEquals(PairingRescue.Outcome.RESTORED, PairingRescue.restoreFromHelperOnce(reinstalled, helper))
+        assertEquals("02:a4:35:c4:a4:35", reinstalled.loadOrCreateIdentity().mac)
+        assertTrue(GadgetStateSnapshot.isPaired(reinstalled))
+    }
+
+    @Test fun theHelperCopyNeverTouchesAPairedLinkAndSaysWhenItIsAway() {
+        val helper = FakeVault()
+        PairingRescue.mirrorHelperOnce(paired(), helper, sawPaired = null)
+        assertEquals(PairingRescue.Outcome.LOCAL_STATE, PairingRescue.restoreFromHelperOnce(paired(), helper))
+        val unpaired = GadgetState(tmp.newFolder()).apply { loadOrCreateIdentity() }
+        assertEquals(PairingRescue.Outcome.NO_COPY, PairingRescue.restoreFromHelperOnce(unpaired, FakeVault()))
+        assertEquals(PairingRescue.Outcome.NO_COPY, PairingRescue.restoreFromHelperOnce(unpaired, FakeVault(stored = ByteArray(0))))
+        assertEquals(PairingRescue.Outcome.UNAVAILABLE, PairingRescue.restoreFromHelperOnce(unpaired, FakeVault(failing = true)))
+        assertEquals("unavailable", PairingRescue.mirrorHelperOnce(paired(), FakeVault(failing = true), sawPaired = null))
+        assertFalse(GadgetStateSnapshot.isPaired(unpaired))
+    }
 }

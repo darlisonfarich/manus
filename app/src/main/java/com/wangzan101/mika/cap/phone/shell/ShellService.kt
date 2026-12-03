@@ -1188,6 +1188,42 @@ class ShellService(
         3
     }
 
+    /**
+     * Build 65: the link's rescue copy kept as shell, where uninstalling the app does not reach (the app's own data and its
+     * Block Store copy are not enough: the 03/12 reinstall came back unpaired). One fixed file, directory 0700 and file 0600
+     * owned by shell: no app can read it, only shell (that is, whoever already has adb on this phone). Written atomically.
+     */
+    private val rescueDir = java.io.File("/data/local/tmp/muse-manus")
+    private val rescueFile = java.io.File(rescueDir, "link-rescue.json")
+
+    override fun saveLinkRescue(data: ByteArray?): Boolean = try {
+        if (data == null || data.isEmpty() || data.size > RESCUE_MAX_BYTES) false else synchronized(rescueFile) {
+            rescueDir.mkdirs()
+            android.system.Os.chmod(rescueDir.path, 0b111_000_000) // 0700
+            val tmp = java.io.File(rescueDir, "link-rescue.json.tmp")
+            tmp.outputStream().use { out -> out.write(data); out.fd.sync() }
+            android.system.Os.chmod(tmp.path, 0b110_000_000) // 0600
+            tmp.renameTo(rescueFile)
+        }
+    } catch (t: Throwable) {
+        Log.e(TAG, "saveLinkRescue failed", t)
+        false
+    }
+
+    override fun loadLinkRescue(): ByteArray? = try {
+        synchronized(rescueFile) { if (rescueFile.isFile) rescueFile.readBytes().takeIf { it.size in 1..RESCUE_MAX_BYTES } else null }
+    } catch (t: Throwable) {
+        Log.e(TAG, "loadLinkRescue failed", t)
+        null
+    }
+
+    override fun clearLinkRescue(): Boolean = try {
+        synchronized(rescueFile) { !rescueFile.exists() || rescueFile.delete() }
+    } catch (t: Throwable) {
+        Log.e(TAG, "clearLinkRescue failed", t)
+        false
+    }
+
     /** 自有虚拟屏上的 Ctrl+A / Ctrl+V,同时发送修饰键按下和抬起;松开修饰键失败不会把已经发出的正文判成未发送。 */
     override fun injectCtrlKey(displayId: Int, keyCode: Int): Int {
         if (!ownDisplay(displayId)) return AsciiTextKeys.NOT_SENT
@@ -1782,6 +1818,8 @@ class ShellService(
         private const val STROKE_MAX_MS = 10_000L
         private const val CMD_TIMEOUT_S = 10L
         private const val COMMAND_OUTPUT_MAX = 64 * 1024
+        /** Build 65: the link's rescue copy is a few KiB; this bounds what the helper writes or hands back. */
+        const val RESCUE_MAX_BYTES = 64 * 1024
         private const val READER_JOIN_MS = 1_000L
         private val MODE_RE = Regex("[a-z_]+")
         private const val PER_USER_RANGE = 100_000

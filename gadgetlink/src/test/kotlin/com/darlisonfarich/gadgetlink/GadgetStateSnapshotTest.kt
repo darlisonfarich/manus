@@ -127,4 +127,38 @@ class GadgetStateSnapshotTest {
         assertEquals(JsonPrimitive(1), json["v"])
         assertArrayEquals(bytes, GadgetStateSnapshot.capture(paired())!!)
     }
+    // Build 65: a cópia do ajudante volta por cima da identidade nova que o link sorteou antes de o ajudante subir.
+    @Test fun theHelperCopyReplacesAnUnpairedIdentityAndBringsThePairingBack() {
+        val bytes = GadgetStateSnapshot.capture(paired())!!
+        val fresh = GadgetState(tmp.newFolder())
+        val sorted = fresh.loadOrCreateIdentity()
+        assertTrue(sorted.mac != mac)
+        assertEquals(GadgetStateSnapshot.Restore.Restored, GadgetStateSnapshot.restoreOverUnpaired(fresh, bytes))
+        assertEquals(mac, (fresh.loadJson(GadgetState.IDENTITY_FILE)!!["mac"] as JsonPrimitive).content)
+        assertEquals(pairingJson(), fresh.pairing())
+        assertEquals(token, fresh.sdkToken())
+        assertTrue(GadgetStateSnapshot.isPaired(fresh))
+    }
+
+    @Test fun aPairedLinkIsNeverReplacedByTheHelperCopy() {
+        val other = GadgetState(tmp.newFolder()).apply {
+            saveJson(GadgetState.IDENTITY_FILE, buildJsonObject { put("mac", "02:00:00:00:00:01") })
+            saveJson(GadgetState.PAIRING_FILE, pairingJson())
+        }
+        val bytes = GadgetStateSnapshot.capture(paired())!!
+        assertEquals(GadgetStateSnapshot.Restore.LocalStateExists, GadgetStateSnapshot.restoreOverUnpaired(other, bytes))
+        assertEquals("02:00:00:00:00:01", (other.loadJson(GadgetState.IDENTITY_FILE)!!["mac"] as JsonPrimitive).content)
+    }
+
+    @Test fun aCopyWithoutPairingDoesNotSwapOneIdentityForAnother() {
+        val unpairedCopy = GadgetStateSnapshot.capture(GadgetState(tmp.newFolder()).apply {
+            saveJson(GadgetState.IDENTITY_FILE, buildJsonObject { put("mac", mac) })
+        })!!
+        val fresh = GadgetState(tmp.newFolder())
+        val sorted = fresh.loadOrCreateIdentity()
+        assertTrue(GadgetStateSnapshot.restoreOverUnpaired(fresh, unpairedCopy) is GadgetStateSnapshot.Restore.Invalid)
+        assertEquals(sorted.mac, (fresh.loadJson(GadgetState.IDENTITY_FILE)!!["mac"] as JsonPrimitive).content)
+        assertTrue(GadgetStateSnapshot.restoreOverUnpaired(fresh, "{}".toByteArray()) is GadgetStateSnapshot.Restore.Invalid)
+        assertNull(fresh.pairing())
+    }
 }

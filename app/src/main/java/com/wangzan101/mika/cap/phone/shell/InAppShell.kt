@@ -457,6 +457,11 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
     override fun mediaSessions(): Bundle? = null
     override fun mediaPlayFromSearch(packageName: String, query: String): Int = 2
 
+    /** Build 65: the copy that outlives uninstalling lives with the helper (shell); the app alone keeps none. */
+    override fun saveLinkRescue(data: ByteArray?): Boolean = false
+    override fun loadLinkRescue(): ByteArray? = null
+    override fun clearLinkRescue(): Boolean = false
+
     // The accessibility gestures were already tried by the caller; raw injection is the helper's.
     override fun injectTap(displayId: Int, x: Int, y: Int): Boolean = false
     override fun injectStroke(displayId: Int, xs: IntArray, ys: IntArray, times: LongArray): Boolean = false
