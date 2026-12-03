@@ -12,6 +12,9 @@ import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.media.AudioManager
 import android.media.AudioPlaybackConfiguration
+import android.media.MediaMetadata
+import android.media.session.MediaController
+import android.media.session.MediaSessionManager
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.net.Uri
@@ -1149,6 +1152,41 @@ class ShellService(
             putBoolean("muted", audio.isStreamMute(AudioManager.STREAM_MUSIC))
         }
     }.getOrNull()
+
+    /**
+     * Build 64: the phone's media sessions, as shell (MEDIA_CONTENT_CONTROL lets it list every app's session, which the app
+     * itself cannot without a notification listener). Read-only; see IMikaShell.mediaSessions for the shape.
+     */
+    private fun mediaControllers(): List<MediaController> =
+        context.getSystemService(MediaSessionManager::class.java).getActiveSessions(null)
+
+    override fun mediaSessions(): Bundle? = try {
+        val sessions = mediaControllers()
+        Bundle().apply {
+            putStringArray("packages", sessions.map { it.packageName }.toTypedArray())
+            putIntArray("states", sessions.map { it.playbackState?.state ?: 0 }.toIntArray())
+            putLongArray("actions", sessions.map { it.playbackState?.actions ?: 0L }.toLongArray())
+            putStringArray("titles", sessions.map { it.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) }.toTypedArray())
+            putStringArray("artists", sessions.map { m ->
+                m.metadata?.let { it.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: it.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) }
+            }.toTypedArray())
+            putStringArray("errors", sessions.map { it.playbackState?.errorMessage?.toString() }.toTypedArray())
+        }
+    } catch (t: Throwable) {
+        Log.e(TAG, "mediaSessions failed", t)
+        null
+    }
+
+    override fun mediaPlayFromSearch(packageName: String, query: String): Int = try {
+        val session = mediaControllers().firstOrNull { it.packageName == packageName }
+        if (session == null) 1 else {
+            session.transportControls.playFromSearch(query, Bundle())
+            0
+        }
+    } catch (t: Throwable) {
+        Log.e(TAG, "mediaPlayFromSearch failed", t)
+        3
+    }
 
     /** 自有虚拟屏上的 Ctrl+A / Ctrl+V,同时发送修饰键按下和抬起;松开修饰键失败不会把已经发出的正文判成未发送。 */
     override fun injectCtrlKey(displayId: Int, keyCode: Int): Int {

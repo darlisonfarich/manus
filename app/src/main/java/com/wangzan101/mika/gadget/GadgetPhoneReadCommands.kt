@@ -43,7 +43,11 @@ internal object GadgetPhoneReadCommands {
         return listOf(
             CommandSpec(
                 name = "phone.get_tree",
-                description = "Passively read sanitized accessibility elements on the existing phone session's virtual display.",
+                description = "Passively read sanitized accessibility elements on the existing phone session's virtual display. " +
+                    "`opened` reports an app the last step made appear elsewhere (pulledBack: it is in your window now; " +
+                    "needsUser: a screen only the owner handles). local_gate_denied app_needs_user: the app is showing a " +
+                    "login/password/verification only the owner can handle; ask the owner whether to open it on their " +
+                    "screen (phone.open_app target main) instead of reading again.",
                 optional = mapOf("detail" to PhoneCatalog.TREE_DETAIL) + screen,
                 timeoutMs = 30_000,
                 writes = false,

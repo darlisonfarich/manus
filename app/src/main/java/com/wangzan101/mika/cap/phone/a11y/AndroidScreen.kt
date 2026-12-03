@@ -1123,6 +1123,9 @@ class AndroidScreen(
         // 打开前最上面的窗口:之后冒出来的才可能是这次打开引起的选择框(上次没选、又打开一次时还是同一个选择框)
         val before = if (hasDisplay) topWindowPackage().takeIf { it != chooserPackage } else null
         var id = display.get().displayId
+        // Build 64 (sessão do Muse): vigiar a tela do dono também na abertura. O Spotify deslogado abriu na janela do agente e
+        // 0,9 s depois jogou o login na tela principal; sem vigia ninguém viu, e o Muse leu uma janela vazia seis vezes.
+        val spillWatch = if (parkNeedsUser) armSpillWatch() else null
         // 画面新鲜度从这次启动开始算:之后的截图、认字只认这之后到的帧(见 FrameFreshness)
         val startedAt = System.nanoTime()
         beforeOpen(packageName, user)
@@ -1158,8 +1161,13 @@ class AndroidScreen(
         }
         // 同一个 App 只是回到已有静态页时可能不会来新帧,旧帧仍就是当前画面;冷启动、另一份用户或换 App 必须等新帧。
         val needsNewFrame = cold || user != null || before != packageName
-        awaitOpened(packageName, before, hint = if (code == ShellService.START_OK_COLD_IGNORED) HINT_COLD_IGNORED else null, user = user,
+        val opened = awaitOpened(packageName, before, hint = if (code == ShellService.START_OK_COLD_IGNORED) HINT_COLD_IGNORED else null, user = user,
             launchedAt = if (needsNewFrame) startedAt else 0L)
+        if (spillWatch == null) return@withContext opened
+        // O que a abertura jogou na tela do dono: um login/verificação vira "precisa do dono" (guardado na janela do agente,
+        // ver [parkPopup]), mesmo quando a abertura em si pareceu falhar (o app saiu da janela do agente junto).
+        val spill = takeSpill(spillWatch)
+        if (spill?.opened?.needsUser == true) ActionResult.Failed(APP_NEEDS_USER, hintLateSpill(spill.opened)) else opened
     }
 
     /**
@@ -1746,7 +1754,7 @@ class AndroidScreen(
             appAccess.current().denial(pkg)?.let { throw it }
             last = when (v) {
                 // 系统问打开哪一个的先按选择框处理;要用户亲手处理的弹窗(登录验证、账号确认一类)留在主屏,不挪到 Mika 的屏上
-                is MainScreenSpill.PullBack -> leaveForUser(a, pkg, w) ?: leavePopup(a, pkg) ?: pullBack(a, pkg) ?: last
+                is MainScreenSpill.PullBack -> leaveForUser(a, pkg, w) ?: (if (parkNeedsUser) parkPopup(a, pkg) else leavePopup(a, pkg)) ?: pullBack(a, pkg) ?: last
                 is MainScreenSpill.InUse -> Spill(OpenedElsewhere(pkg, appLabel(pkg), pulledBack = false, inProfile = inProfileOf(pkg, a.userId)), null)
             }
         }
@@ -1826,6 +1834,32 @@ class AndroidScreen(
 
     private suspend fun popup(a: MainScreenSpill.Arrival, pkg: String): Spill =
         Spill(OpenedElsewhere(pkg, appLabel(pkg), pulledBack = false, inProfile = inProfileOf(pkg, a.userId), needsUser = true), null)
+
+    /**
+     * Build 64 (sessão do Muse, [parkNeedsUser]): o dono não está olhando, e a tela principal é dele. Um login/verificação que o
+     * app abriu na frente dele (o Spotify deslogado, às 11:01 de 03/12) não fica largado lá: volta para a janela do agente,
+     * fica guardado ali e é avisado como `needsUser`, para o Muse perguntar se pode abrir na tela do dono. Não sendo uma
+     * janela dessas: null (segue o caminho de sempre). Sem conseguir mover: fica na tela do dono, avisado do mesmo jeito.
+     */
+    private suspend fun parkPopup(a: MainScreenSpill.Arrival, pkg: String): Spill? {
+        if (!needsUserWindow(a, pkg)) return null
+        val spill = pullBack(a, pkg)?.let { Spill(it.opened.copy(needsUser = true), it.chooser) } ?: popup(a, pkg)
+        lastNeedsUser = spill.opened to SystemClock.uptimeMillis()
+        Log.i(TAG, "needs-user window of $pkg kept off the main screen: pulledBack=${spill.opened.pulledBack}")
+        return spill
+    }
+
+    /** Build 64: guardar as telas que só o dono resolve na janela do agente em vez de deixá-las na tela dele (sessão do Muse). */
+    @Volatile var parkNeedsUser: Boolean = false
+
+    @Volatile private var lastNeedsUser: Pair<OpenedElsewhere, Long>? = null
+
+    /** Build 64: a última tela que só o dono resolve, guardada (ou deixada) há menos de [withinMs]; null sem nenhuma. */
+    fun recentNeedsUser(withinMs: Long): OpenedElsewhere? =
+        lastNeedsUser?.takeIf { SystemClock.uptimeMillis() - it.second <= withinMs }?.first
+
+    /** O dono resolveu (ou o Muse abriu na tela dele): o aviso não vale mais. */
+    fun clearNeedsUser() { lastNeedsUser = null }
 
     /**
      * 开到主屏上的是系统问「用哪一个打开」的窗口(系统的选择器,或系统包的窗口里的选项对得上装了两份的 App;
@@ -2429,6 +2463,8 @@ class AndroidScreen(
         const val TAG = "MikaScreen"
         /** 动作开始后多久之内主屏冒出来的任务算这个动作开出来的。 */
         const val SPILL_WINDOW_MS = 6_000L
+        /** Build 64: o app abriu uma tela que só o dono resolve (login, senha, verificação), guardada na janela do agente. */
+        const val APP_NEEDS_USER = "app_needs_user"
         /**
          * 窗口的宽、高都至少有主屏的这么多才算整屏的页面;比这小的是对话框、底部弹层一类。
          * 留得宽一些:状态栏、导航栏、挖孔会让整屏 App 的窗口也比屏小一截,横屏时导航栏还在侧边。

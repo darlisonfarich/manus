@@ -47,6 +47,9 @@ object ScreenJson {
             put("viewport", buildJsonObject { put("width", s.width); put("height", s.height) })
             put("elements", elements(s, Int.MAX_VALUE).first)
             if (full) put("tree", UiTreeJson.windows(s, sanitize = true))
+            // Build 64: an app the last action opened elsewhere (pulled back into the agent's window, or a screen only the
+            // owner handles). Package and flags only.
+            s.opened?.let { put("opened", it.toJson()) }
         }
     }
 

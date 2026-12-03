@@ -96,6 +96,10 @@
         <intent>
             <action android:name="android.intent.action.SET_ALARM" />
         </intent>
+        <!-- build 64: qual player toca por busca quando nenhum tocou ainda (phone.media play_search) -->
+        <intent>
+            <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.SET_TIMER" />
         </intent>
