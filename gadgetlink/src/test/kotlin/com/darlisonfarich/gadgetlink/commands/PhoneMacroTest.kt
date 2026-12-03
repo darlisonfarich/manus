@@ -155,6 +155,40 @@ class PhoneMacroTest {
         return r as CommandResult.Err
     }
 
+    /** Runs [params] and returns what went to the link log (the Diagnostics lines). */
+    private fun logged(phone: FakePhone, params: JsonObject, clock: FakeClock = FakeClock()): Pair<CommandResult, List<String>> {
+        val notes = ArrayList<String>()
+        val spec = PhoneMacro.spec({ phone.device }, note = { notes += it }, clock = clock.clock)
+        val (checked, problem) = spec.checkParams(params)
+        assertEquals(null, problem)
+        return spec.handler.run(checked!!) to notes
+    }
+
+    /** Build 63: every run leaves ONE Diagnostics line with each step's time — ops and numbers, never screen text. */
+    @Test
+    fun aRunLeavesOneLogLineWithTheTimeOfEveryStep() {
+        val (result, notes) = logged(FakePhone(), json(
+            """{"request_id": "r-1", "steps": [{"op": "wait_ms", "ms": 300}, {"op": "wait_ms", "ms": 200}]}""",
+        ))
+        assertEquals(500L, ok(result)["elapsed_ms"]!!.jsonPrimitive.content.toLong())
+        assertEquals(listOf("phone: phone.macro ok 500ms [wait_ms 300, wait_ms 200]"), notes)
+    }
+
+    /** A failure keeps its fixed-vocabulary detail and adds the times, the failing step's included. */
+    @Test
+    fun aFailedRunLogsTheTimesUpToTheFailingStep() {
+        val (result, notes) = logged(FakePhone(), json(
+            """{"request_id": "r-2", "steps": [{"op": "wait_ms", "ms": 100}, {"op": "wait_text", "text": "Nada", "timeout_ms": 400}]}""",
+        ))
+        err(result)
+        val line = notes.single()
+        assertTrue(line, line.startsWith("phone: phone.macro "))
+        assertTrue(line, "failed_step=2 op=wait_text completed=1/2" in line)
+        assertTrue(line, Regex("""\d+ms \[wait_ms 100, wait_text \d+]$""").containsMatchIn(line))
+        // Nothing from the screen: the text it looked for never reaches the log.
+        assertTrue(line, "Nada" !in line)
+    }
+
     @Test
     fun theAcceptanceMacroPlaysTheFirstMusicResultInOneCall() {
         val phone = FakePhone()

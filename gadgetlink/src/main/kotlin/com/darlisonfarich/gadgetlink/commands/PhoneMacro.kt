@@ -116,12 +116,18 @@ object PhoneMacro {
         replayScope = replayScope,
     ) { params ->
         val requestId = (params["request_id"] as JsonPrimitive).content
+        var engine: Engine? = null
         val result = when (val parsed = parse(params)) {
             is Parsed.Bad -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR, parsed.detail)
-            is Parsed.Good -> Engine(device(), clock, requestId).run(parsed.macro)
+            is Parsed.Good -> Engine(device(), clock, requestId).also { engine = it }.run(parsed.macro)
         }
         // Só códigos e números (o detail é vocabulário fixo): nada de conteúdo de tela no log do link.
-        if (result is CommandResult.Err) runCatching { note("phone: $NAME ${result.code.wire} ${result.detail.orEmpty()}") }
+        // Build 63: o tempo de cada passo também, no sucesso e na falha — a prova no aparelho é medida, não estimada.
+        runCatching {
+            val timeline = engine?.let { " " + it.timeline() }.orEmpty()
+            note(if (result is CommandResult.Err) "phone: $NAME ${result.code.wire} ${result.detail.orEmpty()}$timeline"
+                else "phone: $NAME ok$timeline")
+        }
         result
     }
 
@@ -335,6 +341,13 @@ object PhoneMacro {
         private var budgetEnd = 0L
         private var currentStep = 0
 
+        /** Op e duração de cada passo que rodou, o que falhou inclusive (para o log do link: só ops e números). */
+        private val trace = ArrayList<Pair<String, Long>>()
+        private var elapsedMs = 0L
+
+        /** "3210ms [open_app 1800, tap_text 310, …]": a linha do Diagnóstico, nunca com texto da tela. */
+        fun timeline(): String = "${elapsedMs}ms [" + trace.joinToString(", ") { (op, ms) -> "$op $ms" } + "]"
+
         fun run(macro: Macro): CommandResult {
             val start = clock.now()
             budgetEnd = start + BUDGET_MS
@@ -345,20 +358,25 @@ object PhoneMacro {
                 try {
                     if (t0 >= budgetEnd) throw StepFailed(ErrorCode.TIMEOUT, "macro_budget")
                     val extra = runStep(step)
+                    val ms = clock.now() - t0
+                    trace += step.op to ms
                     results += JsonObject(linkedMapOf<String, JsonElement>(
                         "step" to JsonPrimitive(i + 1), "op" to JsonPrimitive(step.op), "ok" to JsonPrimitive(true),
-                        "ms" to JsonPrimitive(clock.now() - t0),
+                        "ms" to JsonPrimitive(ms),
                     ) + extra)
                 } catch (f: StepFailed) {
+                    trace += step.op to (clock.now() - t0)
+                    elapsedMs = clock.now() - start
                     val reason = f.reason.takeIf { SAFE.matches(it) } ?: f.code.wire
                     return CommandResult.Err(f.code,
                         "failed_step=${i + 1} op=${step.op} completed=$i/${macro.steps.size} reason=$reason")
                 }
             }
+            elapsedMs = clock.now() - start
             val out = linkedMapOf<String, JsonElement>(
                 "ok" to JsonPrimitive(true),
                 "completed" to JsonPrimitive(results.size),
-                "elapsed_ms" to JsonPrimitive(clock.now() - start),
+                "elapsed_ms" to JsonPrimitive(elapsedMs),
                 "steps" to JsonArray(results),
             )
             lastTapped?.let { t ->

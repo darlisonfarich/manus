@@ -55,6 +55,12 @@ internal object GadgetPhoneActions {
     private val screenActions = setOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",
         "phone.gesture", "phone.press_key", "phone.press_back", "phone.run_batch")
 
+    /**
+     * Build 63: no screen and milliseconds long (the host answers them before its lock and the intention queue), so the
+     * link's dispatcher keeps a slot for them and serves them before queued screen work (see CommandSpec.immediate).
+     */
+    private val immediateActions = setOf("phone.volume", "phone.media", "phone.status")
+
     private val openAppTarget = ParamSpec(ParamType.STRING,
         "Display that receives the app: virtual (default, the agent's virtual display) or main (the phone's main screen, in front of the user).")
 
@@ -80,6 +86,7 @@ internal object GadgetPhoneActions {
                 stub.timeoutMs, stub.writes, implemented = true,
                 // Cancel ends the registration's pending work as its expected effect.
                 replayScope = if (stub.name == "phone.cancel") null else scope,
+                immediate = stub.name in immediateActions,
             ) { args ->
                 val raw = try {
                     runBlocking {

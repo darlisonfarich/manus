@@ -11,7 +11,9 @@
 //  * no máximo 4 invocações executando ao mesmo tempo (semáforo); até [MAX_QUEUED] esperam a vaga dentro do
 //    próprio prazo, e acima disso a resposta é unavailable na hora (fila cheia), sem espera sem fim. Não há
 //    cancelamento pelo protocolo: um handler que estoura o prazo recebe interrupt, mas a vaga só volta quando
-//    a thread dele termina de verdade (como o SDK: nunca mais de 4 executando);
+//    a thread dele termina de verdade (como o SDK: nunca mais de 4 executando). Build 63: quando o catálogo tem
+//    comandos imediatos ([CommandSpec.immediate]: volume, mídia, status — sem tela, em milissegundos), o trabalho
+//    de tela usa no máximo 3 das 4 vagas e os imediatos passam à frente na fila: nunca esperam atrás de toques;
 //  * deduplicação pela IMPRESSÃO DIGITAL da invocação = SHA-256(id ‖ comando ‖ parâmetros canônicos), não
 //    só pelo id: o mesmo id com outro comando ou outros parâmetros é OUTRA operação e nunca recebe o resultado
 //    da primeira. Reenvio idêntico (mesmo id, comando e parâmetros) devolve o resultado guardado SEM
@@ -77,6 +79,8 @@ class InvokeAuditEntry(
     val deduplicated: Boolean,
     /** bytes do link.result como sai no fio */
     val resultBytes: Int,
+    /** Parte de [durationMs] esperando vaga, antes de o handler começar (build 63: a prova mede onde o tempo vai). */
+    val waitMs: Long = 0,
 ) {
     /** O formato das linhas de auditoria do app (campos separados por |, uma linha por evento). */
     fun line(): String = "$receivedAtMs|$id|$command|$outcome|${durationMs}ms|${resultBytes}B" + if (deduplicated) "|dedup" else ""
@@ -197,6 +201,12 @@ class CommandDispatcher(
         /** A thread que roda o handler agora (para o interrupt do timeout); null fora da execução. */
         var thread: Thread? = null
 
+        /** Ocupa uma das vagas do trabalho de tela (devolvida à parte do total). */
+        var screenSlot = false
+
+        /** Quando ganhou a vaga (monotônico, ms); -1 enquanto espera. */
+        @Volatile var startedAt = -1L
+
         /** O timer do prazo; cancelado quando a invocação termina. */
         var deadline: ScheduledFuture<*>? = null
     }
@@ -209,6 +219,10 @@ class CommandDispatcher(
     private val rejectedCollisions = AtomicInteger()
     val rejectedIdCollisions: Int get() = rejectedCollisions.get()
     private val queue = ArrayDeque<Invocation>()
+    /** Imediatos esperando vaga (ver [CommandSpec.immediate]): atendidos antes de [queue]. */
+    private val fastQueue = ArrayDeque<Invocation>()
+    /** Vagas ocupadas por trabalho de tela (não imediato). */
+    private var screenRunning = 0
     private val slots = Semaphore(maxConcurrent)
     @Volatile private var closed = false
 
@@ -236,7 +250,7 @@ class CommandDispatcher(
     val running: Int get() = maxConcurrent - slots.availablePermits()
 
     /** Quantas invocações esperam vaga agora. */
-    val queued: Int get() = synchronized(lock) { queue.size }
+    val queued: Int get() = synchronized(lock) { queue.size + fastQueue.size }
 
     /** Quantos resultados estão no cache de deduplicação agora (vencidos já removidos ou ainda por varrer). */
     val cached: Int get() = synchronized(lock) { cache.size }
@@ -384,22 +398,53 @@ class CommandDispatcher(
                     deadline.cancel(false)
                     return
                 }
-                slots.tryAcquire() -> true
-                queue.size >= maxQueued -> false.also { full = true }
-                else -> false.also { queue.addLast(invocation) }
+                admit(invocation) -> true
+                queue.size + fastQueue.size >= maxQueued -> false.also { full = true }
+                else -> false.also { (if (spec.immediate) fastQueue else queue).addLast(invocation) }
             }
         }
         if (full) complete(invocation, error(ErrorCode.UNAVAILABLE, "queue full ($maxQueued waiting)"))
         if (runNow) start(invocation)
     }
 
+    /** Quantas vagas o trabalho de tela pode ocupar: todas menos uma quando o catálogo tem imediatos. */
+    private fun screenCap(): Int = if (maxConcurrent > 1 && catalog.hasImmediate) maxConcurrent - 1 else maxConcurrent
+
+    /**
+     * Toma uma vaga para [invocation] se a raia dela tem uma (sob [lock]). Nunca mais de [maxConcurrent] executando;
+     * o trabalho de tela fica abaixo de [screenCap], então sempre sobra vaga para um imediato.
+     */
+    private fun admit(invocation: Invocation): Boolean {
+        val immediate = invocation.spec?.immediate == true
+        if (!immediate && screenRunning >= screenCap()) return false
+        if (!slots.tryAcquire()) return false
+        if (!immediate) {
+            invocation.screenSlot = true
+            screenRunning++
+        }
+        return true
+    }
+
+    /** O próximo a receber a vaga que acabou de vagar (sob [lock]): imediato primeiro; tela só abaixo do teto dela. */
+    private fun nextQueued(): Invocation? {
+        while (fastQueue.isNotEmpty()) fastQueue.removeFirst().takeUnless { it.done }?.let { return it }
+        if (screenRunning >= screenCap()) return null
+        while (queue.isNotEmpty()) queue.removeFirst().takeUnless { it.done }?.let {
+            it.screenSlot = true
+            screenRunning++
+            return it
+        }
+        return null
+    }
+
     /** Chamado com uma vaga já tomada para [invocation]. */
     private fun start(invocation: Invocation) {
+        invocation.startedAt = nowMs()
         try {
             workers.execute { runHandler(invocation) }
         } catch (e: Exception) {
             complete(invocation, error(ErrorCode.UNAVAILABLE, "dispatcher closed"))
-            release()
+            release(invocation)
         }
     }
 
@@ -450,17 +495,18 @@ class CommandDispatcher(
         } finally {
             synchronized(lock) { invocation.thread = null }
             Thread.interrupted()
-            release()
+            release(invocation)
         }
     }
 
-    /** Devolve a vaga, ou a passa direto ao próximo da fila que ainda está no prazo. */
-    private fun release() {
+    /** Devolve a vaga de [finished], ou a passa direto ao próximo da fila que ainda está no prazo (imediatos primeiro). */
+    private fun release(finished: Invocation) {
         val next = synchronized(lock) {
-            var candidate: Invocation? = null
-            while (candidate == null && queue.isNotEmpty()) {
-                candidate = queue.removeFirst().takeUnless { it.done }
+            if (finished.screenSlot) {
+                finished.screenSlot = false
+                screenRunning--
             }
+            val candidate = nextQueued()
             if (candidate == null) slots.release()
             candidate
         }
@@ -493,6 +539,7 @@ class CommandDispatcher(
                 if (activeBySessionId[sessionKey] === invocation) activeBySessionId.remove(sessionKey)
             }
             queue.remove(invocation)
+            fastQueue.remove(invocation)
             invocation.deadline?.cancel(false)
             invocation.deadline = null
             if (outcome !in UNCACHEABLE) {
@@ -503,9 +550,11 @@ class CommandDispatcher(
             replies = invocation.replies.toList()
         }
         val ms = nowMs() - invocation.receivedAt
-        record(invocation.id, invocation.command, invocation.receivedWall, ms, outcome, false, bytes)
+        // Sem vaga até o fim (prazo vencido ou portão negado na fila): todo o tempo foi espera.
+        val waitMs = invocation.startedAt.let { if (it >= 0) it - invocation.receivedAt else ms }.coerceIn(0, ms.coerceAtLeast(0))
+        record(invocation.id, invocation.command, invocation.receivedWall, ms, outcome, false, bytes, waitMs)
         // Cada reenvio que esperou esta execução também é uma invocação auditada (dedup: nada rodou de novo).
-        repeat(replies.size - 1) { record(invocation.id, invocation.command, invocation.receivedWall, ms, outcome, true, bytes) }
+        repeat(replies.size - 1) { record(invocation.id, invocation.command, invocation.receivedWall, ms, outcome, true, bytes, waitMs) }
         deliver(replies, invocation.id, final)
     }
 
@@ -538,9 +587,9 @@ class CommandDispatcher(
     }
 
     /** Enfileira a linha para o executor da auditoria; nunca espera, nunca lança. */
-    private fun record(id: JsonElement, command: String, at: Long, ms: Long, outcome: String, dedup: Boolean, bytes: Int) {
+    private fun record(id: JsonElement, command: String, at: Long, ms: Long, outcome: String, dedup: Boolean, bytes: Int, waitMs: Long = 0) {
         val shown = if (id is JsonPrimitive && id.isString) id.content else id.toString()
-        val entry = InvokeAuditEntry(printable(shown), printable(command), at, ms, outcome, dedup, bytes)
+        val entry = InvokeAuditEntry(printable(shown), printable(command), at, ms, outcome, dedup, bytes, waitMs)
         try {
             auditor.execute {
                 try {
@@ -566,11 +615,29 @@ class CommandDispatcher(
      * responde quem ainda está na fila (quem já saiu dela é revalidado pelo ponto 3, antes de executar).
      */
     fun recheckQueued() {
-        val waiting = synchronized(lock) { queue.toList() }
+        val waiting = synchronized(lock) { fastQueue.toList() + queue.toList() }
         for (invocation in waiting) {
             val denied = gateDenial(invocation.spec) ?: continue
-            val claimed = synchronized(lock) { queue.remove(invocation) }
+            val claimed = synchronized(lock) { fastQueue.remove(invocation) || queue.remove(invocation) }
             if (claimed) complete(invocation, error(ErrorCode.LOCAL_GATE_DENIED, denied))
+        }
+    }
+
+    /**
+     * Começa quem está na fila e já pode ter vaga. A vaga normalmente passa direto de quem termina para o próximo
+     * ([release]); isto só cobre o teto do trabalho de tela mudar com a fila cheia (catálogo novo numa reconexão).
+     */
+    private fun pump() {
+        while (true) {
+            val next = synchronized(lock) {
+                if (fastQueue.isEmpty() && queue.isEmpty()) return
+                if (!slots.tryAcquire()) return
+                nextQueued() ?: run {
+                    slots.release()
+                    return
+                }
+            }
+            start(next)
         }
     }
 
@@ -579,6 +646,7 @@ class CommandDispatcher(
         try {
             synchronized(lock) { purge(nowMs()) }
             recheckQueued()
+            pump()
         } catch (_: Throwable) {
             // a varredura periódica nunca pode morrer por exceção (o agendador a cancelaria)
         }

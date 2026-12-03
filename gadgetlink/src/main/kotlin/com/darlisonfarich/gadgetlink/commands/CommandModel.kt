@@ -79,6 +79,11 @@ class CommandSpec(
     val implemented: Boolean,
     /** Optional live authorization scope for joining or replaying results. Null from it denies the read. */
     val replayScope: (() -> String?)? = null,
+    /**
+     * Answers without the screen and in milliseconds (the phone's volume and media, the session status): the
+     * dispatcher keeps a slot free for it and serves it before queued screen work, so it never waits behind taps.
+     */
+    val immediate: Boolean = false,
     val handler: CommandHandler,
 ) {
     init {

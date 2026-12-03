@@ -28,6 +28,8 @@ import java.io.File
  * linktest.* não tocam no aparelho: só a parada vale para eles.
  */
 object GadgetLinkCommands {
+    /** Waiting below this (thread start, scheduling) is noise, not a queue: the log line leaves it out. */
+    private const val WAIT_SHOWN_MS = 20L
     private const val PREFS = "gadget_link"
     private const val KEY_STUBS = "link_measure_stubs"
 
@@ -100,7 +102,10 @@ object GadgetLinkCommands {
         val audit = InvokeAuditLog(auditFile(context))
         return CommandDispatcher(catalog, gate(context), audit = { entry ->
             audit.append(entry)
-            GadgetLink.log("link: invoke ${entry.command} ${entry.outcome} ${entry.durationMs}ms" + if (entry.deduplicated) " (dedup)" else "")
+            // Build 63: the part spent waiting for a slot, when there was any worth reading: the device proof is measured,
+            // and a slow command must say whether it ran slow or waited behind others.
+            GadgetLink.log("link: invoke ${entry.command} ${entry.outcome} ${entry.durationMs}ms" +
+                (if (entry.waitMs >= WAIT_SHOWN_MS) " wait=${entry.waitMs}ms" else "") + if (entry.deduplicated) " (dedup)" else "")
         })
     }
 }

@@ -20,6 +20,7 @@ import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 private fun obj(vararg pairs: Pair<String, Any?>): JsonObject = JsonObject(
     pairs.associate { (k, v) ->
@@ -86,6 +87,127 @@ class CommandDispatcherTest {
             counter.incrementAndGet()
             body()
         }
+
+    // ---- build 63: vaga reservada para os imediatos (volume, mídia, status) --------------------------------------
+
+    /** A handler that counts how many run at once, keeps the highest, and holds its slot until [release] opens. */
+    private class Occupancy {
+        val running = AtomicInteger()
+        val highest = AtomicInteger()
+        fun hold(release: CountDownLatch): CommandResult {
+            highest.accumulateAndGet(running.incrementAndGet(), ::maxOf)
+            try {
+                release.await(5, TimeUnit.SECONDS)
+            } finally {
+                running.decrementAndGet()
+            }
+            return CommandResult.Ok(JsonPrimitive("done"))
+        }
+    }
+
+    private fun screen(name: String, occupancy: Occupancy, release: CountDownLatch) =
+        CommandSpec(name, "screen work", timeoutMs = 5_000, writes = true, implemented = true) { occupancy.hold(release) }
+
+    private fun immediate(name: String, body: () -> CommandResult = { CommandResult.Ok(JsonPrimitive("now")) }) =
+        CommandSpec(name, "no screen", timeoutMs = 5_000, writes = true, implemented = true, immediate = true) { body() }
+
+    /** The 15:xx burst on the phone: taps fill every slot and the queue, and the volume still answers at once. */
+    @Test
+    fun anImmediateCommandAnswersWhileScreenWorkFillsTheSlotsAndTheQueue() {
+        val occupancy = Occupancy()
+        val release = CountDownLatch(1)
+        val d = dispatcher(screen("test.tap", occupancy, release), immediate("test.volume"))
+        val taps = Replies()
+        repeat(6) { d.onInvoke(invoke("tap-$it", "test.tap"), taps.sink) }
+        val until = System.currentTimeMillis() + 2_000
+        while (occupancy.running.get() < 3 && System.currentTimeMillis() < until) Thread.sleep(2)
+        // Screen work holds 3 of the 4 slots: the fourth is kept for immediate commands.
+        assertEquals(3, occupancy.running.get())
+        assertEquals(3, d.queued)
+        val volume = Replies()
+        d.onInvoke(invoke("vol", "test.volume"), volume.sink)
+        assertEquals(obj("method" to "link.result", "id" to "vol", "ok" to true, "payload" to "now"), volume.single(1_000))
+        assertTrue(taps.all.isEmpty())
+        release.countDown()
+        assertEquals(6, taps.await(6).size)
+        // Never more than 4 at once, like the SDK, and never more than 3 of them screen work.
+        assertEquals(3, occupancy.highest.get())
+        assertTrue(d.running <= CommandDispatcher.MAX_CONCURRENT)
+    }
+
+    /** A freed slot goes to a waiting immediate command before screen work that arrived earlier. */
+    @Test
+    fun aFreedSlotGoesToTheImmediateCommandBeforeEarlierScreenWork() {
+        val occupancy = Occupancy()
+        val screens = CountDownLatch(1)
+        val firstVolume = CountDownLatch(1)
+        val d = dispatcher(
+            screen("test.tap", occupancy, screens),
+            immediate("test.slow_volume") { firstVolume.await(5, TimeUnit.SECONDS); CommandResult.Ok(JsonPrimitive("slow")) },
+            immediate("test.volume"),
+        )
+        val taps = Replies()
+        repeat(3) { d.onInvoke(invoke("tap-$it", "test.tap"), taps.sink) }
+        val slow = Replies()
+        d.onInvoke(invoke("slow", "test.slow_volume"), slow.sink)
+        val until = System.currentTimeMillis() + 2_000
+        while (d.running < 4 && System.currentTimeMillis() < until) Thread.sleep(2)
+        assertEquals(4, d.running)
+        // All four slots taken: a tap arrives, then a volume. Both wait.
+        val lateTap = Replies()
+        d.onInvoke(invoke("tap-late", "test.tap"), lateTap.sink)
+        val volume = Replies()
+        d.onInvoke(invoke("vol", "test.volume"), volume.sink)
+        assertEquals(2, d.queued)
+        // The slow volume ends: its slot goes to the volume, not to the tap that came first.
+        firstVolume.countDown()
+        slow.single()
+        assertEquals("now", (volume.single(1_000)["payload"] as JsonPrimitive).content)
+        assertTrue(lateTap.all.isEmpty())
+        screens.countDown()
+        lateTap.single()
+        assertEquals(3, occupancy.highest.get())
+    }
+
+    /** Without immediate commands in the catalog nothing changes: screen work gets all four slots, as before. */
+    @Test
+    fun withoutImmediateCommandsScreenWorkKeepsAllFourSlots() {
+        val occupancy = Occupancy()
+        val release = CountDownLatch(1)
+        val d = dispatcher(screen("test.tap", occupancy, release))
+        val taps = Replies()
+        repeat(5) { d.onInvoke(invoke("tap-$it", "test.tap"), taps.sink) }
+        val until = System.currentTimeMillis() + 2_000
+        while (occupancy.running.get() < 4 && System.currentTimeMillis() < until) Thread.sleep(2)
+        assertEquals(4, occupancy.running.get())
+        assertEquals(1, d.queued)
+        release.countDown()
+        taps.await(5)
+        assertEquals(4, occupancy.highest.get())
+    }
+
+    /** The audit (and so the Diagnostics line) separates the wait for a slot from the whole duration. */
+    @Test
+    fun theAuditCarriesTheTimeSpentWaitingForASlot() {
+        val clock = AtomicLong(1_000)
+        val occupancy = Occupancy()
+        val release = CountDownLatch(1)
+        val audit = Collections.synchronizedList(ArrayList<InvokeAuditEntry>())
+        val d = dispatcher(screen("test.tap", occupancy, release), audit = { audit += it }, nowMs = { clock.get() })
+        val taps = Replies()
+        repeat(5) { d.onInvoke(invoke("tap-$it", "test.tap"), taps.sink) }
+        val until = System.currentTimeMillis() + 2_000
+        while (occupancy.running.get() < 4 && System.currentTimeMillis() < until) Thread.sleep(2)
+        clock.addAndGet(700) // the fifth waits 700 ms for a slot
+        release.countDown()
+        taps.await(5)
+        val untilAudit = System.currentTimeMillis() + 2_000
+        while (audit.size < 5 && System.currentTimeMillis() < untilAudit) Thread.sleep(2)
+        val byId = synchronized(audit) { audit.associateBy { it.id } }
+        assertEquals(700L, byId.getValue("tap-4").waitMs)
+        assertEquals(700L, byId.getValue("tap-4").durationMs)
+        assertEquals(0L, byId.getValue("tap-0").waitMs)
+    }
 
     // ---- deduplicação por id ---------------------------------------------------------------------
     @Test

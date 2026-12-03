@@ -180,9 +180,9 @@ class BuiltinShellEngineTest {
     }
 
     /**
-     * Closed port and no other way in (right after boot, before adbd listens; or before `adb tcpip 5555`): say the cable
-     * command is needed, and keep looking at the port every [localPortPollMs]. When it opens, the helper comes back with
-     * no one opening the app. Seen on the phone: 19:40 boot, one try, `local_port_closed`, never again.
+     * Closed port and no other way in (after a reboot, until `adb tcpip 5555` is run again): say the cable command is
+     * needed, and keep looking at the port. When it opens, the helper comes back with no one opening the app. Seen on
+     * the phone: after the 21:12 boot the port stayed closed; `adb tcpip 5555` at ~21:22 brought the helper back alone.
      */
     @Test
     fun closedLocalPortWithoutPairingKeepsLookingUntilItOpens() = runTest {

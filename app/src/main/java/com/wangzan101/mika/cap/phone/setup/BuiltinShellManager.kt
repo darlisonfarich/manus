@@ -307,8 +307,9 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
             val connection = connect(tls)
             launchStage("adb_connected")
             // Off unless the owner turns it on: open the local tcp port while there is a way in, so the helper comes
-            // back over 127.0.0.1 after any adbd restart, with no Wi-Fi. Off by default because adbd then listens on
-            // every interface (Wi-Fi and mobile data included) and, on some phones, keeps the port across reboots.
+            // back over 127.0.0.1 after any adbd restart, with no Wi-Fi, until the next reboot (the port does not survive
+            // one: both adb tcp port properties come back empty, and shell may not set them). Off by default because
+            // adbd then listens on every interface, Wi-Fi and mobile data included.
             // Opening restarts adbd, which ends this connection, so the launch itself is left to the next attempt:
             // the engine tries the port first and, if it refuses us (its key trust is adbd's own, not the wireless
             // pairing), comes back here.
@@ -341,7 +342,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
 
         override suspend fun launchHelperOverLocalPort(): Boolean {
             // Probe first: a closed port must not spend the key-offer window, and this is the common case while the
-            // watchdog polls (right after a boot, or before the cable command has ever been run).
+            // watchdog polls (after every boot, until `adb tcpip 5555` is run again).
             if (!localPortListening()) {
                 launchStage("local_port_closed")
                 return false

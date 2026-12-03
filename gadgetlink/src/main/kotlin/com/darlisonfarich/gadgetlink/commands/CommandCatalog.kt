@@ -15,6 +15,9 @@ class CommandCatalog(commands: List<CommandSpec>, val includeStubs: Boolean = fa
 
     fun find(name: String): CommandSpec? = all[name]?.takeIf { it.implemented || includeStubs }
 
+    /** Some announced command answers without the screen (see [CommandSpec.immediate]): the dispatcher keeps a slot for it. */
+    val hasImmediate: Boolean = announced.any { it.immediate }
+
     /** Quantos stubs (não implementados) entram neste commands_v2 — a contagem que a Diagnostics mostra. */
     val announcedStubs: Int get() = announced.count { !it.implemented }
 
