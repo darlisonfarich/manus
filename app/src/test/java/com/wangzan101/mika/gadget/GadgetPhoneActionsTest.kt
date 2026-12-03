@@ -105,6 +105,54 @@ class GadgetPhoneActionsTest {
         assertEquals("volume_not_applied", held.detail)
     }
 
+    @Test fun playSearchIsAnnouncedAndAnswersWhatThePlayerSays() {
+        // Build 64: tocar por busca sem tela; a resposta diz se toca, o app, a música, ou o erro do próprio player.
+        val specs = GadgetPhoneActions.specs({ "active" }) { _, _ ->
+            json("""{"ok":true,"action":"play_search","package":"com.spotify.music","app":"Spotify","playing":false,"state":"error","playerError":"Faça login para usar o Spotify.","secret":"x"}""")
+        }
+        val media = CommandCatalog.museManus(emptyList(), controlCommands = specs).find("phone.media")!!
+        assertEquals(setOf("action", "request_id"), media.required.keys)
+        assertTrue("play_search" in media.required.getValue("action").description)
+        assertTrue("query" in media.optional && "package" in media.optional)
+        assertTrue("play_search" in media.description)
+        val answer = (media.handler.run(json("""{"action":"play_search","query":"lofi","request_id":"med-0002"}""")) as CommandResult.Ok).payload.jsonObject
+        assertEquals("Faça login para usar o Spotify.", answer["playerError"]!!.jsonPrimitive.content)
+        assertEquals("false", answer["playing"]!!.jsonPrimitive.content)
+        assertFalse("secret" in answer)
+    }
+
+    @Test fun statusCarriesThePhonesPortraitAndSaysToCallItFirst() {
+        val specs = GadgetPhoneActions.specs({ "active" }) { _, _ ->
+            json("""{"ok":true,"active":true,"device":{"screen":"off","media":[{"package":"app.morphe.android.apps.youtube.music","state":"paused"}]},"secret":"x"}""")
+        }
+        val status = CommandCatalog.museManus(emptyList(), controlCommands = specs).find("phone.status")!!
+        assertTrue("Call it first" in status.description)
+        val answer = (status.handler.run(json("{}")) as CommandResult.Ok).payload.jsonObject
+        assertEquals("off", answer["device"]!!.jsonObject["screen"]!!.jsonPrimitive.content)
+        assertFalse("secret" in answer)
+    }
+
+    @Test fun aScreenOnlyTheOwnerHandlesIsALocalGateTheMuseAsksAbout() {
+        val err = GadgetPhoneActions.result("phone.open_app", json("""{"ok":false,"error":"app_needs_user","message":"x"}""")) as CommandResult.Err
+        assertEquals(ErrorCode.LOCAL_GATE_DENIED, err.code)
+        assertEquals("app_needs_user", err.detail)
+    }
+
+    @Test fun anAppOpenedElsewhereReachesTheMuseOnScreenActionsOnly() {
+        val raw = json("""{"ok":true,"opened":{"package":"com.spotify.music","pulledBack":true,"needsUser":true},"hint":"screen text"}""")
+        val tap = (GadgetPhoneActions.result("phone.tap", raw) as CommandResult.Ok).payload.jsonObject
+        assertEquals("com.spotify.music", tap["opened"]!!.jsonObject["package"]!!.jsonPrimitive.content)
+        assertFalse("hint" in tap)
+        assertFalse("opened" in (GadgetPhoneActions.result("phone.volume", raw) as CommandResult.Ok).payload.jsonObject)
+    }
+
+    @Test fun openingOnTheOwnersScreenCanBeAskedToStay() {
+        val specs = GadgetPhoneActions.specs({ "active" }) { _, _ -> json("""{"ok":true}""") }
+        val open = CommandCatalog.museManus(emptyList(), controlCommands = specs).find("phone.open_app")!!
+        assertEquals(ParamType.BOOLEAN, open.optional.getValue("stay").type)
+        assertTrue("app_needs_user" in open.description)
+    }
+
     @Test fun mapsNestedFailuresWithoutEchoingPrivateData() {
         fun code(raw: String) = (GadgetPhoneActions.result("phone.run_batch", json(raw)) as CommandResult.Err)
         assertEquals(ErrorCode.LOCAL_GATE_DENIED, code("""{"ok":false,"results":[{"ok":false,"error":"needs_user"}]}""").code)

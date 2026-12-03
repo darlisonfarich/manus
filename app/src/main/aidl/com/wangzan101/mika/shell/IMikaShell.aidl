@@ -135,6 +135,14 @@ interface IMikaShell {
     // 助手进程死了屏不受影响,新的助手来了再交一次
     boolean adoptDisplay(int displayId) = 54;
 
+    // Build 64: every media session of the phone, in the system's order (the first gets the media keys), read as shell
+    // (MEDIA_CONTENT_CONTROL). Parallel arrays: "packages" String[], "states" int[] (PlaybackState.STATE_*), "actions"
+    // long[], "titles"/"artists"/"errors" String[] (null entries allowed). null when they cannot be read.
+    Bundle mediaSessions() = 55;
+    // Build 64: asks packageName's media session to play what query finds (MediaController playFromSearch), with no
+    // screen. 0=sent, 1=that app has no session, 2=no helper (the app alone cannot reach other apps' sessions), 3=error.
+    int mediaPlayFromSearch(String packageName, String query) = 56;
+
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
 }

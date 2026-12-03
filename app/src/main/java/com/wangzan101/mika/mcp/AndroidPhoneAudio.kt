@@ -42,6 +42,8 @@ internal class AndroidPhoneAudio(context: Context) {
             audio.dispatchMediaKeyEvent(KeyEvent(at, SystemClock.uptimeMillis(), KeyEvent.ACTION_UP, plan.keyCode, 0))
             buildJsonObject { put("ok", true); put("action", plan.action) }
         }
+        // Build 64: a play_search is the host's (it may open the player in the agent's window), never a key.
+        is PhoneAudio.Plan.Search -> buildJsonObject { put("ok", false); put("error", "invalid_media_action") }
         is PhoneAudio.Plan.Invalid -> buildJsonObject { put("ok", false); put("error", plan.error) }
     }
 

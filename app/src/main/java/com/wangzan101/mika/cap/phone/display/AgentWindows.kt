@@ -145,6 +145,15 @@ class AgentWindows<T : Any>(
         activeOnly()
     }
 
+    /**
+     * Build 64: [app] left its window for the owner's screen (handed over): the window stays, empty, and a later opening of
+     * [app] in the agent opens it again instead of bringing forward a window that no longer holds it.
+     */
+    fun forget(app: String) {
+        val changed = synchronized(lock) { windows.filter { it.app == app }.onEach { it.app = null }.isNotEmpty() }
+        if (changed) note()
+    }
+
     private fun note() {
         val held = apps
         val front = held.firstOrNull()

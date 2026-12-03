@@ -34,6 +34,7 @@ import com.wangzan101.mika.core.shell.PhoneState
 import com.wangzan101.mika.core.shell.SessionReadiness
 import com.wangzan101.mika.core.shell.ShellOwner
 import com.wangzan101.mika.core.shell.PhoneAudio
+import com.wangzan101.mika.core.shell.PhoneMedia
 import com.wangzan101.mika.core.shell.TouchOverlays
 import com.wangzan101.mika.core.uistate.PressKeys
 import com.wangzan101.mika.core.action.ActionRecorder
@@ -66,7 +67,9 @@ import com.wangzan101.mika.gadget.GadgetPhoneAccess
 import com.wangzan101.mika.settings.McpSettings
 import com.wangzan101.mika.task.GerIntentAttempt
 import com.wangzan101.mika.task.GerIntentOutcome
+import android.content.Intent
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
@@ -77,6 +80,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -167,8 +171,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
 
     private data class PassiveTarget(val id: String, val fingerprint: String, val generation: Long)
 
+    // `opened` (build 64) is a one-time report of the read that caught it, not part of what the screen shows.
     private fun treeFingerprint(tree: JsonObject) =
-        digest(JsonObject(tree.filterKeys { it != "snapshotId" && it != "tree" }).toString())
+        digest(JsonObject(tree.filterKeys { it != "snapshotId" && it != "tree" && it != "opened" }).toString())
 
     suspend fun close() {
         // A stopped listener cancels queued calls, but an already issued Binder
@@ -352,8 +357,18 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         ) { readForGadgetOnce(link, screenshot, full, main) }
     } catch (e: CommandException) {
         if (e.detail == DirectPhoneReads.WINDOW_UNREADABLE) recordUnreadableWindow(link, if (screenshot) "phone_screenshot" else "phone_observe")
+        // Build 64: the agent's window cannot be read because the app showed a screen only the owner handles (a login kept
+        // in the agent's window): say that, not "stale" (six stale reads made the Muse claim its hands were down).
+        if (!main && screenReadFailure(e) &&
+            gadgetSession(link)?.androidScreen()?.recentNeedsUser(NEEDS_USER_REPORT_MS) != null
+        ) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, APP_NEEDS_USER)
         throw e
     }
+
+    /** A read that failed on what the window shows (stale, unreadable, a screen for the user), not on a switch or a session. */
+    private fun screenReadFailure(e: CommandException) = e.code == ErrorCode.STALE_SNAPSHOT ||
+        (e.code == ErrorCode.EXECUTOR_ERROR && e.detail == DirectPhoneReads.WINDOW_UNREADABLE) ||
+        (e.code == ErrorCode.LOCAL_GATE_DENIED && e.detail in setOf("needs_user", "password_requires_takeover"))
 
     /** Which exception ended an opening, by class name only (no message: it can carry screen text), so a cold-start failure is named afterwards. */
     private fun auditLaunchException(where: String, e: Exception) {
@@ -469,7 +484,64 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     internal suspend fun callGadget(link: GadgetPhoneLease, name: String, args: JsonObject): JsonObject =
         call(link.owner, name, args, link)
 
+    /**
+     * Build 64: the Muse's work on the owner's screen ends with the owner back where they were (see [MainScreenReturn]):
+     * every opening there and every action there marks the work; `stay` on the opening, or a screen only the owner handles
+     * handed over to them, keeps the app in front instead. The rest of the call never sees `stay`.
+     */
     private suspend fun call(owner: String, name: String, rawArgs: JsonObject, link: GadgetPhoneLease?): JsonObject {
+        val stay = rawArgs[STAY_ARG] == JsonPrimitive(true)
+        val args = if (STAY_ARG in rawArgs) JsonObject(rawArgs - STAY_ARG) else rawArgs
+        val mainLaunch = link != null && name == "phone_launch_app" &&
+            DirectPhoneMainLaunch.target(args) == DirectPhoneMainLaunch.Target.Main
+        val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull
+        // BEFORE the call: the app in front of the owner right now is where they come back to; after an opening it is the new app.
+        if (link != null && (mainLaunch || (name !in READS && onMainScreen(args)))) touchMain(if (mainLaunch) pkg else null, stay = false)
+        if (mainLaunch) handedOver.remove(pkg)
+        val result = callOnce(owner, name, args, link)
+        if (mainLaunch && result["ok"] == JsonPrimitive(true) && (stay || handedOver.remove(pkg))) touchMain(pkg, stay = true)
+        return result
+    }
+
+    private val mainReturn = MainScreenReturn(MAIN_RETURN_IDLE_MS, SystemClock::uptimeMillis,
+        front = {
+            PhoneServices.of(context).hub.shell.value?.let { h ->
+                runCatching { h.topTaskId(android.view.Display.DEFAULT_DISPLAY).takeIf { it >= 0 }?.let(h::packageOfTask) }.getOrNull()
+            }
+        },
+        bringBack = { pkg -> bringBackOnMain(pkg) },
+    )
+    private val mainReturnScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var mainReturnJob: Job? = null
+    /** Packages handed over to the owner's screen by [handOverToMain] since their opening began (build 64). */
+    private val handedOver: MutableSet<String?> = java.util.Collections.synchronizedSet(HashSet())
+
+    private fun touchMain(worked: String?, stay: Boolean) {
+        runCatching { mainReturn.touch(worked, stay) }
+        mainReturnJob?.cancel()
+        mainReturnJob = mainReturnScope.launch {
+            while (true) {
+                val due = mainReturn.dueInMs() ?: return@launch
+                if (due > 0) { delay(due); continue }
+                val done = mainReturn.finish() ?: continue
+                runCatching { GadgetLink.log("link: main screen work over: $done") }
+                return@launch
+            }
+        }
+    }
+
+    /** The owner's previous app back in front: its own entry, or the home screen when it was the launcher. */
+    private fun bringBackOnMain(pkg: String): Boolean {
+        val shell = PhoneServices.of(context).hub.shell.value ?: return false
+        if (runCatching { shell.startAppOnMain(pkg) }.getOrDefault(-1) == ShellService.START_OK) return true
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val homes = runCatching { context.packageManager.queryIntentActivities(home, 0).map { it.activityInfo.packageName } }.getOrDefault(emptyList())
+        return pkg in homes && runCatching {
+            shell.injectKey(android.view.Display.DEFAULT_DISPLAY, android.view.KeyEvent.KEYCODE_HOME)
+        }.getOrDefault(false)
+    }
+
+    private suspend fun callOnce(owner: String, name: String, rawArgs: JsonObject, link: GadgetPhoneLease?): JsonObject {
         // Build 60: `screen=main` sends this call to the phone's own screen; the rest of the call never sees the key.
         val onMain = link != null && onMainScreen(rawArgs)
         val args = if (SCREEN_ARG in rawArgs) JsonObject(rawArgs - SCREEN_ARG) else rawArgs
@@ -510,7 +582,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (name in AUDIO_TOOLS) {
             if (!remoteEnabled(link)) return fail("remote_access_disabled")
             if (!writesEnabled(link)) return fail("write_disabled")
-            return audio(owner, name, args)
+            return audio(owner, name, args, link)
         }
         if (name == "phone_cancel") {
             val cancelled = scheduler.ger.intentions.cancelOwner(sessionOwner)
@@ -529,7 +601,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         }
         // Build 60: status never waits for the host (a launch holds it for seconds): every field is a snapshot.
         if (name == "phone_status" || name == "phone_get_state") return run {
+            // Build 64: the whole phone at once, so the Muse knows before it opens anything (see [AndroidDevicePortrait]).
+            val device = withContext(Dispatchers.IO) {
+                runCatching { devicePortrait.read(PhoneServices.of(context).hub.shell.value, agentApps(owner)) }.getOrNull()
+            }
             buildJsonObject {
+                device?.let { put("device", it) }
                 put("ok", true); put("active", sessions.containsKey(owner))
                 put("writeEnabled", remoteEnabled(link) && writesEnabled(link))
                 put("busy", busy()); put("sessionTtlMs", ttlMs)
@@ -927,7 +1004,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     entryByKeys = {
                         !main && (display.current?.displayId?.let { id -> shell.hands(id) == Hands.Complete } ?: shell.helperUp())
                     },
-                ).also { physical = it }
+                ).also {
+                    physical = it
+                    // Build 64: in the Muse's session a login the app throws on the owner's screen is kept in the agent's
+                    // window and reported, never left in front of the owner (see AndroidScreen.parkPopup).
+                    if (link != null && !main) it.parkNeedsUser = true
+                }
             }
             val safe = AppAccessScreenPort(lazy, app.appAccess,
                 packages = { physical?.accessPackages().orEmpty() },
@@ -1244,7 +1326,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // A batch step of volume or media (build 61): the phone's, like the single call, never a key on a screen.
         if (external in AUDIO_TOOLS) {
             if (!remoteEnabled(s.link) || !writesEnabled(s.link)) return GerIntentAttempt.Done(fail("write_disabled"))
-            return GerIntentAttempt.Done(audio(s.owner, external, args))
+            // Build 64: a play_search may open the player in the agent's window, which needs the host this batch holds.
+            if (external == "phone_media" && PhoneAudio.media(args) is PhoneAudio.Plan.Search)
+                return GerIntentAttempt.Done(fail("play_search_not_in_batch"))
+            return GerIntentAttempt.Done(audio(s.owner, external, args, s.link))
         }
         val launchTarget = if (external == "phone_launch_app") DirectPhoneMainLaunch.target(args) ?: return GerIntentAttempt.Done(fail("invalid_target"))
             else DirectPhoneMainLaunch.Target.Virtual
@@ -1436,23 +1521,107 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     }
 
     private val phoneAudio by lazy { AndroidPhoneAudio(context) }
+    private val devicePortrait by lazy { AndroidDevicePortrait(context) }
+
+    /** The apps held in the agent's windows for [owner]'s session, principal first. */
+    private fun agentApps(owner: String): List<String> =
+        (sessions[owner]?.display as? AgentWindows<*>)?.apps?.filterNotNull().orEmpty()
 
     /**
      * Build 61: volume and media through the AudioManager (see [PhoneAudio]). Same request_id contract as the actions: the
      * PENDING mark first (a repeated id answers `delivery_unknown`), the outcome after.
      */
-    private suspend fun audio(owner: String, external: String, args: JsonObject): JsonObject {
+    private suspend fun audio(owner: String, external: String, args: JsonObject, link: GadgetPhoneLease?): JsonObject {
         val plan = if (external == "phone_volume") PhoneAudio.volume(args) else PhoneAudio.media(args)
         if (plan is PhoneAudio.Plan.Invalid) return fail(plan.error)
         val request = requestId(args) ?: return fail("request_id_required")
         val key = digest(owner + "|" + request)
         if (!markOnce(key, external, PhoneAudio.audited(plan))) return fail("delivery_unknown")
-        val result = withContext(Dispatchers.IO) {
+        val result = if (plan is PhoneAudio.Plan.Search) playSearch(owner, plan, link) else withContext(Dispatchers.IO) {
             runCatching { phoneAudio.apply(plan) }.getOrElse { fail("audio_unavailable") }
         }
         runCatching { audit(key, "completed", if (result["ok"] == JsonPrimitive(true)) "ok" else "not_applied") }
         return result
     }
+
+    /**
+     * Build 64: plays what [PhoneAudio.Plan.Search.query] finds straight in the player's media session, through the helper
+     * (shell may drive any app's session), with no screen at all: the owner's screen is never touched. The player is the app
+     * asked for, else the one already in use ([PhoneMedia.target]), else the phone's default search player. A closed app
+     * has no session yet: it is opened in the agent's own window (invisible to the owner), which makes one, and asked again.
+     * Then the sessions are read until the player says what it plays, or that it refused (a logged-out app says so in its
+     * own session): the answer names the app, the song and the artist, or the player's own error, never a bare "sent".
+     */
+    private suspend fun playSearch(owner: String, plan: PhoneAudio.Plan.Search, link: GadgetPhoneLease?): JsonObject {
+        val helper = PhoneServices.of(context).hub.shell.value ?: return fail("helper_required")
+        val before = withContext(Dispatchers.IO) { devicePortrait.sessions(helper) } ?: return fail("media_unavailable")
+        val target = PhoneMedia.target(before, plan.packageName) ?: defaultSearchPlayer() ?: return fail("no_music_app")
+        app.appAccess.current().denial(target)?.let { return gateDenied(it.code) }
+        suspend fun send() = withContext(Dispatchers.IO) {
+            runCatching { helper.mediaPlayFromSearch(target, plan.query) }.getOrDefault(PLAY_ERROR)
+        }
+        var sent = send()
+        var opened = false
+        if (sent == PLAY_NO_SESSION) {
+            val open = call(owner, "phone_launch_app", buildJsonObject {
+                put("package", target); put("request_id", UUID.randomUUID().toString())
+            }, link)
+            if (open["ok"] != JsonPrimitive(true)) return open
+            opened = true
+            val until = SystemClock.uptimeMillis() + MEDIA_SESSION_APPEAR_MS
+            while (sent == PLAY_NO_SESSION && SystemClock.uptimeMillis() < until) {
+                delay(MEDIA_POLL_MS)
+                sent = send()
+            }
+        }
+        when (sent) {
+            PLAY_SENT -> Unit
+            PLAY_NO_SESSION -> return fail("player_has_no_session", target)
+            PLAY_NO_HELPER -> return fail("helper_required")
+            else -> return fail("media_unavailable")
+        }
+        val previous = before.firstOrNull { it.packageName == target }
+        val started = SystemClock.uptimeMillis()
+        var outcome: PhoneMedia.Outcome
+        while (true) {
+            delay(MEDIA_POLL_MS)
+            val elapsed = SystemClock.uptimeMillis() - started
+            val after = withContext(Dispatchers.IO) { devicePortrait.sessions(helper) }.orEmpty()
+            outcome = PhoneMedia.outcome(target, previous, after, settled = elapsed >= PLAY_SETTLE_MS)
+            if (outcome !is PhoneMedia.Outcome.Pending || elapsed >= PLAY_CONFIRM_MS) break
+        }
+        val word = when (outcome) {
+            is PhoneMedia.Outcome.Playing -> "playing"
+            is PhoneMedia.Outcome.Failed -> outcome.code
+            is PhoneMedia.Outcome.Pending -> "not_confirmed"
+        }
+        runCatching { GadgetLink.log("link: play_search $target -> $word" + if (opened) " (opened in agent window)" else "") }
+        return buildJsonObject {
+            put("ok", true); put("action", PhoneAudio.PLAY_SEARCH)
+            put("package", target)
+            devicePortrait.label(target)?.let { put("app", it) }
+            put("playing", outcome is PhoneMedia.Outcome.Playing)
+            when (outcome) {
+                is PhoneMedia.Outcome.Playing -> {
+                    put("state", outcome.session.state)
+                    outcome.session.title?.let { put("title", it) }
+                    outcome.session.artist?.let { put("artist", it) }
+                }
+                is PhoneMedia.Outcome.Failed -> {
+                    put("state", "error")
+                    outcome.message?.let { put("playerError", it) }
+                }
+                is PhoneMedia.Outcome.Pending -> put("state", outcome.state ?: "unknown")
+            }
+            if (opened) put("openedInAgentWindow", true)
+        }
+    }
+
+    /** The phone's own player for a search, when no app has a media session yet: the first app that takes one. */
+    private fun defaultSearchPlayer(): String? = runCatching {
+        context.packageManager.queryIntentActivities(Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH), 0)
+            .map { it.activityInfo.packageName }.firstOrNull { it != context.packageName }
+    }.getOrNull()
 
     /**
      * Build 61: the two developer overlays through the helper's shell (see [TouchOverlays] for the fixed table). Without the
@@ -1567,6 +1736,25 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     }
 
     /**
+     * Build 64: moves [pkg]'s task from the agent's window it is held in to the phone's main screen (the same task, so a
+     * login kept there is what the owner sees), and forgets it in the agent's windows. False when it is not the top task
+     * of an agent window or the move is refused.
+     */
+    private fun handOverToMain(s: Session, pkg: String): Boolean {
+        val shell = s.shell
+        val display = runCatching { shell.displayOfPackage(pkg) }.getOrDefault(-1)
+        if (display < 0 || display == android.view.Display.DEFAULT_DISPLAY) return false
+        val task = runCatching { shell.topTaskId(display) }.getOrDefault(-1)
+        if (task < 0 || runCatching { shell.packageOfTask(task) }.getOrNull() != pkg) return false
+        if (!runCatching { shell.moveTask(task, android.view.Display.DEFAULT_DISPLAY) }.getOrDefault(false)) return false
+        (s.display as? AgentWindows<*>)?.forget(pkg)
+        s.androidScreen()?.clearNeedsUser()
+        handedOver.add(pkg)
+        runCatching { GadgetLink.log("link: handed $pkg over to the main screen") }
+        return true
+    }
+
+    /**
      * Opens [pkg] on the phone's main screen through the helper and only reports success once the app is really
      * visible there. A helper that predates this call answers with an error instead of the opening.
      */
@@ -1576,7 +1764,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             shell.startAppOnMain(pkg)
         } catch (e: CancellationException) { throw e }
         catch (_: Throwable) { return@withContext fail("main_launch_unsupported") }
-        if (started != ShellService.START_OK) return@withContext fail(DirectPhoneMainLaunch.startFailure(started))
+        // Build 64: the app is held in one of the agent's windows (a login kept there for the owner, see
+        // AndroidScreen.parkPopup): the owner said yes, so that very task goes to their screen, as it is.
+        val handedOver = started == ShellService.START_IN_USE_BY_OTHER && handOverToMain(s, pkg)
+        if (started != ShellService.START_OK && !handedOver) return@withContext fail(DirectPhoneMainLaunch.startFailure(started))
         val user = android.os.Process.myUid() / 100_000
         val deadline = SystemClock.uptimeMillis() + MAIN_VISIBLE_WAIT_MS
         while (!runCatching { shell.visibleOnMainScreen(pkg, user) }.getOrDefault(false)) {
@@ -1618,6 +1809,31 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         private val READS = DirectPhoneScreenPolicy.reads
         /** Build 61: the phone's volume and media, never a key on a screen (see [PhoneAudio]). */
         private val AUDIO_TOOLS = setOf("phone_volume", "phone_media")
+
+        /** Build 64: `stay` on an opening on the owner's screen (keep the app in front; see [MainScreenReturn]). */
+        private const val STAY_ARG = "stay"
+        /** The owner's previous app comes back this long after the Muse's last step on their screen. */
+        private const val MAIN_RETURN_IDLE_MS = 25_000L
+
+        /** Build 64: the app shows a screen only the owner handles, kept in the agent's window (AndroidScreen.parkPopup). */
+        private const val APP_NEEDS_USER = "app_needs_user"
+
+        /** How long a screen only the owner handles, kept in the agent's window, explains failed reads (build 64). */
+        private const val NEEDS_USER_REPORT_MS = 120_000L
+
+        /** IMikaShell.mediaPlayFromSearch answers (build 64). */
+        private const val PLAY_SENT = 0
+        private const val PLAY_NO_SESSION = 1
+        private const val PLAY_NO_HELPER = 2
+        private const val PLAY_ERROR = 3
+        /** How often the sessions are read while waiting for a player (build 64). */
+        private const val MEDIA_POLL_MS = 300L
+        /** How long a player just opened in the agent's window gets to publish its session. */
+        private const val MEDIA_SESSION_APPEAR_MS = 5_000L
+        /** After this, the same song still playing counts as the answer (the app had time to switch). */
+        private const val PLAY_SETTLE_MS = 3_000L
+        /** The longest a play_search waits for the player to say what it plays. */
+        private const val PLAY_CONFIRM_MS = 7_000L
         private val ACTIONS = mapOf(
             "phone_launch_app" to "phone_launch_app",
             "phone_tap" to "phone_tap",

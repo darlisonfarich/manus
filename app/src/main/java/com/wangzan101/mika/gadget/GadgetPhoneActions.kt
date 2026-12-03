@@ -24,7 +24,9 @@ internal object GadgetPhoneActions {
     private val actions = setOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",
         "phone.gesture", "phone.press_key", "phone.volume", "phone.media", "phone.press_back", "phone.run_batch")
     private val metadata = mapOf(
-        "phone.status" to setOf("active", "writeEnabled", "busy", "sessionTtlMs", "pendingIntents", "launchInFlight", "launchClosePending"),
+        // Build 64: `device` is the phone's portrait (screen, app in front, players, volumes, battery, network, helper).
+        "phone.status" to setOf("active", "writeEnabled", "busy", "sessionTtlMs", "pendingIntents", "launchInFlight", "launchClosePending",
+            "device"),
         "phone.reconcile" to setOf("kind", "journalState", "checkpointState", "executionUnknown", "retryable",
             "requiresFreshObservation", "total", "completed", "nextIndex", "nextJournalState"),
         "phone.list_apps" to setOf("apps"),
@@ -34,7 +36,8 @@ internal object GadgetPhoneActions {
         "phone.touch_overlays" to setOf("show_touches", "pointer_location"),
         // Build 61: the level the phone now has (read back), and the media key that was sent.
         "phone.volume" to setOf("level", "index", "max", "muted"),
-        "phone.media" to setOf("action"),
+        // Build 64: what a play_search left playing (or the player's own error).
+        "phone.media" to setOf("action", "playing", "state", "package", "app", "title", "artist", "playerError", "openedInAgentWindow"),
     )
 
     /**
@@ -43,15 +46,45 @@ internal object GadgetPhoneActions {
      */
     private val batchSteps: Map<String, String> = (actions - "phone.run_batch").associateWith { PhoneCatalog.MIKA.getValue(it) }
 
-    private val openAppDescription = "Open an installed application. It opens in the agent's virtual display unless " +
-        "target is \"main\": then it opens on the phone's main screen, in front of the user. The local app, stop and " +
-        "write authorization applies to both."
+    private val openAppDescription = "Open an installed application. It opens in the agent's virtual display, its own " +
+        "window (invisible to the owner), unless target is \"main\": then it opens on the phone's main screen, in front of the owner, which only the " +
+        "owner may ask for (or approve when you ask). The owner's previous app comes back by itself ~25 s after your last " +
+        "step there, unless stay is true. If the app shows a screen only the owner can handle (login, password, " +
+        "verification) the call fails with app_needs_user and that screen is kept in your window: ask the owner whether to " +
+        "open it on their screen, and if yes call this again with target main (it hands that very screen over). Never type " +
+        "the owner's passwords. The local app, stop and write authorization applies to both."
+    private val stayParam = ParamSpec(ParamType.BOOLEAN,
+        "With target main: keep the app in front of the owner when you finish (they want to use it); default false.")
+
+    /**
+     * Build 64: what the Muse reads about the two commands that now do more than the generated catalog (the mika golden)
+     * says. Kept here, like [openAppDescription], so PhoneCatalog stays exactly the generated one.
+     */
+    private val statusDescription = "Everything about the phone at once, in milliseconds: device.screen (on/off), " +
+        "device.locked, device.inFrontOfUser (the app on the owner's screen), device.agentWindows (apps open in your own " +
+        "windows), device.media (every player: app, playing/paused/error, title, artist, the player's own error such as " +
+        "logged out; the first receives media keys), device.volume, device.battery, device.network, device.helper; plus " +
+        "session state and whether writes are permitted. Call it first whenever the request depends on what the phone is " +
+        "doing (what is playing and where, which app is open, whether an app is ready) instead of opening apps to find out."
+    private val mediaDescription = "Control the phone's music without touching any screen. play_pause, stop, next or " +
+        "previous go to the active player (the music playing, wherever it is). play_search plays what query finds straight " +
+        "in a player (package, else the one in use), opening nothing on the owner's screen, and answers playing, app, title " +
+        "and artist, or the player's own error in playerError (e.g. logged out: tell the owner). Use play_search to play " +
+        "music instead of opening the app. Works with no app open and the screen off."
+    private val mediaRequired = linkedMapOf(
+        "action" to ParamSpec(ParamType.STRING, "play_pause, stop, next, previous or play_search"),
+        "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for this action. Never reuse for a different operation. [max 64 chars]"),
+    )
+    private val mediaSearchParams = linkedMapOf(
+        "query" to ParamSpec(ParamType.STRING, "For play_search: what to play (song, artist, album, playlist or genre). [max 200 chars]"),
+        "package" to ParamSpec(ParamType.STRING, "For play_search: the player app's package (see phone.status device.media); omit for the one in use."),
+    )
     /**
      * Build 60: which screen the call works on. Absent or "agent": the agent's own window (invisible to the owner).
      * "main": the phone's own screen, in front of the owner, only when the owner asked for it in the conversation.
      */
     internal val screenParam = ParamSpec(ParamType.STRING,
-        "Screen: agent (default, the agent's own invisible window) or main (the phone's own screen, in front of the user; only when the user asked for it now).")
+        "Screen: agent (default, the agent's own invisible window) or main (the phone's own screen, in front of the owner; only when the owner asked for it, or approved it when you asked because the agent's window could not do the job).")
     private val screenActions = setOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",
         "phone.gesture", "phone.press_key", "phone.press_back", "phone.run_batch")
 
@@ -79,9 +112,17 @@ internal object GadgetPhoneActions {
     ): List<CommandSpec> =
         PhoneCatalog.stubs().filter { it.name in actions || it.name in metadata || it.name in deviceActions }.map { stub ->
             val openApp = stub.name == "phone.open_app"
-            CommandSpec(stub.name, if (openApp) openAppDescription else stub.description.removePrefix(CommandSpec.STUB_PREFIX),
-                stub.required,
-                (if (openApp) stub.optional + ("target" to openAppTarget) else stub.optional) +
+            val media = stub.name == "phone.media"
+            val description = when (stub.name) {
+                "phone.open_app" -> openAppDescription
+                "phone.status" -> statusDescription
+                "phone.media" -> mediaDescription
+                else -> stub.description.removePrefix(CommandSpec.STUB_PREFIX)
+            }
+            CommandSpec(stub.name, description,
+                if (media) mediaRequired else stub.required,
+                (if (openApp) stub.optional + ("target" to openAppTarget) + ("stay" to stayParam)
+                else if (media) mediaSearchParams + stub.optional else stub.optional) +
                     (if (stub.name in screenActions) mapOf("screen" to screenParam) else emptyMap()),
                 stub.timeoutMs, stub.writes, implemented = true,
                 // Cancel ends the registration's pending work as its expected effect.
@@ -189,7 +230,10 @@ internal object GadgetPhoneActions {
         if (raw["ok"] == JsonPrimitive(true)) {
             // Executor replies may include an inline tree, typed text or target labels.
             // Screen content is available only via the two checked passive reads.
-            return CommandResult.Ok(JsonObject(raw.filterKeys { it == "ok" || it in metadata[name].orEmpty() }))
+            // Build 64: `opened` (an app the action made appear elsewhere: pulled back into the agent's window, or a screen
+            // only the owner can handle) is a package and fixed flags, never screen content; without it the Muse was blind
+            // to a login thrown on the owner's screen.
+            return CommandResult.Ok(JsonObject(raw.filterKeys { it == "ok" || it in metadata[name].orEmpty() || (it == "opened" && name in screenActions) }))
         }
         val failedStep = ((raw["results"] as? JsonArray)?.lastOrNull() as? JsonObject)
             ?.takeIf { it["ok"] != JsonPrimitive(true) }
@@ -215,7 +259,7 @@ internal object GadgetPhoneActions {
             // name it instead of the bare "needs the user".
             reason == "needs_user" && (cause in PHONE_STATES || cause == ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) ->
                 CommandResult.Err(ErrorCode.LOCAL_GATE_DENIED, cause)
-            reason in setOf("needs_user", "payment_requires_takeover", "password_requires_takeover", "approval_unavailable",
+            reason in setOf("needs_user", "app_needs_user", "payment_requires_takeover", "password_requires_takeover", "approval_unavailable",
                 "confirmation_required", "approval_required", "own_app", "app_access_denied", "guard_warning", "guard_stopped",
                 "remote_access_disabled", "write_disabled") -> CommandResult.Err(ErrorCode.LOCAL_GATE_DENIED, reason)
             reason in setOf("delivery_unknown", "launch_timeout_unknown", "reconciliation_required", "checkpoint_unavailable") ->

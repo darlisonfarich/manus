@@ -21,6 +21,11 @@ object PhoneAudio {
         data class SetLevel(val percent: Int) : Plan
         data class Step(val direction: Direction) : Plan
         data class Media(val keyCode: Int, val action: String) : Plan
+        /**
+         * Build 64: tocar o que [query] achar, direto na sessão de mídia do app (sem tela): [packageName] quando o pedido
+         * nomeou o app, senão o player que o celular já usa (ver [PhoneMedia.target]).
+         */
+        data class Search(val query: String, val packageName: String?) : Plan
         data class Invalid(val error: String) : Plan
     }
 
@@ -48,9 +53,24 @@ object PhoneAudio {
 
     fun media(args: JsonObject): Plan {
         val action = (args["action"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
+        if (action == PLAY_SEARCH) return search(args)
         val code = action?.let(MEDIA::get) ?: return Plan.Invalid("invalid_media_action")
         return Plan.Media(code, action)
     }
+
+    /** `play_search`: `query` (1–[MAX_QUERY] caracteres, sem controle) e, opcional, `package` (nome de pacote Android). */
+    private fun search(args: JsonObject): Plan {
+        val query = (args["query"] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull?.trim()
+        if (query.isNullOrEmpty() || query.length > MAX_QUERY || query.any { it.isISOControl() }) return Plan.Invalid("invalid_media_query")
+        val pkgArg = args["package"] as? JsonPrimitive
+        val pkg = pkgArg?.takeIf { it.isString }?.contentOrNull?.trim()?.ifEmpty { null }
+        if (pkgArg != null && pkg != null && !PACKAGE.matches(pkg)) return Plan.Invalid("invalid_media_package")
+        return Plan.Search(query, pkg)
+    }
+
+    const val PLAY_SEARCH = "play_search"
+    const val MAX_QUERY = 200
+    private val PACKAGE = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")
 
     /** O índice do aparelho para [percent] na faixa [min]..[max] do stream. */
     fun index(percent: Int, min: Int, max: Int): Int =
@@ -65,6 +85,8 @@ object PhoneAudio {
         is Plan.SetLevel -> "level=${plan.percent}"
         is Plan.Step -> "direction=${plan.direction.name.lowercase()}"
         is Plan.Media -> "action=${plan.action}"
+        // O texto buscado é do dono: no diário só o pedido e o app, nunca a busca.
+        is Plan.Search -> "action=$PLAY_SEARCH;package=${plan.packageName ?: "auto"}"
         is Plan.Invalid -> "invalid"
     }
 }

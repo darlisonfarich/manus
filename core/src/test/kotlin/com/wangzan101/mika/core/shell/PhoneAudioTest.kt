@@ -66,4 +66,27 @@ class PhoneAudioTest {
         assertEquals("direction=up", PhoneAudio.audited(Plan.Step(PhoneAudio.Direction.UP)))
         assertEquals("action=next", PhoneAudio.audited(Plan.Media(87, "next")))
     }
+
+    @Test fun playSearchCarriesTheQueryAndTheAppAskedFor() {
+        assertEquals(Plan.Search("Djavan Oceano", "app.morphe.android.apps.youtube.music"),
+            PhoneAudio.media(args("action" to "play_search", "query" to "  Djavan Oceano ", "package" to "app.morphe.android.apps.youtube.music")))
+        assertEquals(Plan.Search("lofi", null), PhoneAudio.media(args("action" to "play_search", "query" to "lofi")))
+        assertEquals(Plan.Search("lofi", null), PhoneAudio.media(args("action" to "play_search", "query" to "lofi", "package" to " ")))
+    }
+
+    @Test fun playSearchRefusesAnEmptyLongOrControlQueryAndABadPackage() {
+        assertEquals(Plan.Invalid("invalid_media_query"), PhoneAudio.media(args("action" to "play_search")))
+        assertEquals(Plan.Invalid("invalid_media_query"), PhoneAudio.media(args("action" to "play_search", "query" to "  ")))
+        assertEquals(Plan.Invalid("invalid_media_query"), PhoneAudio.media(args("action" to "play_search", "query" to "a".repeat(201))))
+        assertEquals(Plan.Invalid("invalid_media_query"), PhoneAudio.media(args("action" to "play_search", "query" to "a\nb")))
+        assertEquals(Plan.Invalid("invalid_media_query"), PhoneAudio.media(args("action" to "play_search", "query" to 5)))
+        assertEquals(Plan.Invalid("invalid_media_package"),
+            PhoneAudio.media(args("action" to "play_search", "query" to "x", "package" to "rm -rf /")))
+    }
+
+    @Test fun theJournalNeverKeepsTheSearchText() {
+        val line = PhoneAudio.audited(Plan.Search("minha musica secreta", "com.spotify.music"))
+        assertEquals("action=play_search;package=com.spotify.music", line)
+        assertEquals("action=play_search;package=auto", PhoneAudio.audited(Plan.Search("x", null)))
+    }
 }

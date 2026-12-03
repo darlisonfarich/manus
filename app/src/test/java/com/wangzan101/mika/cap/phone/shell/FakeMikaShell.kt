@@ -132,6 +132,8 @@ class FakeMikaShell(private val nowMs: () -> Long) : IMikaShell, AppShell {
     override fun setAudioMutedInUser(packageName: String, userId: Int, muted: Boolean): Boolean = unused()
     override fun setAudioModeInUser(packageName: String, userId: Int, mode: String): Boolean = unused()
     override fun musicVolumeState(): Bundle? = unused()
+    override fun mediaSessions(): Bundle? = unused()
+    override fun mediaPlayFromSearch(packageName: String, query: String): Int = unused()
     override fun setClipText(text: String): Int = unused()
     override fun restoreClip(): Boolean = unused()
     override fun savedClipText(): String? = unused()

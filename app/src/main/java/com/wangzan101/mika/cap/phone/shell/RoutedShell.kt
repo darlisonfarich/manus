@@ -303,6 +303,9 @@ class RoutedShell(
     override fun setAudioModeInUser(packageName: String, userId: Int, mode: String): Boolean =
         viaHelper("setAudioModeInUser") { it.setAudioModeInUser(packageName, userId, mode) }
     override fun musicVolumeState(): Bundle? = viaHelper("musicVolumeState") { it.musicVolumeState() }
+    override fun mediaSessions(): Bundle? = viaHelper("mediaSessions") { it.mediaSessions() }
+    override fun mediaPlayFromSearch(packageName: String, query: String): Int =
+        viaHelper("mediaPlayFromSearch") { it.mediaPlayFromSearch(packageName, query) }
     override fun setClipText(text: String): Int = viaHelper("setClipText") { it.setClipText(text) }
     override fun restoreClip(): Boolean = viaHelper("restoreClip") { it.restoreClip() }
     override fun savedClipText(): String? = viaHelper("savedClipText") { it.savedClipText() }

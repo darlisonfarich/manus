@@ -453,6 +453,10 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
         }
     }.getOrNull()
 
+    /** Build 64: other apps' media sessions are only listed by the helper (shell); the app alone sees none. */
+    override fun mediaSessions(): Bundle? = null
+    override fun mediaPlayFromSearch(packageName: String, query: String): Int = 2
+
     // The accessibility gestures were already tried by the caller; raw injection is the helper's.
     override fun injectTap(displayId: Int, x: Int, y: Int): Boolean = false
     override fun injectStroke(displayId: Int, xs: IntArray, ys: IntArray, times: LongArray): Boolean = false
