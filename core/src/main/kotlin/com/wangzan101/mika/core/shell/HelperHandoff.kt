@@ -32,6 +32,14 @@ object HelperHandoff {
     const val KEY_RESTORED_AT = "restoredAt"
     const val KEY_RESTORES = "restores"
     const val KEY_GAVE_UP_AT = "restoreGaveUpAt"
+    /**
+     * Build 66: this helper was started by an orphaned helper for a reinstall of the same package (same certificate pin)
+     * and asks to be adopted without a proof: the new install never knew the old key. See [HelperAdoption].
+     */
+    const val KEY_ADOPT = "adopt"
+
+    /** Build 66: the 4th helper argument that sets [KEY_ADOPT]; only the orphan wait passes it (see [command]). */
+    const val ADOPT_ARG = "--adopt"
 
     // Mika → 助手
     const val KEY_ACCEPTED = "accepted"
@@ -40,6 +48,12 @@ object HelperHandoff {
     const val KEY_RENEGOTIATE = "renegotiate"
     const val KEY_TOKEN = "token"
     const val KEY_REASON = "reason"
+    /**
+     * Build 66, only in the answer to an accepted adoption: the session key Mika minted for this helper (see
+     * [HandoffNonces.adopt]). It travels once, in the binder reply to the very process whose shell uid, pid, APK and
+     * binder were just checked; from then on the helper proves with it like any paired helper.
+     */
+    const val KEY_SESSION_KEY = "sessionKey"
 
     fun authority(packageName: String) = "$packageName.helper"
 
@@ -54,11 +68,12 @@ object HelperHandoff {
      * 口令不进命令行(同为 shell 的进程能读 /proc/<pid>/cmdline):App 开流后写一行 [stdinLine],
      * sh 读进变量,再用内建 echo 经管道交给助手;助手的标准输入是这条管道,不是 adb 的流。
      * [certPin] 是 Mika 签名证书的指纹,不是秘密,放在参数里。
+     * [adopt] (Build 66) adds [ADOPT_ARG]: only an orphaned helper starting a successor for a reinstall passes it.
      */
-    fun command(apkPath: String, packageName: String, appUid: Int, certPin: String): String =
+    fun command(apkPath: String, packageName: String, appUid: Int, certPin: String, adopt: Boolean = false): String =
         "read n; (echo \"\$n\" | CLASSPATH=${quote(apkPath)} setsid app_process /system/bin " +
-            "--nice-name=${quote(processName(packageName))} $HELPER_CLASS ${quote(packageName)} $appUid ${quote(certPin)} " +
-            ">/dev/null 2>&1 &); read _"
+            "--nice-name=${quote(processName(packageName))} $HELPER_CLASS ${quote(packageName)} $appUid ${quote(certPin)}" +
+            (if (adopt) " $ADOPT_ARG" else "") + " >/dev/null 2>&1 &); read _"
 
     fun stdinLine(nonce: String): ByteArray = "$nonce\n".toByteArray(Charsets.UTF_8)
 
@@ -198,6 +213,25 @@ interface NonceStore {
     fun save(slots: NonceSlots)
 }
 
+/**
+ * Build 66: may a helper that brought no valid proof be adopted? Only a helper started by an orphaned helper for a
+ * reinstall of the same package with the same certificate pin asks ([HelperHandoff.KEY_ADOPT]): uninstalling wiped the
+ * old install's key, so the reinstall cannot check the old proof, and without adoption Android would ask "Allow USB
+ * debugging?" (the new install's new adb key) before a new helper could start.
+ *
+ * Accepted only on an install that never held a key: no session or launch key, epoch 0, no session pid, and
+ * [everHeldKey] false (a durable mark the store keeps even after unpairing resets the slots to empty, which would
+ * otherwise look fresh). The usb start key is not counted: the app mints it on its own at every start without a helper
+ * (the "start from a computer" script), so a fresh install holds one within moments; that script is readable by shell,
+ * so adopting changes nothing a shell caller could not already do. Every other check of [HelperHandoff.check] and the
+ * binder identity still applies; a valid proof never goes this way ([verdict] must be [Attach.Refused]).
+ */
+object HelperAdoption {
+    fun allowed(marker: Boolean, verdict: Attach, epoch: Long, slots: NonceSlots, everHeldKey: Boolean): Boolean =
+        marker && verdict === Attach.Refused && epoch >= 1 && !everHeldKey &&
+            slots.session == null && slots.launch == null && slots.epoch == 0L && slots.sessionPid == 0
+}
+
 /** What [HandoffNonces.verify] found. Nothing is stored until [HandoffNonces.commit]. */
 sealed interface Attach {
     /** The proof is good; [epoch] is the epoch both sides will use, [key] the key that proved it. */
@@ -274,6 +308,23 @@ class HandoffNonces(
     @Synchronized
     fun commit(v: Attach.Verified) {
         store.save(NonceSlots(session = v.key, sessionPid = v.pid, epoch = v.epoch))
+    }
+
+    /** The pairing state as stored now (the input of [HelperAdoption.allowed]). */
+    @Synchronized
+    fun slots(): NonceSlots = store.load()
+
+    /**
+     * Build 66: records an adoption that [HelperAdoption.allowed] passed and whose binder checked out. Mints a session
+     * key for the adopted helper and saves it exactly like [commit] would (start keys used up, pid and [epoch] saved
+     * before the reply), so the next reconnection goes through [verify] like any paired helper. Re-checked under the
+     * lock: null (nothing saved) when a session or launch key showed up since the decision.
+     */
+    @Synchronized
+    fun adopt(pid: Int, epoch: Long): String? {
+        val s = store.load()
+        if (s.session != null || s.launch != null || s.epoch != 0L || epoch < 1) return null
+        return random().also { store.save(NonceSlots(session = it, sessionPid = pid, epoch = epoch)) }
     }
 
     private val _resets = MutableStateFlow(0)

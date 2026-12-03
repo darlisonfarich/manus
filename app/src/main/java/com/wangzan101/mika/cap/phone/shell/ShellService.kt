@@ -1196,31 +1196,51 @@ class ShellService(
     private val rescueDir = java.io.File("/data/local/tmp/muse-manus")
     private val rescueFile = java.io.File(rescueDir, "link-rescue.json")
 
-    override fun saveLinkRescue(data: ByteArray?): Boolean = try {
-        if (data == null || data.isEmpty() || data.size > RESCUE_MAX_BYTES) false else synchronized(rescueFile) {
+    override fun saveLinkRescue(data: ByteArray?): Boolean = saveShellOnly(rescueFile, data, RESCUE_MAX_BYTES, "saveLinkRescue")
+
+    override fun loadLinkRescue(): ByteArray? = loadShellOnly(rescueFile, RESCUE_MAX_BYTES, "loadLinkRescue")
+
+    override fun clearLinkRescue(): Boolean = clearShellOnly(rescueFile, "clearLinkRescue")
+
+    /**
+     * Build 66: the app's adb key and paired flag ([com.wangzan101.mika.core.adb.AdbKeyCopy]), kept like the rescue copy.
+     * The key grants an adb shell; this file is readable by shell only, so whoever can read it already has that shell.
+     */
+    private val adbKeyFile = java.io.File(rescueDir, "adb-key.bin")
+
+    override fun saveAdbKeyCopy(data: ByteArray?): Boolean =
+        saveShellOnly(adbKeyFile, data, com.wangzan101.mika.core.adb.AdbKeyCopy.MAX_BYTES, "saveAdbKeyCopy")
+
+    override fun loadAdbKeyCopy(): ByteArray? = loadShellOnly(adbKeyFile, com.wangzan101.mika.core.adb.AdbKeyCopy.MAX_BYTES, "loadAdbKeyCopy")
+
+    override fun clearAdbKeyCopy(): Boolean = clearShellOnly(adbKeyFile, "clearAdbKeyCopy")
+
+    /** One shell-only file under [rescueDir]: directory 0700, file 0600, written to a temp file, synced, then renamed. */
+    private fun saveShellOnly(file: java.io.File, data: ByteArray?, max: Int, what: String): Boolean = try {
+        if (data == null || data.isEmpty() || data.size > max) false else synchronized(file) {
             rescueDir.mkdirs()
             android.system.Os.chmod(rescueDir.path, 0b111_000_000) // 0700
-            val tmp = java.io.File(rescueDir, "link-rescue.json.tmp")
+            val tmp = java.io.File(rescueDir, file.name + ".tmp")
             tmp.outputStream().use { out -> out.write(data); out.fd.sync() }
             android.system.Os.chmod(tmp.path, 0b110_000_000) // 0600
-            tmp.renameTo(rescueFile)
+            tmp.renameTo(file)
         }
     } catch (t: Throwable) {
-        Log.e(TAG, "saveLinkRescue failed", t)
+        Log.e(TAG, "$what failed", t)
         false
     }
 
-    override fun loadLinkRescue(): ByteArray? = try {
-        synchronized(rescueFile) { if (rescueFile.isFile) rescueFile.readBytes().takeIf { it.size in 1..RESCUE_MAX_BYTES } else null }
+    private fun loadShellOnly(file: java.io.File, max: Int, what: String): ByteArray? = try {
+        synchronized(file) { if (file.isFile) file.readBytes().takeIf { it.size in 1..max } else null }
     } catch (t: Throwable) {
-        Log.e(TAG, "loadLinkRescue failed", t)
+        Log.e(TAG, "$what failed", t)
         null
     }
 
-    override fun clearLinkRescue(): Boolean = try {
-        synchronized(rescueFile) { !rescueFile.exists() || rescueFile.delete() }
+    private fun clearShellOnly(file: java.io.File, what: String): Boolean = try {
+        synchronized(file) { !file.exists() || file.delete() }
     } catch (t: Throwable) {
-        Log.e(TAG, "clearLinkRescue failed", t)
+        Log.e(TAG, "$what failed", t)
         false
     }
 

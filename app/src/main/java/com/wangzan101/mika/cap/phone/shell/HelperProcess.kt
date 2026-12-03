@@ -14,10 +14,13 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.util.Log
 import com.wangzan101.mika.core.shell.HandoffNonces
 import com.wangzan101.mika.core.shell.HelperHandoff
+import com.wangzan101.mika.core.shell.HelperOrphanWait
 import com.wangzan101.mika.core.shell.HelperRestorePolicy
+import com.wangzan101.mika.core.shell.InstallState
 import com.wangzan101.mika.core.shell.PermissionCommands
 import com.wangzan101.mika.core.shell.RestoreCommands
 import com.wangzan101.mika.core.shell.RestoreWish
@@ -47,6 +50,8 @@ object HelperProcess {
         val packageName = args[0]
         val appUid = args[1].toIntOrNull() ?: exitProcess(2)
         val certPin = args[2]
+        // Build 66: started by an orphaned helper for a reinstall of the package (see HelperOrphanWait)
+        val adopting = args.getOrNull(3) == HelperHandoff.ADOPT_ARG
         // 读完就关:标准输入只用来递口令
         val launchKey = runCatching { System.`in`.bufferedReader().readLine()?.trim() }.getOrNull()
         runCatching { System.`in`.close() }
@@ -59,7 +64,7 @@ object HelperProcess {
         val service = ShellService(allowedUid = appUid)
         // 上次在静音中被杀、没来得及恢复的 App,先把声音还回去
         service.recoverMuted()
-        val helper = Helper(service, packageName, appUid, certPin)
+        val helper = Helper(service, packageName, appUid, certPin, adopting)
         helper.start(launchKey)
         Looper.loop()
     }
@@ -69,6 +74,8 @@ object HelperProcess {
         private val packageName: String,
         private val appUid: Int,
         private val certPin: String,
+        /** Build 66: asks to be adopted ([HelperHandoff.KEY_ADOPT]) until the first accepted handoff. */
+        private var adopting: Boolean,
     ) {
         private val context: Context = ShellContext.create()
         private val authority = HelperHandoff.authority(packageName)
@@ -92,6 +99,10 @@ object HelperProcess {
         private val restorePolicy = HelperRestorePolicy()
         /** 每次 Mika 死去加一:等的这一会儿里 Mika 回来又死了,前一次的等待作废。 */
         private var deaths = 0
+        /** The install this helper was started for (read at start); a reinstall changes its uid or first-install time. */
+        private var baseline = InstallState.Installed(appUid, 0L)
+        /** Build 66: [SystemClock.elapsedRealtime] when the orphan wait began; 0 when not waiting. */
+        private var orphanSince = 0L
 
         init {
             service.onRestoreWish = { flags ->
@@ -105,6 +116,7 @@ object HelperProcess {
 
         fun start(launchKey: String) = worker.post {
             key = launchKey
+            (currentInstall() as? InstallState.Installed)?.let { if (it.uid == appUid) baseline = it }
             when (deliver()) {
                 Outcome.Accepted -> {
                     // Mika 收下了这一个:之前起的(或残留的)助手实例都该走了
@@ -112,13 +124,96 @@ object HelperProcess {
                     watchUid()
                 }
                 Outcome.Stale -> upgrade(launchKey)
+                Outcome.Orphaned -> waitForReinstall()
                 Outcome.Rejected -> exitProcess(0)
                 Outcome.Failed -> exitProcess(1)
             }
         }
 
-        /** [Stale]: Mika was updated and refused this helper only because it runs the previous APK. */
-        private enum class Outcome { Accepted, Stale, Rejected, Failed }
+        /**
+         * [Stale]: Mika was updated and refused this helper only because it runs the previous APK.
+         * [Orphaned]: the package is gone or was reinstalled (Build 66, see [waitForReinstall]).
+         */
+        private enum class Outcome { Accepted, Stale, Orphaned, Rejected, Failed }
+
+        /**
+         * Build 66: the package was uninstalled (or already reinstalled). Before, the helper exited and the reinstall had to
+         * start a new one over adbd with a new adb key, which made Android ask "Allow USB debugging?". The helper lives in
+         * the shell uid, not in the app, so it stays and polls the PackageManager for the same package (every 5 s for the
+         * first 10 minutes, then every 30 s, with no limit: the owner's rule is that only a reboot ends it). What Mika left
+         * changed (screens, mute, clipboard) is released at once, as before.
+         */
+        private fun waitForReinstall() {
+            if (upgrading || orphanSince != 0L) return
+            orphanSince = SystemClock.elapsedRealtime()
+            appToken = null
+            retrying = false
+            runCatching { service.releaseAll() }.onFailure { Log.w(TAG, "cleanup failed", it) }
+            Log.i(TAG, "$packageName is gone; waiting for it to be installed again")
+            worker.postDelayed(::pollReinstall, HelperOrphanWait.delayMs(0))
+        }
+
+        private fun pollReinstall() {
+            if (upgrading || orphanSince == 0L) return
+            val now = currentInstall()
+            if (HelperOrphanWait.reinstalled(baseline, now)) {
+                val uid = (now as InstallState.Installed).uid
+                // Same certificate pin, checked against the NEW uid (a reinstall can get another one). Otherwise this
+                // helper never goes to that app: release and exit, as before.
+                if (!signedAsPinned(uid)) {
+                    Log.e(TAG, "$packageName came back with another signing certificate; exiting")
+                    runCatching { service.releaseAll() }
+                    exitProcess(0)
+                }
+                adoptReinstall(uid)
+                return
+            }
+            if (now is InstallState.Installed) {
+                // The very install this helper was started for (a misread made it look gone): back to the normal wait.
+                orphanSince = 0L
+                maybeRestore()
+                return
+            }
+            worker.postDelayed(::pollReinstall, HelperOrphanWait.delayMs(SystemClock.elapsedRealtime() - orphanSince))
+        }
+
+        /**
+         * Build 66: like [upgrade], a successor from the APK the PackageManager reports, with the key on stdin, but with the
+         * NEW app uid and [HelperHandoff.ADOPT_ARG]: the reinstall never knew the key, so it may adopt the successor only
+         * if it never held one (see [com.wangzan101.mika.core.shell.HelperAdoption]). The successor stops this process once
+         * accepted; it exits on its own otherwise.
+         */
+        private fun adoptReinstall(newUid: Int) {
+            if (upgrading) return
+            upgrading = true
+            val n = key
+            val current = currentApk()
+            if (n == null || current == null || !File(current).isFile) {
+                Log.w(TAG, "cannot start a helper for the reinstalled $packageName; exiting")
+                exitProcess(0)
+            }
+            try {
+                val p = ProcessBuilder("/system/bin/sh", "-c", HelperHandoff.command(current, packageName, newUid, certPin, adopt = true))
+                    .redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
+                // The key goes through stdin, never the command line (see HelperHandoff.command).
+                p.outputStream.use { it.write(HelperHandoff.stdinLine(n)) }
+                p.waitFor()
+                Log.i(TAG, "started a helper for the reinstalled $packageName (uid $newUid)")
+            } catch (t: Throwable) {
+                Log.w(TAG, "starting a helper for the reinstall failed", t)
+                exitProcess(1)
+            }
+            worker.postDelayed({ exitProcess(0) }, UPGRADE_WAIT_MS)
+        }
+
+        /** What the PackageManager says about [packageName] now; NameNotFound is [InstallState.Gone], other failures unknown. */
+        private fun currentInstall(): InstallState = try {
+            val info = packageInfo(0)
+            info.applicationInfo?.uid?.let { InstallState.Installed(it, info.firstInstallTime) } ?: InstallState.Unknown
+        } catch (t: Throwable) {
+            val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
+            if (cause is PackageManager.NameNotFoundException) InstallState.Gone else InstallState.Unknown
+        }
 
         /**
          * Self-upgrade after an app update. This process already holds the shell UID, so it starts its
@@ -171,6 +266,8 @@ object HelperProcess {
         @SuppressLint("PrivateApi", "DiscouragedPrivateApi")
         private fun deliver(): Outcome {
             val k = key ?: return Outcome.Rejected
+            // Build 66: uninstalled, or reinstalled as a new install: wait for it / start a successor for it (see waitForReinstall)
+            if (HelperOrphanWait.orphaned(baseline, currentInstall())) return Outcome.Orphaned
             // 包名和 uid 可能被重装的别的 App 占用:签名对不上就不交 Binder,撤掉改动退出
             if (!signedAsPinned()) {
                 Log.e(TAG, "$packageName is missing or not signed with the pinned certificate; exiting")
@@ -213,6 +310,7 @@ object HelperProcess {
                             putInt(HelperHandoff.KEY_UID, Process.myUid())
                             putInt(HelperHandoff.KEY_PID, Process.myPid())
                             putString(HelperHandoff.KEY_APK, System.getProperty("java.class.path"))
+                            if (adopting) putBoolean(HelperHandoff.KEY_ADOPT, true)
                             restorePolicy.report(System.currentTimeMillis()).takeUnless { it.empty }?.let { r ->
                                 putLong(HelperHandoff.KEY_RESTORED_AT, r.lastRestoredAtMs)
                                 putInt(HelperHandoff.KEY_RESTORES, r.recent)
@@ -237,6 +335,11 @@ object HelperProcess {
                 }
                 val appBinder = result.getBinder(HelperHandoff.KEY_TOKEN) ?: return Outcome.Rejected
                 epoch = result.getLong(HelperHandoff.KEY_AGREED_EPOCH, proposed)
+                if (adopting) {
+                    // Adopted (Build 66): the reinstall minted the session key this helper proves with from now on.
+                    result.getString(HelperHandoff.KEY_SESSION_KEY)?.takeIf { it.isNotEmpty() }?.let { key = it }
+                    adopting = false
+                }
                 appToken = appBinder
                 try {
                     appBinder.linkToDeath({ worker.post { onAppDied(appBinder) } }, 0)
@@ -262,9 +365,10 @@ object HelperProcess {
             if (appToken !== token) return
             appToken = null
             runCatching { service.releaseAll() }.onFailure { Log.w(TAG, "cleanup failed", it) }
-            if (!installed()) {
-                Log.i(TAG, "$packageName is gone; exiting")
-                exitProcess(0)
+            // Build 66: uninstalled (or already reinstalled) no longer ends the helper: it waits for the reinstall.
+            if (HelperOrphanWait.orphaned(baseline, currentInstall())) {
+                waitForReinstall()
+                return
             }
             Log.i(TAG, "$packageName died; waiting for it to come back")
             val death = ++deaths
@@ -277,7 +381,7 @@ object HelperProcess {
          * Application 照常创建,胶囊和别的服务跟着起来。shell 能拿任意 App 的 provider(`content` 命令用的同一条路)。
          */
         private fun maybeRestore() {
-            if (upgrading) return
+            if (upgrading || orphanSince != 0L) return
             val now = System.currentTimeMillis()
             when (val d = restorePolicy.decide(wish, appBack = appToken != null || retrying, now, forceStopped = forceStopped())) {
                 HelperRestorePolicy.Decision.Restore -> Unit
@@ -316,17 +420,6 @@ object HelperProcess {
             Log.i(TAG, "accessibility service of $packageName written back")
         }
 
-        @SuppressLint("DiscouragedPrivateApi")
-        private fun installed(): Boolean = runCatching {
-            context.packageManager.javaClass.getMethod("getPackageUidAsUser", String::class.java, Int::class.javaPrimitiveType, Int::class.javaPrimitiveType)
-                .invoke(context.packageManager, packageName, 0, userId)
-            true
-        }.getOrElse { t ->
-            // 包不在了才退出;反射不可用时看不清,当作还在
-            val cause = (t as? java.lang.reflect.InvocationTargetException)?.targetException ?: t
-            cause !is android.content.pm.PackageManager.NameNotFoundException
-        }
-
         /**
          * 盯着 Mika 的 uid:进程重新起来时(从不存在变成任一状态)系统会报一次,这时把 Binder 再交过去。
          * 用的是 ActivityManager 的 uid 重要性监听(要 PACKAGE_USAGE_STATS,shell 有),回调在 binder 线程。
@@ -355,7 +448,7 @@ object HelperProcess {
 
         private fun onUidImportance(uid: Int, importance: Int) {
             if (uid != appUid || importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_GONE) return
-            worker.post { if (appToken == null && !retrying && !upgrading) redeliver(0) }
+            worker.post { if (appToken == null && !retrying && !upgrading && orphanSince == 0L) redeliver(0) }
         }
 
         /** 重新交接;provider 暂时不可用时隔一会儿再试几次,还不行就等下一次 Mika 起来。 */
@@ -365,6 +458,7 @@ object HelperProcess {
                 Outcome.Accepted -> retrying = false
                 // Mika 更新过:从新的 APK 起一个接班的助手
                 Outcome.Stale -> upgrade(key)
+                Outcome.Orphaned -> waitForReinstall()
                 // Mika 不认这个助手了(重装过、解除了配对、或者已经换了新的):退出
                 Outcome.Rejected -> exitProcess(0)
                 Outcome.Failed -> {
@@ -374,12 +468,15 @@ object HelperProcess {
             }
         }
 
-        /** 现在装着的 [packageName] 仍是这个 uid、签名证书指纹与启动时 Mika 给的一致。看不清一律当不一致。 */
+        /**
+         * 现在装着的 [packageName] 仍是这个 uid、签名证书指纹与启动时 Mika 给的一致。看不清一律当不一致。
+         * [uid]: the uid expected; a reinstall (Build 66) checks the new one.
+         */
         @SuppressLint("DiscouragedPrivateApi")
-        private fun signedAsPinned(): Boolean = runCatching {
+        private fun signedAsPinned(uid: Int = appUid): Boolean = runCatching {
             val info = packageInfo(PackageManager.GET_SIGNING_CERTIFICATES)
             val signers = info.signingInfo?.apkContentsSigners?.map { it.toByteArray() }
-            info.applicationInfo?.uid == appUid && HelperHandoff.certPin(signers) == certPin
+            info.applicationInfo?.uid == uid && HelperHandoff.certPin(signers) == certPin
         }.getOrElse { t ->
             Log.w(TAG, "cannot read signing info of $packageName", t)
             false
