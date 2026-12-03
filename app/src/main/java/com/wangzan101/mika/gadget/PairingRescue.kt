@@ -33,6 +33,8 @@ internal object PairingRescue {
     /** O resultado de uma tentativa de trazer a cópia de volta, em uma palavra para o log. */
     enum class Outcome(val word: String) {
         RESTORED("restored"), NO_COPY("no_copy"), LOCAL_STATE("local_state"), INVALID("invalid"), UNAVAILABLE("unavailable"),
+        /** Build 65 (revisão): a cópia do ajudante foi apagada porque esta instalação desfez o link. */
+        CLEARED("cleared_unlinked"),
     }
 
     const val READ_TIMEOUT_MS = 5_000L
@@ -176,7 +178,7 @@ internal object PairingRescue {
     fun mirror(context: Context) {
         val app = context.applicationContext
         mirrorDir(GadgetLink.stateDir(app)) { vaultFactory(app) }
-        mirrorHelperDir(GadgetLink.stateDir(app)) { helperVaultFactory(app) }
+        mirrorHelperDir(GadgetLink.stateDir(app), { helperVaultFactory(app) }, { markFactory(app) })
     }
 
     // -- Build 65: a segunda cópia, com o ajudante -----------------------------------------------------------------------
@@ -191,26 +193,64 @@ internal object PairingRescue {
     //    religa com a identidade trazida.
 
     @Volatile internal var helperVaultFactory: (Context) -> RescueVault = { HelperRescueVault(it) }
-    /** O link estava pareado na última vez que a cópia do ajudante olhou, nesta execução (null: ainda não olhou). */
-    @Volatile private var helperSawPaired: Boolean? = null
+    @Volatile internal var markFactory: (Context) -> PairedMark = { PrefsPairedMark(it) }
     private val helperQueued = AtomicBoolean(false)
     @Volatile private var blockStoreWord: String? = null
     @Volatile private var helperWord: String? = null
     @Volatile private var helperAt: Long = 0L
 
     /**
-     * Puro: acompanha a cópia do ajudante. Pareado: grava. Sem pareamento depois de ter estado pareado ([sawPaired]):
-     * apaga. Sem pareamento desde o começo (reinstalação, link nunca pareado): não toca, e a resposta é null.
+     * "Esta instalação teve o link pareado" (revisão do PR 53): sobrevive ao processo morrer e só some com os dados do app.
+     * Na memória do processo ela se perdia: o dono desfazia o link, o app morria antes de a limpeza chegar ao ajudante, e
+     * a cópia do ajudante voltava por cima, desfazendo o desfazer. Com ela gravada, um link sem pareamento numa instalação
+     * que JÁ teve pareamento é um link desfeito (a cópia é apagada, nunca trazida); sem ela, é uma instalação nova.
      */
-    fun mirrorHelperOnce(state: GadgetState, vault: RescueVault, sawPaired: Boolean?): String? = try {
+    internal interface PairedMark {
+        fun get(): Boolean?
+        fun set(paired: Boolean)
+    }
+
+    private class PrefsPairedMark(context: Context) : PairedMark {
+        private val prefs = context.applicationContext.getSharedPreferences("link_rescue", Context.MODE_PRIVATE)
+        override fun get(): Boolean? = if (prefs.contains(KEY_PAIRED)) prefs.getBoolean(KEY_PAIRED, false) else null
+        // Síncrono: a marca tem de estar no disco antes de qualquer outra coisa acontecer com a cópia.
+        override fun set(paired: Boolean) { prefs.edit().putBoolean(KEY_PAIRED, paired).commit() }
+    }
+
+    private const val KEY_PAIRED = "installHadPairing"
+
+    /**
+     * Puro: acompanha a cópia do ajudante. Pareado: marca e grava. Sem pareamento numa instalação que já teve ([mark]):
+     * apaga, e só desmarca depois de apagada (com o ajudante fora, a limpeza fica pendente para quando ele voltar). Sem
+     * pareamento desde o começo (reinstalação, link nunca pareado): não toca, e a resposta é null.
+     */
+    fun mirrorHelperOnce(state: GadgetState, vault: RescueVault, mark: PairedMark): String? = try {
         when {
-            GadgetStateSnapshot.isPaired(state) ->
+            GadgetStateSnapshot.isPaired(state) -> {
+                mark.set(true)
                 GadgetStateSnapshot.capture(state, vault.maxBytes)?.let { vault.write(it); "stored" } ?: "too_big"
-            sawPaired == true -> { vault.clear(); "cleared" }
+            }
+            mark.get() == true -> { vault.clear(); mark.set(false); "cleared" }
             else -> null
         }
     } catch (_: Exception) {
         "unavailable"
+    }
+
+    /**
+     * Puro: o ajudante subiu e o link está sem pareamento. Instalação que já teve pareamento ([mark]): link desfeito, a
+     * cópia é apagada ([Outcome.CLEARED]). Instalação nova: a cópia volta ([restoreFromHelperOnce]) e a marca é posta.
+     */
+    fun helperOnUnpaired(state: GadgetState, vault: RescueVault, mark: PairedMark): Outcome {
+        if (GadgetStateSnapshot.isPaired(state)) return Outcome.LOCAL_STATE
+        if (mark.get() == true) return try {
+            vault.clear()
+            mark.set(false)
+            Outcome.CLEARED
+        } catch (_: Exception) {
+            Outcome.UNAVAILABLE
+        }
+        return restoreFromHelperOnce(state, vault).also { if (it == Outcome.RESTORED) mark.set(true) }
     }
 
     /** Puro: traz a cópia do ajudante para um link sem pareamento (ver [GadgetStateSnapshot.restoreOverUnpaired]). */
@@ -228,13 +268,11 @@ internal object PairingRescue {
         }
     }
 
-    internal fun mirrorHelperDir(dir: File, vault: () -> RescueVault) {
+    internal fun mirrorHelperDir(dir: File, vault: () -> RescueVault, mark: () -> PairedMark) {
         if (!helperQueued.compareAndSet(false, true)) return
         worker.execute {
             helperQueued.set(false)
-            val state = GadgetState(dir)
-            val word = runCatching { mirrorHelperOnce(state, vault(), helperSawPaired) }.getOrDefault("unavailable")
-            if (word != "unavailable") helperSawPaired = GadgetStateSnapshot.isPaired(state)
+            val word = runCatching { mirrorHelperOnce(GadgetState(dir), vault(), mark()) }.getOrDefault("unavailable")
             word?.let { noteHelper("copy $it") }
         }
     }
@@ -252,14 +290,13 @@ internal object PairingRescue {
         worker.execute {
             val state = GadgetState(dir)
             if (GadgetStateSnapshot.isPaired(state)) {
-                mirrorHelperDir(dir) { helperVaultFactory(app) }
+                mirrorHelperDir(dir, { helperVaultFactory(app) }, { markFactory(app) })
                 return@execute
             }
             if (!setupIdle()) return@execute
-            val outcome = runCatching { restoreFromHelperOnce(state, helperVaultFactory(app)) }.getOrDefault(Outcome.UNAVAILABLE)
+            val outcome = runCatching { helperOnUnpaired(state, helperVaultFactory(app), markFactory(app)) }.getOrDefault(Outcome.UNAVAILABLE)
             noteHelper(outcome.word)
             if (outcome == Outcome.RESTORED) {
-                helperSawPaired = true
                 // A Block Store passa a acompanhar o gadget trazido.
                 synchronized(lock) { settled = true }
                 mirrorDir(dir) { vaultFactory(app) }
@@ -309,7 +346,6 @@ internal object PairingRescue {
             waiting.clear()
         }
         lastMirror = null
-        helperSawPaired = null
         helperWord = null
         blockStoreWord = null
     }
