@@ -75,6 +75,33 @@ class MainScreenReturnTest {
         assertEquals(listOf(CHAT, "com.whatsapp"), brought)
     }
 
+    @Test fun aLongBatchOnTheMainScreenIsNeverCutByTheReturn() {
+        // Revisão do PR 52: um lote com screen=main pode passar dos 25 s; a volta conta do fim dele, não do começo.
+        back.begin(null)
+        front = SPOTIFY
+        clock += IDLE * 3
+        assertEquals(IDLE, back.dueInMs())
+        assertNull(back.finish())
+        assertTrue(brought.isEmpty())
+        back.end()
+        clock += IDLE - 1
+        assertNull(back.finish())
+        clock += 1
+        assertEquals("returned", back.finish())
+        assertEquals(listOf(CHAT), brought)
+    }
+
+    @Test fun twoOverlappingStepsWaitForTheLastOne() {
+        back.begin(SPOTIFY); front = SPOTIFY
+        back.begin(null)
+        back.end()
+        clock += IDLE
+        assertNull(back.finish())
+        back.end()
+        clock += IDLE
+        assertEquals("returned", back.finish())
+    }
+
     private companion object {
         const val IDLE = 25_000L
         const val CHAT = "com.muse.chat"

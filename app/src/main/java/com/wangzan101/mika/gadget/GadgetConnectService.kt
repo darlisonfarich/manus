@@ -90,6 +90,29 @@ class GadgetConnectService : Service() {
                 LinkWatchdogPlan.Fire.END -> LinkWatchdog.cancel(app)
             }
         }
+
+        /**
+         * Build 65: a cópia de resgate do ajudante acabou de trazer o pareamento de volta (ver PairingRescue.onHelperUp). O link
+         * de pé ainda fala com a identidade nova e sem pareamento: religa com a trazida. Sem serviço, o link sobe como depois de
+         * um boot (link ligado, pareamento salvo). Na thread principal.
+         */
+        internal fun restartAfterRescue(context: Context) {
+            val service = live
+            if (service != null) service.restartLink() else GadgetLink.resumeLinkAfterBoot(context.applicationContext, "helper_rescue")
+        }
+    }
+
+    private fun restartLink() {
+        if (destroyed || !started) return
+        GadgetLink.log("link: restarting with the rescued pairing")
+        stopControl(lease)
+        supervisor?.stop()
+        supervisor = null
+        executor?.let { exec -> runCatching { exec.schedule({ exec.shutdownNow() }, 3, TimeUnit.SECONDS) } }
+        executor = null
+        dispatcher?.close()
+        dispatcher = null
+        begin()
     }
 
     private var executor: ScheduledExecutorService? = null

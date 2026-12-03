@@ -33,6 +33,8 @@ internal object PairingRescue {
     /** O resultado de uma tentativa de trazer a cópia de volta, em uma palavra para o log. */
     enum class Outcome(val word: String) {
         RESTORED("restored"), NO_COPY("no_copy"), LOCAL_STATE("local_state"), INVALID("invalid"), UNAVAILABLE("unavailable"),
+        /** Build 65 (revisão): a cópia do ajudante foi apagada porque esta instalação desfez o link. */
+        CLEARED("cleared_unlinked"),
     }
 
     const val READ_TIMEOUT_MS = 5_000L
@@ -128,6 +130,7 @@ internal object PairingRescue {
         }
         worker.execute {
             val outcome = runCatching { restore(GadgetState(dir), vault()) }.getOrDefault(Outcome.UNAVAILABLE)
+            blockStoreWord = outcome.word
             runCatching { GadgetLink.log("link: rescue ${outcome.word}") }
             val queued = synchronized(lock) {
                 running = false
@@ -175,7 +178,144 @@ internal object PairingRescue {
     fun mirror(context: Context) {
         val app = context.applicationContext
         mirrorDir(GadgetLink.stateDir(app)) { vaultFactory(app) }
+        mirrorHelperDir(GadgetLink.stateDir(app), { helperVaultFactory(app) }, { markFactory(app) })
     }
+
+    // -- Build 65: a segunda cópia, com o ajudante -----------------------------------------------------------------------
+    //
+    // A reinstalação de 03/12 voltou sem pareamento: a Block Store não devolveu nada (nunca provada neste aparelho) e o
+    // motivo saiu do registro. A segunda cópia fica com o ajudante (shell), fora dos dados do app ([HelperRescueVault]).
+    // Regras, para nunca trazer de volta o que não devia:
+    //  - ela só guarda link PAREADO: a identidade nova e sem pareamento de uma reinstalação nunca a sobrescreve;
+    //  - ela é apagada quando o pareamento some com o app aberto (o dono desfez o link, ou o Muse o recusou), então um
+    //    link desfeito não volta;
+    //  - ela volta só por cima de link SEM pareamento e com o pareamento por Bluetooth parado ([setupIdle]), e o link
+    //    religa com a identidade trazida.
+
+    @Volatile internal var helperVaultFactory: (Context) -> RescueVault = { HelperRescueVault(it) }
+    @Volatile internal var markFactory: (Context) -> PairedMark = { PrefsPairedMark(it) }
+    private val helperQueued = AtomicBoolean(false)
+    @Volatile private var blockStoreWord: String? = null
+    @Volatile private var helperWord: String? = null
+    @Volatile private var helperAt: Long = 0L
+
+    /**
+     * "Esta instalação teve o link pareado" (revisão do PR 53): sobrevive ao processo morrer e só some com os dados do app.
+     * Na memória do processo ela se perdia: o dono desfazia o link, o app morria antes de a limpeza chegar ao ajudante, e
+     * a cópia do ajudante voltava por cima, desfazendo o desfazer. Com ela gravada, um link sem pareamento numa instalação
+     * que JÁ teve pareamento é um link desfeito (a cópia é apagada, nunca trazida); sem ela, é uma instalação nova.
+     */
+    internal interface PairedMark {
+        fun get(): Boolean?
+        fun set(paired: Boolean)
+    }
+
+    private class PrefsPairedMark(context: Context) : PairedMark {
+        private val prefs = context.applicationContext.getSharedPreferences("link_rescue", Context.MODE_PRIVATE)
+        override fun get(): Boolean? = if (prefs.contains(KEY_PAIRED)) prefs.getBoolean(KEY_PAIRED, false) else null
+        // Síncrono: a marca tem de estar no disco antes de qualquer outra coisa acontecer com a cópia.
+        override fun set(paired: Boolean) { prefs.edit().putBoolean(KEY_PAIRED, paired).commit() }
+    }
+
+    private const val KEY_PAIRED = "installHadPairing"
+
+    /**
+     * Puro: acompanha a cópia do ajudante. Pareado: marca e grava. Sem pareamento numa instalação que já teve ([mark]):
+     * apaga, e só desmarca depois de apagada (com o ajudante fora, a limpeza fica pendente para quando ele voltar). Sem
+     * pareamento desde o começo (reinstalação, link nunca pareado): não toca, e a resposta é null.
+     */
+    fun mirrorHelperOnce(state: GadgetState, vault: RescueVault, mark: PairedMark): String? = try {
+        when {
+            GadgetStateSnapshot.isPaired(state) -> {
+                mark.set(true)
+                GadgetStateSnapshot.capture(state, vault.maxBytes)?.let { vault.write(it); "stored" } ?: "too_big"
+            }
+            mark.get() == true -> { vault.clear(); mark.set(false); "cleared" }
+            else -> null
+        }
+    } catch (_: Exception) {
+        "unavailable"
+    }
+
+    /**
+     * Puro: o ajudante subiu e o link está sem pareamento. Instalação que já teve pareamento ([mark]): link desfeito, a
+     * cópia é apagada ([Outcome.CLEARED]). Instalação nova: a cópia volta ([restoreFromHelperOnce]) e a marca é posta.
+     */
+    fun helperOnUnpaired(state: GadgetState, vault: RescueVault, mark: PairedMark): Outcome {
+        if (GadgetStateSnapshot.isPaired(state)) return Outcome.LOCAL_STATE
+        if (mark.get() == true) return try {
+            vault.clear()
+            mark.set(false)
+            Outcome.CLEARED
+        } catch (_: Exception) {
+            Outcome.UNAVAILABLE
+        }
+        return restoreFromHelperOnce(state, vault).also { if (it == Outcome.RESTORED) mark.set(true) }
+    }
+
+    /** Puro: traz a cópia do ajudante para um link sem pareamento (ver [GadgetStateSnapshot.restoreOverUnpaired]). */
+    fun restoreFromHelperOnce(state: GadgetState, vault: RescueVault): Outcome {
+        if (GadgetStateSnapshot.isPaired(state)) return Outcome.LOCAL_STATE
+        val bytes = try {
+            vault.read(READ_TIMEOUT_MS)
+        } catch (_: Exception) {
+            return Outcome.UNAVAILABLE
+        }?.takeIf { it.isNotEmpty() } ?: return Outcome.NO_COPY
+        return when (GadgetStateSnapshot.restoreOverUnpaired(state, bytes)) {
+            GadgetStateSnapshot.Restore.Restored -> Outcome.RESTORED
+            GadgetStateSnapshot.Restore.LocalStateExists -> Outcome.LOCAL_STATE
+            is GadgetStateSnapshot.Restore.Invalid -> Outcome.INVALID
+        }
+    }
+
+    internal fun mirrorHelperDir(dir: File, vault: () -> RescueVault, mark: () -> PairedMark) {
+        if (!helperQueued.compareAndSet(false, true)) return
+        worker.execute {
+            helperQueued.set(false)
+            val word = runCatching { mirrorHelperOnce(GadgetState(dir), vault(), mark()) }.getOrDefault("unavailable")
+            word?.let { noteHelper("copy $it") }
+        }
+    }
+
+    /** O pareamento por Bluetooth não está em andamento: trocar a identidade agora não atrapalha o dono. */
+    private fun setupIdle(): Boolean = GadgetLink.phase.value.let { it == GadgetLink.Phase.OFF || it == GadgetLink.Phase.ERROR }
+
+    /**
+     * O ajudante acabou de subir (ver MikaApp). Link pareado: a cópia dele é gravada agora (o token pode ter girado com o
+     * ajudante fora). Sem pareamento e sem pareamento por Bluetooth em andamento: a cópia volta e o link religa sozinho.
+     */
+    fun onHelperUp(context: Context) {
+        val app = context.applicationContext
+        val dir = GadgetLink.stateDir(app)
+        worker.execute {
+            val state = GadgetState(dir)
+            if (GadgetStateSnapshot.isPaired(state)) {
+                mirrorHelperDir(dir, { helperVaultFactory(app) }, { markFactory(app) })
+                return@execute
+            }
+            if (!setupIdle()) return@execute
+            val outcome = runCatching { helperOnUnpaired(state, helperVaultFactory(app), markFactory(app)) }.getOrDefault(Outcome.UNAVAILABLE)
+            noteHelper(outcome.word)
+            if (outcome == Outcome.RESTORED) {
+                // A Block Store passa a acompanhar o gadget trazido.
+                synchronized(lock) { settled = true }
+                mirrorDir(dir) { vaultFactory(app) }
+                post { runCatching { GadgetConnectService.restartAfterRescue(app) } }
+            }
+        }
+    }
+
+    private fun noteHelper(word: String) {
+        val changed = word != helperWord
+        helperWord = word
+        helperAt = System.currentTimeMillis()
+        if (changed) runCatching { GadgetLink.log("link: rescue helper $word") }
+    }
+
+    /** A linha fixa do Diagnóstico: o que cada cópia fez por último nesta execução, em vocabulário fixo. */
+    fun diagnosticsLine(format: (Long) -> String): String =
+        "block store: ${blockStoreWord ?: "not needed"}${lastMirror?.let { " (copy $it)" } ?: ""} · " +
+            "helper: ${helperWord?.let { "$it at ${format(helperAt)}" } ?: "waiting for the helper"}"
 
     internal fun mirrorDir(dir: File, vault: () -> RescueVault) {
         if (!synchronized(lock) { settled && !running }) return
@@ -206,5 +346,7 @@ internal object PairingRescue {
             waiting.clear()
         }
         lastMirror = null
+        helperWord = null
+        blockStoreWord = null
     }
 }

@@ -370,6 +370,18 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         // Build 58: reinstalado (ou dados apagados)? Antes de qualquer coisa tocar no estado do link, traz de volta a
         // cópia de resgate do pareamento e religa o link sozinho (o Android não manda boot para um app recém-instalado).
         runCatching { com.wangzan101.mika.gadget.PairingRescue.onAppStart(this) }
+        // Build 65: instalou do zero, sai funcionando. Cada vez que o ajudante (shell) sobe: as permissões de execução que
+        // o app nunca recebeu (uma vez por instalação) e a segunda cópia do pareamento, gravada com o link pareado e
+        // trazida de volta quando uma reinstalação subiu sem pareamento (o link religa sozinho).
+        scope.launch {
+            // Os serviços do telefone nascem na thread principal, depois deste onCreate, como em qualquer outro uso.
+            val helpers = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { phone.hub.shell }
+            helpers.collect { helper ->
+                if (helper == null) return@collect
+                runCatching { com.wangzan101.mika.gadget.HelperGrants.ensure(this@MikaApp, helper) }
+                runCatching { com.wangzan101.mika.gadget.PairingRescue.onHelperUp(this@MikaApp) }
+            }
+        }
         // Build 58: after a reboot the system binds the accessibility service, and with it this process, even when
         // HyperOS withholds the boot broadcast (no autostart). The Muse's hands live in that service: bring the link
         // back with it, once per process, under the same rule as after a boot (link left on, pairing saved). A link

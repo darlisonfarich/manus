@@ -55,7 +55,8 @@ object GadgetLink {
     val phase: StateFlow<Phase> = _phase
     @Volatile var lastError: String? = null
         private set
-    private val events = ArrayDeque<String>()
+    /** Build 65: repeated lines become one with a count (see [LinkEventLog]). */
+    private val events = LinkEventLog(MAX_EVENTS)
     private val clock = SimpleDateFormat("HH:mm:ss", Locale.ROOT)
 
     fun stateDir(context: Context) = File(context.applicationContext.filesDir, "gadgetlink/state")
@@ -232,8 +233,7 @@ object GadgetLink {
 
     @Synchronized
     internal fun log(text: String) {
-        events.addLast("${clock.format(Date())} $text")
-        while (events.size > MAX_EVENTS) events.removeFirst()
+        events.add(clock.format(Date()), text)
     }
 
     /** Evento do protocolo: anda a fase e entra no registro (sem segredos — o controller não manda nenhum). */
@@ -280,6 +280,8 @@ object GadgetLink {
             val host = (pairing["api_url_v2"] as? JsonPrimitive)?.content?.removePrefix("https://")?.ifEmpty { null } ?: "api.muse.ai"
             "yes (saved ${saved?.let { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).format(Date(it * 1000)) } ?: "?"}, $host)"
         }
+        // Build 65: what each rescue copy did last, on a fixed line the event log can never push out.
+        lines += "link rescue" to PairingRescue.diagnosticsLine { SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date(it)) }
         val missing = missingPermissions(context)
         lines += "link permissions" to if (missing.isEmpty()) "ok" else "missing ${missing.joinToString { it.substringAfterLast('.') }}"
         lines += "link bluetooth" to if (bluetoothOn(context)) "on" else "off"
@@ -287,7 +289,7 @@ object GadgetLink {
         lines += "link phone control" to ((if (GadgetPhoneAccess.controlEnabled(context)) "on" else "off") +
             " · link phone writes: " + (if (GadgetPhoneAccess.writesEnabled(context)) "on" else "off"))
         AdapterName.pendingRestore(context)?.let { lines += "link bt name" to "renamed for setup (will restore \"$it\")" }
-        synchronized(this) { events.toList() }.forEach { lines += "link event" to it }
+        events.lines().forEach { lines += "link event" to it }
         return lines
     }
 

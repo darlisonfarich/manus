@@ -495,11 +495,19 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val mainLaunch = link != null && name == "phone_launch_app" &&
             DirectPhoneMainLaunch.target(args) == DirectPhoneMainLaunch.Target.Main
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull
+        val mainWork = link != null && (mainLaunch || (name !in READS && onMainScreen(args)))
+        if (!mainWork) return callOnce(owner, name, args, link)
         // BEFORE the call: the app in front of the owner right now is where they come back to; after an opening it is the new app.
-        if (link != null && (mainLaunch || (name !in READS && onMainScreen(args)))) touchMain(if (mainLaunch) pkg else null, stay = false)
+        // The return waits for the work itself (a batch on the owner's screen can outlast the 25 s): it counts from its end.
+        runCatching { mainReturn.begin(if (mainLaunch) pkg else null) }
         if (mainLaunch) handedOver.remove(pkg)
-        val result = callOnce(owner, name, args, link)
-        if (mainLaunch && result["ok"] == JsonPrimitive(true) && (stay || handedOver.remove(pkg))) touchMain(pkg, stay = true)
+        val result = try {
+            callOnce(owner, name, args, link)
+        } finally {
+            runCatching { mainReturn.end() }
+        }
+        val keep = mainLaunch && result["ok"] == JsonPrimitive(true) && (stay || handedOver.remove(pkg))
+        scheduleMainReturn(if (keep) pkg else null)
         return result
     }
 
@@ -516,8 +524,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     /** Packages handed over to the owner's screen by [handOverToMain] since their opening began (build 64). */
     private val handedOver: MutableSet<String?> = java.util.Collections.synchronizedSet(HashSet())
 
-    private fun touchMain(worked: String?, stay: Boolean) {
-        runCatching { mainReturn.touch(worked, stay) }
+    /** After a piece of work on the owner's screen: [stayIn] keeps that app in front; the timer (re)starts from now. */
+    private fun scheduleMainReturn(stayIn: String?) {
+        if (stayIn != null) runCatching { mainReturn.touch(stayIn, stay = true) }
         mainReturnJob?.cancel()
         mainReturnJob = mainReturnScope.launch {
             while (true) {

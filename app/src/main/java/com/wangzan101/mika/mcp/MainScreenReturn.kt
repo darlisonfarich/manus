@@ -17,6 +17,8 @@ internal class MainScreenReturn(
     private class Episode(val before: String, var worked: String?, var stay: Boolean, var lastAt: Long)
 
     private var episode: Episode? = null
+    /** Trabalhos na tela principal em andamento (revisão do PR 52): enquanto houver um, nada volta. */
+    private var inFlight = 0
 
     /**
      * Um trabalho na tela principal agora, no app [worked] (null: o que estiver na frente). O primeiro de uma sequência guarda
@@ -25,14 +27,33 @@ internal class MainScreenReturn(
     @Synchronized
     fun touch(worked: String?, stay: Boolean = false) {
         val e = episode ?: front()?.let { Episode(it, null, false, now()) }?.also { episode = it } ?: return
-        (worked ?: front())?.takeIf { it != e.before || e.worked == null }?.let { e.worked = it }
+        worked?.let { e.worked = it }
         if (stay) e.stay = true
         e.lastAt = now()
     }
 
-    /** Quanto falta para [finish] decidir; null sem sequência aberta. */
+    /** Começa um trabalho na tela principal ([touch]) que pode durar: até [end], a volta não acontece. */
     @Synchronized
-    fun dueInMs(): Long? = episode?.let { maxOf(0L, it.lastAt + idleMs - now()) }
+    fun begin(worked: String?, stay: Boolean = false) {
+        touch(worked, stay)
+        inFlight++
+    }
+
+    /**
+     * O trabalho de [begin] acabou: os [idleMs] passam a contar daqui, não de quando ele começou. O app na frente agora é o
+     * que o Muse deixou ali (um lote pode ter aberto outro app): se na hora de voltar houver outro, foi o dono que trocou.
+     */
+    @Synchronized
+    fun end() {
+        if (inFlight > 0) inFlight--
+        val e = episode ?: return
+        e.lastAt = now()
+        front()?.let { e.worked = it }
+    }
+
+    /** Quanto falta para [finish] decidir; null sem sequência aberta. Com trabalho em andamento, um [idleMs] inteiro. */
+    @Synchronized
+    fun dueInMs(): Long? = episode?.let { if (inFlight > 0) idleMs else maxOf(0L, it.lastAt + idleMs - now()) }
 
     /**
      * Fecha a sequência se já passou [idleMs] do último trabalho e diz o que fez: `returned`, `stay`, `already_back`,
@@ -41,7 +62,7 @@ internal class MainScreenReturn(
      */
     fun finish(): String? {
         val e = synchronized(this) {
-            episode?.takeIf { now() - it.lastAt >= idleMs }?.also { episode = null }
+            episode?.takeIf { inFlight == 0 && now() - it.lastAt >= idleMs }?.also { episode = null }
         } ?: return null
         if (e.stay) return "stay"
         val current = front() ?: return "unknown"

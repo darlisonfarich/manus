@@ -143,6 +143,13 @@ interface IMikaShell {
     // screen. 0=sent, 1=that app has no session, 2=no helper (the app alone cannot reach other apps' sessions), 3=error.
     int mediaPlayFromSearch(String packageName, String query) = 56;
 
+    // Build 65: the link's rescue copy (identity, pairing, SDK token) kept by the helper as shell, outside the app's data,
+    // so it outlives uninstalling the app: one fixed file under /data/local/tmp, readable by shell only. save: false when
+    // too big or not written; load: null (or empty from an older helper) when there is none; clear: false when it stays.
+    boolean saveLinkRescue(in byte[] data) = 57;
+    byte[] loadLinkRescue() = 58;
+    boolean clearLinkRescue() = 59;
+
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
 }

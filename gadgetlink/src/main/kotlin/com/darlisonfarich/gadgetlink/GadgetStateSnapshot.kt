@@ -65,25 +65,63 @@ object GadgetStateSnapshot {
     /** Grava a cópia numa instalação limpa; ver [Restore]. Ordem: identidade, token, pareamento (o que o link lê por último). */
     fun restore(state: GadgetState, bytes: ByteArray): Restore {
         if (!isFresh(state)) return Restore.LocalStateExists
+        val copy = when (val d = decode(bytes)) {
+            is Decoded.Ok -> d
+            is Decoded.Bad -> return Restore.Invalid(d.reason)
+        }
+        write(state, copy)
+        return Restore.Restored
+    }
+
+    /** O estado tem pareamento salvo (o link tem com quem falar). */
+    fun isPaired(state: GadgetState): Boolean = runCatching { state.pairing() }.getOrNull()?.isNotEmpty() == true
+
+    /**
+     * Build 65: a cópia que o ajudante guardou fora do app, por cima de um link SEM pareamento. Numa reinstalação o ajudante
+     * sobe depois que o link já sorteou uma identidade nova (sem pareamento, sem serventia): trocá-la pela do gadget que o
+     * Muse conhece não perde nada. Só cópia com pareamento serve aqui (sem ele, trocar uma identidade por outra não ganha
+     * nada); estado já pareado nunca é tocado ([Restore.LocalStateExists]). O token colado aqui fica quando a cópia não traz um.
+     */
+    fun restoreOverUnpaired(state: GadgetState, bytes: ByteArray): Restore {
+        if (isPaired(state)) return Restore.LocalStateExists
+        val copy = when (val d = decode(bytes)) {
+            is Decoded.Ok -> d
+            is Decoded.Bad -> return Restore.Invalid(d.reason)
+        }
+        if (copy.pairing == null) return Restore.Invalid("copy without pairing")
+        write(state, copy)
+        return Restore.Restored
+    }
+
+    private sealed interface Decoded {
+        data class Ok(val mac: String?, val token: String?, val pairing: JsonObject?) : Decoded
+        data class Bad(val reason: String) : Decoded
+    }
+
+    /** As mesmas validações do estado local, antes de gravar qualquer coisa: cópia ruim é recusada inteira. */
+    private fun decode(bytes: ByteArray): Decoded {
         val json = runCatching { Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)) as? JsonObject }.getOrNull()
-            ?: return Restore.Invalid("not a JSON object")
-        if (json["v"] != JsonPrimitive(VERSION)) return Restore.Invalid("unknown version")
+            ?: return Decoded.Bad("not a JSON object")
+        if (json["v"] != JsonPrimitive(VERSION)) return Decoded.Bad("unknown version")
         val identity = json["identity"] as? JsonObject
         val mac = (identity?.get("mac") as? JsonPrimitive)?.takeIf { it.isString }?.content
-        if (identity != null && (mac == null || !Identity.isValidMac(mac))) return Restore.Invalid("bad identity")
+        if (identity != null && (mac == null || !Identity.isValidMac(mac))) return Decoded.Bad("bad identity")
         val token = (json["sdk_token"] as? JsonPrimitive)?.takeIf { it.isString }?.content
-        if (json["sdk_token"] != null && (token == null || !GadgetState.isValidSdkToken(token))) return Restore.Invalid("bad sdk token")
-        val pairing = json["pairing"]?.let { it as? JsonObject ?: return Restore.Invalid("bad pairing") }
+        if (json["sdk_token"] != null && (token == null || !GadgetState.isValidSdkToken(token))) return Decoded.Bad("bad sdk token")
+        val pairing = json["pairing"]?.let { it as? JsonObject ?: return Decoded.Bad("bad pairing") }
         if (pairing != null) {
             fun text(key: String) = (pairing[key] as? JsonPrimitive)?.takeIf { it.isString }?.content?.takeIf { it.isNotBlank() }
-            if (text("access_token") == null || text("refresh_token") == null) return Restore.Invalid("pairing lacks device tokens")
+            if (text("access_token") == null || text("refresh_token") == null) return Decoded.Bad("pairing lacks device tokens")
             // Um pareamento só vale com a identidade a que foi dado.
-            if (mac == null) return Restore.Invalid("pairing without identity")
+            if (mac == null) return Decoded.Bad("pairing without identity")
         }
-        if (mac == null && token == null) return Restore.Invalid("empty copy")
-        if (mac != null) state.saveJson(GadgetState.IDENTITY_FILE, buildJsonObject { put("mac", mac) })
-        if (token != null) state.saveSdkToken(token)
-        if (pairing != null) state.saveJson(GadgetState.PAIRING_FILE, pairing)
-        return Restore.Restored
+        if (mac == null && token == null) return Decoded.Bad("empty copy")
+        return Decoded.Ok(mac, token, pairing)
+    }
+
+    private fun write(state: GadgetState, copy: Decoded.Ok) {
+        if (copy.mac != null) state.saveJson(GadgetState.IDENTITY_FILE, buildJsonObject { put("mac", copy.mac) })
+        if (copy.token != null) state.saveSdkToken(copy.token)
+        if (copy.pairing != null) state.saveJson(GadgetState.PAIRING_FILE, copy.pairing)
     }
 }
