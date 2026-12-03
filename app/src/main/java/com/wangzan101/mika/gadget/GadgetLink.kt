@@ -48,7 +48,8 @@ object GadgetLink {
 
     /** Janela de setup, como o SDK (pair.SETUP_WINDOW_S): não deixa o rádio anunciando para sempre. */
     const val SETUP_WINDOW_MS = 10 * 60 * 1000L
-    private const val MAX_EVENTS = 14
+    /** Build 61 acceptance: 14 lines did not hold one network drop and its reconnection; 100 hold a long outage. */
+    private const val MAX_EVENTS = 100
 
     private val _phase = MutableStateFlow(Phase.OFF)
     val phase: StateFlow<Phase> = _phase

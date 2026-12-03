@@ -125,7 +125,7 @@ class BuiltinShellEngine(
     private val discoveryTimeoutMs: Long = 10 * 60_000L,
     private val pairingPortTimeoutMs: Long = 5_000,
     private val autoOn: WirelessDebuggingAutoOn? = null,
-    /** Closed local adb port and no pairing: how often to look again (it opens with the cable command, or late after boot). */
+    /** Closed local adb port and no pairing: how often to look again (it opens when someone runs `adb tcpip 5555`; every reboot closes it). */
     private val localPortPollMs: Long = 30_000,
     /**
      * The first [localPortFastPolls] looks after the helper went down come every [localPortFastPollMs]: adbd takes a few
@@ -391,7 +391,7 @@ class BuiltinShellEngine(
         if (!platform.paired()) {
             _status.value = idleStatus()
             // The local port is the only way back and it is closed: keep looking at it (cheap: one loopback connect).
-            // It opens late after a boot, or with the cable command, and nothing else would tell us.
+            // It opens when someone runs `adb tcpip 5555` (needed again after every reboot), and nothing else would tell us.
             if (localPortPolls()) schedule(nextLocalPoll())
             return@withLock
         }

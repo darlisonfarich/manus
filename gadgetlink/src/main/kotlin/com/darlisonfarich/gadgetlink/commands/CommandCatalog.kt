@@ -15,6 +15,9 @@ class CommandCatalog(commands: List<CommandSpec>, val includeStubs: Boolean = fa
 
     fun find(name: String): CommandSpec? = all[name]?.takeIf { it.implemented || includeStubs }
 
+    /** Some announced command answers without the screen (see [CommandSpec.immediate]): the dispatcher keeps a slot for it. */
+    val hasImmediate: Boolean = announced.any { it.immediate }
+
     /** Quantos stubs (não implementados) entram neste commands_v2 — a contagem que a Diagnostics mostra. */
     val announcedStubs: Int get() = announced.count { !it.implemented }
 
@@ -32,6 +35,8 @@ class CommandCatalog(commands: List<CommandSpec>, val includeStubs: Boolean = fa
             includeStubs: Boolean = false,
             clock: () -> Long = System::currentTimeMillis,
             controlCommands: List<CommandSpec> = emptyList(),
+            /** Comandos implementados que não existem no golden do mika (ex.: phone.macro): entram no fim, sem substituir nada. */
+            extraCommands: List<CommandSpec> = emptyList(),
         ): CommandCatalog {
             val reads = readCommands.associateBy { it.name }
             require(reads.size == readCommands.size)
@@ -40,7 +45,9 @@ class CommandCatalog(commands: List<CommandSpec>, val includeStubs: Boolean = fa
             require(replacements.size == readCommands.size + controlCommands.size)
             val stubs = PhoneCatalog.stubs()
             require(controlCommands.all { c -> c.implemented && stubs.any { it.name == c.name && it.writes == c.writes } })
-            return CommandCatalog(LinkTestCommands.all(clock) + stubs.map { replacements[it.name] ?: it }, includeStubs)
+            require(extraCommands.all { c -> c.implemented && stubs.none { it.name == c.name } })
+            // Nomes repetidos (entre os extras ou contra linktest.*) caem no "duplicate command" do construtor.
+            return CommandCatalog(LinkTestCommands.all(clock) + stubs.map { replacements[it.name] ?: it } + extraCommands, includeStubs)
         }
 
         private val PHONE_READS = setOf("phone.get_tree", "phone.get_screenshot")
