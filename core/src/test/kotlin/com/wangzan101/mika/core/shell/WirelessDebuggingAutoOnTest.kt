@@ -67,6 +67,8 @@ class WirelessDebuggingAutoOnTest {
         assertEquals(WirelessDebuggingAutoOn.MAX_GAP_MS, WirelessDebuggingAutoOn.gapAfter(30))
         assertEquals(AutoOnGate.Wait(6_000), WirelessDebuggingAutoOn.decide(true, true, true, null, 1, 4_000))
         assertEquals(AutoOnGate.Act, WirelessDebuggingAutoOn.decide(true, true, true, null, 1, 10_000))
+        // A tolerated flip-back holds the next write longer than the gap.
+        assertEquals(AutoOnGate.Wait(20_000), WirelessDebuggingAutoOn.decide(true, true, true, null, 1, 0, holdMs = 20_000))
     }
 
     @Test
@@ -82,21 +84,55 @@ class WirelessDebuggingAutoOnTest {
     }
 
     @Test
-    fun revertedBySystemStopsUntilReset() = runTest {
+    fun revertedBySystemIsRetriedTwiceThenStopsUntilResetOrExpiry() = runTest {
         switch.revert = true
         val a = autoOn()
+        // First flip-back: may be a boot race on a trusted Wi-Fi. Not blocked; written again in 20 s.
+        assertFalse(a.turnOn())
+        assertNull(a.blocked.value)
+        assertEquals(false, switch.on)
+        assertEquals(AutoOnGate.Wait(20_000), a.gate(wifi = true))
+        clock += 20_000
+        assertEquals(AutoOnGate.Act, a.gate(wifi = true))
+        // Second: once more in 60 s.
+        assertFalse(a.turnOn())
+        assertNull(a.blocked.value)
+        assertEquals(AutoOnGate.Wait(60_000), a.gate(wifi = true))
+        clock += 60_000
+        assertEquals(AutoOnGate.Act, a.gate(wifi = true))
+        // Third: this Wi-Fi is not allowed. 停下后不再写(每写一次系统就弹一次框)……
         assertFalse(a.turnOn())
         assertEquals(AutoOnBlock.NotAllowedHere, a.blocked.value)
-        assertEquals(false, switch.on)
-        // 停下后过多久都不再写(每写一次系统就弹一次框)
-        clock += 3_600_000
+        clock += WirelessDebuggingAutoOn.NOT_ALLOWED_TTL_MS - 1
         assertEquals(AutoOnGate.Skip(AutoOnSkip.Blocked), a.gate(wifi = true))
-        assertEquals(1, switch.writes)
+        assertEquals(3, switch.writes)
+
+        // ...until the block lapses: one more write, and a flip-back now blocks at once (one prompt per lapse).
+        clock += 1
+        assertEquals(AutoOnGate.Act, a.gate(wifi = true))
+        assertNull(a.blocked.value)
+        assertFalse(a.turnOn())
+        assertEquals(AutoOnBlock.NotAllowedHere, a.blocked.value)
+        assertEquals(4, switch.writes)
 
         // 换了 Wi-Fi、用户亲手打开或点了重试:从头算
         a.reset()
         assertNull(a.blocked.value)
         assertEquals(AutoOnGate.Act, a.gate(wifi = true))
+    }
+
+    @Test
+    fun aFlipBackDuringABootRaceRecoversOnTheSameWifi() = runTest {
+        switch.revert = true
+        val a = autoOn()
+        assertFalse(a.turnOn())
+        // The system settled (Wi-Fi up, network trusted): the delayed re-try sticks.
+        switch.revert = false
+        clock += 20_000
+        assertEquals(AutoOnGate.Act, a.gate(wifi = true))
+        assertTrue(a.turnOn())
+        assertEquals(true, switch.on)
+        assertNull(a.blocked.value)
     }
 
     @Test

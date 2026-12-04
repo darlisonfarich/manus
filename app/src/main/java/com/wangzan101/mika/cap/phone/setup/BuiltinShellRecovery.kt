@@ -10,6 +10,8 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.database.ContentObserver
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.os.Build
 import android.os.UserManager
 import android.provider.Settings
@@ -56,7 +58,7 @@ class BuiltinShellRecovery(
     private val runner: ShellCommandRunner,
     private val settings: RecoverySettings,
     private val control: BuiltinShellControl,
-    /** The boot restore opened wireless debugging for a gadget-owned launch: the watchdog closes it after the handoff. */
+    /** The boot restore opened wireless debugging for a gadget-owned launch (reported in the gadget log; it stays on). */
     private val openedForGadgetLaunch: () -> Unit = {},
 ) {
     private val app = context.applicationContext
@@ -66,7 +68,10 @@ class BuiltinShellRecovery(
 
     val permissions: RecoveryPermissions by lazy {
         // 助手在运行(不论怎么起的)或配对过,命令就有路可走
-        RecoveryPermissions({ runner.takeIf { control.status.value == BuiltinShellStatus.Running || control.paired } }, settings, app.packageName)
+        RecoveryPermissions(
+            { runner.takeIf { control.status.value == BuiltinShellStatus.Running || control.paired } }, settings, app.packageName,
+            holdsWriteSecureSettings = ::canWriteSecure,
+        )
     }
 
     /**
@@ -201,12 +206,17 @@ class BuiltinShellRecovery(
             BootRestore.Gate.PermissionMissing -> return RestoreOutcome.PermissionMissing.also(settings::recordRestore)
             BootRestore.Gate.Act -> Unit
         }
+        // No Wi-Fi yet (usual at BOOT_COMPLETED): the system flips the switch straight back to off and the
+        // restore below would stop on WirelessDebuggingOff for good. Write nothing; the watchdog sits in
+        // WirelessDebuggingOff / Failed(NoWifi) and its Wi-Fi callback (BuiltinShellEngine.wifiAvailable)
+        // opens the switch and relaunches the helper once a Wi-Fi connects. Never turns any radio on.
+        if (!wifiConnected()) return null
         val cr = app.contentResolver
         val wasOn = DeveloperSettings.wirelessDebugging(cr)
         // 能力检测:写入被拒(抛异常/返回 false)或写了读回来不是 1,都当这台手机不支持
         val written = DeveloperSettings.turnOnWirelessDebugging(cr) && DeveloperSettings.wirelessDebugging(cr)
         if (!written) return RestoreOutcome.SettingUnavailable.also(settings::recordRestore)
-        // With a paired gadget the owner's debugging setting stays off: opened only for this launch.
+        // Diagnostics only: the switch now stays on after the launch (see BuiltinShellManager.wirelessAutoOn).
         if (!wasOn && com.wangzan101.mika.gadget.GadgetLink.ownsPhoneRecovery(app)) openedForGadgetLaunch()
 
         val outcome = withTimeoutOrNull(BOOT_BUDGET_MS) {
@@ -225,6 +235,13 @@ class BuiltinShellRecovery(
         val result = if (outcome?.recovered == true) RestoreOutcome.Restored else RestoreOutcome.NotRecovered
         return result.also(settings::recordRestore)
     }
+
+    /** Any Wi-Fi network connected (internet not required); unreadable counts as connected, like the engine's platform. */
+    private fun wifiConnected(): Boolean = runCatching {
+        val cm = app.getSystemService(ConnectivityManager::class.java)
+        @Suppress("DEPRECATION")
+        cm.allNetworks.any { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+    }.getOrDefault(true)
 
     private companion object {
         /** 开机广播 goAsync 之后约有一分钟;留余量。 */
