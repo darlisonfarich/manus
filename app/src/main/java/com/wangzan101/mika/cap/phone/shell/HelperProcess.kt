@@ -61,7 +61,8 @@ object HelperProcess {
         }
         // ShellContext 自建 ActivityThread 时要有主线程 Looper
         Looper.prepareMainLooper()
-        val service = ShellService(allowedUid = appUid)
+        // The package names the helper's shell-only copies (release and '.dev' run side by side, each with its own helper)
+        val service = ShellService(allowedUid = appUid, servedPackage = packageName)
         // 上次在静音中被杀、没来得及恢复的 App,先把声音还回去
         service.recoverMuted()
         val helper = Helper(service, packageName, appUid, certPin, adopting)
@@ -103,6 +104,8 @@ object HelperProcess {
         private var baseline = InstallState.Installed(appUid, 0L)
         /** Build 66: [SystemClock.elapsedRealtime] when the orphan wait began; 0 when not waiting. */
         private var orphanSince = 0L
+        /** Counts orphan waits: a poll chain left from a wait that already ended never runs beside the next one. */
+        private var orphanWaits = 0
 
         init {
             service.onRestoreWish = { flags ->
@@ -122,9 +125,15 @@ object HelperProcess {
                     // Mika 收下了这一个:之前起的(或残留的)助手实例都该走了
                     killOtherInstances()
                     watchUid()
+                    worker.postDelayed(::idleCheck, HelperOrphanWait.IDLE_CHECK_MS)
                 }
                 Outcome.Stale -> upgrade(launchKey)
-                Outcome.Orphaned -> waitForReinstall()
+                Outcome.Orphaned -> {
+                    // The uid listener too: the reinstall's process start is the fastest sign it is back.
+                    watchUid()
+                    worker.postDelayed(::idleCheck, HelperOrphanWait.IDLE_CHECK_MS)
+                    waitForReinstall()
+                }
                 Outcome.Rejected -> exitProcess(0)
                 Outcome.Failed -> exitProcess(1)
             }
@@ -139,23 +148,31 @@ object HelperProcess {
         /**
          * Build 66: the package was uninstalled (or already reinstalled). Before, the helper exited and the reinstall had to
          * start a new one over adbd with a new adb key, which made Android ask "Allow USB debugging?". The helper lives in
-         * the shell uid, not in the app, so it stays and polls the PackageManager for the same package (every 5 s for the
-         * first 10 minutes, then every 30 s, with no limit: the owner's rule is that only a reboot ends it). What Mika left
-         * changed (screens, mute, clipboard) is released at once, as before.
+         * the shell uid, not in the app, so it stays and polls the PackageManager for the same package (see
+         * [HelperOrphanWait.delayMs]: every second at first, with no limit: the owner's rule is that only a reboot ends it).
+         * What Mika left changed (screens, mute, clipboard) is released at once, as before.
          */
         private fun waitForReinstall() {
             if (upgrading || orphanSince != 0L) return
             orphanSince = SystemClock.elapsedRealtime()
+            val wait = ++orphanWaits
             appToken = null
             retrying = false
             runCatching { service.releaseAll() }.onFailure { Log.w(TAG, "cleanup failed", it) }
             Log.i(TAG, "$packageName is gone; waiting for it to be installed again")
-            worker.postDelayed(::pollReinstall, HelperOrphanWait.delayMs(0))
+            // First look right away: the idle check or a uid event may have found the reinstall already there, and its
+            // own adbd launch (new key, "Allow USB debugging?") comes about 3 s after its process starts.
+            worker.post { pollReinstall(wait) }
         }
 
-        private fun pollReinstall() {
-            if (upgrading || orphanSince == 0L) return
-            val now = currentInstall()
+        private fun pollReinstall(wait: Int) {
+            if (upgrading || orphanSince == 0L || wait != orphanWaits) return
+            if (endWait(currentInstall())) return
+            worker.postDelayed({ pollReinstall(wait) }, HelperOrphanWait.delayMs(SystemClock.elapsedRealtime() - orphanSince))
+        }
+
+        /** During the orphan wait: true when [now] ends it (the reinstall is being adopted, or the same install is back). */
+        private fun endWait(now: InstallState): Boolean {
             if (HelperOrphanWait.reinstalled(baseline, now)) {
                 val uid = (now as InstallState.Installed).uid
                 // Same certificate pin, checked against the NEW uid (a reinstall can get another one). Otherwise this
@@ -166,15 +183,35 @@ object HelperProcess {
                     exitProcess(0)
                 }
                 adoptReinstall(uid)
-                return
+                return true
             }
             if (now is InstallState.Installed) {
                 // The very install this helper was started for (a misread made it look gone): back to the normal wait.
                 orphanSince = 0L
                 maybeRestore()
-                return
+                return true
             }
-            worker.postDelayed(::pollReinstall, HelperOrphanWait.delayMs(SystemClock.elapsedRealtime() - orphanSince))
+            return false
+        }
+
+        /**
+         * Build 66 fix: one look at the install while no app is connected, from [idleCheck] or a uid event. Before, only a
+         * death notice or a handoff looked, so an uninstall of an app that was already dead (force-stopped, swiped away with
+         * nothing to restore, backed off) or one the PackageManager finished after the death notice went unseen, and the
+         * reinstall (new uid) was never adopted. During the wait it adopts at once instead of at the next poll.
+         */
+        private fun checkInstall() {
+            if (upgrading || appToken != null) return
+            val now = currentInstall()
+            if (orphanSince != 0L) endWait(now)
+            else if (HelperOrphanWait.orphaned(baseline, now)) waitForReinstall()
+        }
+
+        /** Every [HelperOrphanWait.IDLE_CHECK_MS] for the life of the helper; it only reads the install when idle. */
+        private fun idleCheck() {
+            if (upgrading) return
+            if (orphanSince == 0L) checkInstall()
+            worker.postDelayed(::idleCheck, HelperOrphanWait.IDLE_CHECK_MS)
         }
 
         /**
@@ -447,8 +484,17 @@ object HelperProcess {
         }
 
         private fun onUidImportance(uid: Int, importance: Int) {
-            if (uid != appUid || importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_GONE) return
-            worker.post { if (appToken == null && !retrying && !upgrading && orphanSince == 0L) redeliver(0) }
+            if (importance == ActivityManager.RunningAppProcessInfo.IMPORTANCE_GONE) return
+            when {
+                uid == appUid -> worker.post {
+                    // In the orphan wait this is a reinstall that kept the uid: adopt now, not at the next poll.
+                    if (orphanSince != 0L) checkInstall()
+                    else if (appToken == null && !retrying && !upgrading) redeliver(0)
+                }
+                // Build 66 fix: the reinstall usually gets a NEW uid, which this listener used to ignore; when no app is
+                // connected, its process start is worth one PackageManager read (it may have been uninstalled while dead).
+                HelperOrphanWait.mayBeReinstall(uid, appUid) -> worker.post { checkInstall() }
+            }
         }
 
         /** 重新交接;provider 暂时不可用时隔一会儿再试几次,还不行就等下一次 Mika 起来。 */

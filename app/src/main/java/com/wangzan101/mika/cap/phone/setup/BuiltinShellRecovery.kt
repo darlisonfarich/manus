@@ -60,6 +60,8 @@ class BuiltinShellRecovery(
     private val control: BuiltinShellControl,
     /** The boot restore opened wireless debugging for a gadget-owned launch (reported in the gadget log; it stays on). */
     private val openedForGadgetLaunch: () -> Unit = {},
+    /** A boot restore waits for Wi-Fi (true) or is done waiting (false): see [BootRestore.autoOnWanted]. */
+    private val awaitWifi: (Boolean) -> Unit = {},
 ) {
     private val app = context.applicationContext
 
@@ -195,22 +197,27 @@ class BuiltinShellRecovery(
         control.unpair()
     }
 
-    /** 开机后按已生效的「重启后自动恢复」重新打开无线调试并重起助手;不需要动手时返回 null。 */
+    /**
+     * 开机后按已生效的「重启后自动恢复」重新打开无线调试并重起助手;不需要动手时返回 null。
+     * Without Wi-Fi yet it returns [RestoreOutcome.WaitingForWifi] and the watchdog finishes the restore (see [waitForWifi]).
+     */
     suspend fun restoreAfterBoot(): RestoreOutcome? {
         // 没配对过(助手是电脑经 USB 起的):Mika 自己起不来助手,不去动无线调试;
         // 用 root 启动时看门狗经 su 起助手,也不去动无线调试
         if (!control.paired || control.rootStart) return null
         val holds = app.checkSelfPermission(PermissionCommands.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED
-        when (BootRestore.gate(Build.VERSION.SDK_INT, settings.consent.value, holds)) {
+        when (BootRestore.gate(Build.VERSION.SDK_INT, settings.consent.value, holds, wifiConnected())) {
             BootRestore.Gate.Skip -> return null
             BootRestore.Gate.PermissionMissing -> return RestoreOutcome.PermissionMissing.also(settings::recordRestore)
+            BootRestore.Gate.WaitForWifi -> {
+                awaitWifi(true)
+                // A Wi-Fi that connected between the gate's look and awaitWifi(true) reached the watchdog before it was
+                // allowed to open the switch, and its callback will not fire again: restore here instead.
+                if (!wifiConnected()) return waitForWifi()
+                awaitWifi(false)
+            }
             BootRestore.Gate.Act -> Unit
         }
-        // No Wi-Fi yet (usual at BOOT_COMPLETED): the system flips the switch straight back to off and the
-        // restore below would stop on WirelessDebuggingOff for good. Write nothing; the watchdog sits in
-        // WirelessDebuggingOff / Failed(NoWifi) and its Wi-Fi callback (BuiltinShellEngine.wifiAvailable)
-        // opens the switch and relaunches the helper once a Wi-Fi connects. Never turns any radio on.
-        if (!wifiConnected()) return null
         val cr = app.contentResolver
         val wasOn = DeveloperSettings.wirelessDebugging(cr)
         // 能力检测:写入被拒(抛异常/返回 false)或写了读回来不是 1,都当这台手机不支持
@@ -234,6 +241,27 @@ class BuiltinShellRecovery(
         }
         val result = if (outcome?.recovered == true) RestoreOutcome.Restored else RestoreOutcome.NotRecovered
         return result.also(settings::recordRestore)
+    }
+
+    /**
+     * No Wi-Fi yet (usual at BOOT_COMPLETED): a switch written now is flipped straight back to off and the restore would
+     * stop on WirelessDebuggingOff for good. Nothing is written; the watchdog sits in WirelessDebuggingOff and its Wi-Fi
+     * callback (BuiltinShellEngine.wifiAvailable) opens the switch and relaunches the helper once a Wi-Fi connects. The
+     * watchdog only does that with AutoWirelessDebugging, so [awaitWifi] lets it act for this restore too (owner with
+     * RestoreAfterReboot on and AutoWirelessDebugging off), until the helper is up or [BootRestore.WIFI_WAIT_MS] passed.
+     * Never turns any radio on.
+     */
+    private fun waitForWifi(): RestoreOutcome {
+        settings.recordRestore(RestoreOutcome.WaitingForWifi)
+        scope.launch {
+            val up = withTimeoutOrNull(BootRestore.WIFI_WAIT_MS) { control.status.first { it == BuiltinShellStatus.Running } } != null
+            awaitWifi(false)
+            // The owner turned the restore off meanwhile: that already cleared the outcome, leave it so.
+            if (settings.consent.value.isApplied(RecoveryCapability.RestoreAfterReboot)) {
+                settings.recordRestore(if (up) RestoreOutcome.Restored else RestoreOutcome.NotRecovered)
+            }
+        }
+        return RestoreOutcome.WaitingForWifi
     }
 
     /** Any Wi-Fi network connected (internet not required); unreadable counts as connected, like the engine's platform. */

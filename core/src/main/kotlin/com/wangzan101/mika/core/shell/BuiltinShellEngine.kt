@@ -156,6 +156,8 @@ class BuiltinShellEngine(
     private var retryJob: Job? = null
     /** [retryJob] is the slow retry after the backoff: before it, [need] used to launch at once, so it still may. */
     private var slowPending = false
+    /** The one retry at the lapse of [AutoOnBlock.NotAllowedHere] ran on this Wi-Fi (see [retryAtLapse]). */
+    private var lapseRetried = false
     private var discoveryJob: Job? = null
     private var started = false
 
@@ -212,7 +214,7 @@ class BuiltinShellEngine(
             helper.collect { h ->
                 if (h == null && !first) autoOn?.helperStopped()
                 if (h != null) {
-                    synchronized(this@BuiltinShellEngine) { failures = 0; localPolls = 0; retryJob?.cancel() }
+                    synchronized(this@BuiltinShellEngine) { failures = 0; localPolls = 0; lapseRetried = false; retryJob?.cancel() }
                     autoOn?.reset()
                     // Leave the user's debugging setting as it was when only this launch needed it. Runs
                     // here, on its own job: the handoff cancels the launch job that opened the switch.
@@ -310,6 +312,7 @@ class BuiltinShellEngine(
      */
     fun wifiAvailable() {
         autoOn?.reset()
+        synchronized(this) { lapseRetried = false }
         val s = _status.value
         val off = s == BuiltinShellStatus.WirelessDebuggingOff || s == BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed)
         val retryable = s is BuiltinShellStatus.Failed && BuiltinShellFailures.retryable(s.reason) && platform.paired()
@@ -335,8 +338,33 @@ class BuiltinShellEngine(
         }
         // 离上一次写太近:到时候再来一次
         if (g is AutoOnGate.Wait) retryIn(g.ms)
+        else if (g == AutoOnGate.Skip(AutoOnSkip.Blocked)) retryAtLapse(auto)
         _status.value = offStatus()
         return false
+    }
+
+    /**
+     * [AutoOnBlock.NotAllowedHere] lapses after [WirelessDebuggingAutoOn.NOT_ALLOWED_TTL_MS], but nothing came back when it
+     * did: the status sits in Failed(WifiNotAllowed), the Wi-Fi callback does not fire again on the same network and
+     * [HelperWarmup] stays dormant while the switch is off. A boot race on the trusted Wi-Fi (adbd and Wi-Fi settling
+     * after a reboot, three flip-backs in a row) ends here too, and the helper stayed down until the owner acted.
+     * So one launch is set for the lapse: on a network that really is not allowed that costs one more system prompt.
+     * Only one per Wi-Fi: it is armed again by [wifiAvailable] or the helper coming up, not by the block it may set.
+     */
+    private fun retryAtLapse(auto: WirelessDebuggingAutoOn) {
+        val left = auto.notAllowedLeftMs() ?: return
+        if (!platform.paired() || !platform.wifiConnected()) return
+        synchronized(this) {
+            if (lapseRetried) return
+            slowPending = false
+            retryJob = scope.launch {
+                // Past the lapse: the block is timed on the wall clock, delay() on another clock, and a wake-up a
+                // moment early would find the block still on and spend the one retry for nothing.
+                delay(left + LAPSE_MARGIN_MS)
+                synchronized(this@BuiltinShellEngine) { lapseRetried = true }
+                launchOnce()
+            }
+        }
     }
 
     /** Next [launchOnce] in [ms]. Safe from inside a running [launchOnce] (does not cancel the current job). */
@@ -597,5 +625,7 @@ class BuiltinShellEngine(
     private companion object {
         /** 点重试会再问 su 的几种失败。 */
         val ROOT_ASKABLE = setOf(BuiltinShellFailure.RootDenied, BuiltinShellFailure.RootNoAnswer, BuiltinShellFailure.RootNoShellUid)
+        /** How long after the lapse of [AutoOnBlock.NotAllowedHere] its one retry runs (see retryAtLapse). */
+        const val LAPSE_MARGIN_MS = 1_000L
     }
 }

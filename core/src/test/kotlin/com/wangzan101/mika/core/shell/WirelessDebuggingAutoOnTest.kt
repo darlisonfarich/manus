@@ -136,6 +136,50 @@ class WirelessDebuggingAutoOnTest {
     }
 
     @Test
+    fun toleratedFlipBacksDoNotCountTowardGivingUp() = runTest {
+        // Reboot on the trusted Wi-Fi: write #1 holds, but the launch fails (adbd not ready) and the system closes the
+        // switch late. The two backoff writes then flip back (boot race). That must not end in GaveUp.
+        val a = autoOn()
+        assertEquals(AutoOnGate.Act, a.gate(wifi = true))
+        assertTrue(a.turnOn())
+        switch.on = false
+        clock += WirelessDebuggingAutoOn.gapAfter(1)
+        switch.revert = true
+        assertEquals(AutoOnGate.Act, a.gate(wifi = true))
+        assertFalse(a.turnOn())
+        assertEquals(AutoOnGate.Wait(20_000), a.gate(wifi = true))
+        clock += 20_000
+        assertEquals(AutoOnGate.Act, a.gate(wifi = true))
+        assertFalse(a.turnOn())
+        assertEquals(AutoOnGate.Wait(60_000), a.gate(wifi = true))
+        assertNull(a.blocked.value)
+        // The system settled: the delayed write sticks.
+        switch.revert = false
+        clock += 60_000
+        assertEquals(AutoOnGate.Act, a.gate(wifi = true))
+        assertTrue(a.turnOn())
+        assertNull(a.blocked.value)
+        assertEquals(4, switch.writes)
+    }
+
+    @Test
+    fun notAllowedLeftCountsDownToTheLapse() = runTest {
+        switch.revert = true
+        val a = autoOn()
+        assertNull(a.notAllowedLeftMs())
+        repeat(3) {
+            clock += 3_600_000
+            assertFalse(a.turnOn())
+        }
+        assertEquals(AutoOnBlock.NotAllowedHere, a.blocked.value)
+        assertEquals(WirelessDebuggingAutoOn.NOT_ALLOWED_TTL_MS, a.notAllowedLeftMs())
+        clock += 60_000
+        assertEquals(WirelessDebuggingAutoOn.NOT_ALLOWED_TTL_MS - 60_000, a.notAllowedLeftMs())
+        a.reset()
+        assertNull(a.notAllowedLeftMs())
+    }
+
+    @Test
     fun refusedWriteStops() = runTest {
         switch.refuse = true
         val a = autoOn()

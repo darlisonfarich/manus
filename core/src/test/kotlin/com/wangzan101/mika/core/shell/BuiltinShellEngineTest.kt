@@ -616,7 +616,8 @@ class BuiltinShellEngineTest {
         revert = true
         val e = engine(autoOn = autoOn())
         e.start()
-        advanceUntilIdle()
+        // Bounded steps, not advanceUntilIdle: the block's one retry at its lapse (10 min) is tested on its own below
+        advanceTimeBy(2 * 60_000)
         // Two delayed re-tries (boot races), then the network is taken as not allowed
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed), e.status.value)
         assertEquals(3, switchWrites)
@@ -625,7 +626,7 @@ class BuiltinShellEngineTest {
         // 要用助手、开关又变了:不再写(每写一次系统就弹一次框)
         e.need()
         e.wirelessDebuggingChanged()
-        advanceUntilIdle()
+        advanceTimeBy(60_000)
         assertEquals(3, switchWrites)
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed), e.status.value)
 
@@ -634,6 +635,52 @@ class BuiltinShellEngineTest {
         e.wifiAvailable()
         advanceUntilIdle()
         assertEquals(4, switchWrites)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun aNotAllowedBlockIsRetriedOnceWhenItLapses() = runTest {
+        // Boot race on the trusted Wi-Fi that outlasted both tolerated flip-backs: blocked as not allowed.
+        platform.pairedFlag = true
+        platform.wireless = false
+        revert = true
+        val e = engine(autoOn = autoOn())
+        e.start()
+        advanceTimeBy(2 * 60_000)
+        assertEquals(3, switchWrites)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed), e.status.value)
+        // The system settled, but the block holds for its 10 minutes: no write (no prompt) before that.
+        revert = false
+        advanceTimeBy(WirelessDebuggingAutoOn.NOT_ALLOWED_TTL_MS - 3 * 60_000)
+        assertEquals(3, switchWrites)
+        // At the lapse the engine comes back by itself (same Wi-Fi, nobody asked) and the write sticks.
+        advanceUntilIdle()
+        assertEquals(4, switchWrites)
+        assertEquals(1, launches())
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun onANetworkThatIsReallyNotAllowedTheLapseCostsOnePromptPerWifi() = runTest {
+        platform.pairedFlag = true
+        platform.wireless = false
+        revert = true
+        val e = engine(autoOn = autoOn())
+        e.start()
+        advanceTimeBy(WirelessDebuggingAutoOn.NOT_ALLOWED_TTL_MS + 3 * 60_000)
+        // Three writes, then the one retry at the lapse flips back too and blocks again.
+        assertEquals(4, switchWrites)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed), e.status.value)
+        // No further retry by itself on this Wi-Fi, however long it stays.
+        advanceTimeBy(5 * WirelessDebuggingAutoOn.NOT_ALLOWED_TTL_MS)
+        advanceUntilIdle()
+        assertEquals(4, switchWrites)
+        assertEquals(0, launches())
+        // A Wi-Fi change starts over (and arms the lapse retry again).
+        revert = false
+        e.wifiAvailable()
+        advanceUntilIdle()
+        assertEquals(5, switchWrites)
         assertEquals(BuiltinShellStatus.Running, e.status.value)
     }
 

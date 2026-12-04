@@ -19,12 +19,30 @@ object AdbKeyCarry {
     private const val TAG = "MikaAdbKey"
 
     /**
-     * After every accepted handoff (cheap, idempotent): hands the helper this install's key and paired flag. Nothing to
-     * send when there is no readable key (never creates one).
+     * After every accepted handoff (cheap, idempotent): the helper's copy mirrors this install's key and paired flag
+     * (never creates a key). See [mirror].
      */
     fun save(context: Context, helper: IMikaShell): Boolean {
-        val key = AndroidAdb.identities(context).storedKey() ?: return false
-        return helper.saveAdbKeyCopy(AdbKeyCopy(key, BuiltinShellManager.pairedFlag(context)).encode())
+        val ids = AndroidAdb.identities(context)
+        return mirror(ids.storedKey(), ids::keyAbsent, { BuiltinShellManager.pairedFlag(context) }, helper::saveAdbKeyCopy, helper::clearAdbKeyCopy)
+    }
+
+    /**
+     * [key] present: saved with the paired flag. No key stored at all: the copy is cleared. Before, no key meant "nothing
+     * to send", so the copy of a key the owner forgot survived (forget clears it only when a helper is connected at that
+     * moment) and a later reinstall adopted by the helper imported it again. A key stored but unreadable right now is not
+     * "no key": the copy is kept, it is the key adbd trusts.
+     */
+    internal fun mirror(
+        key: ByteArray?,
+        absent: () -> Boolean,
+        paired: () -> Boolean,
+        save: (ByteArray) -> Boolean,
+        clear: () -> Boolean,
+    ): Boolean = when {
+        key != null -> save(AdbKeyCopy(key, paired()).encode())
+        absent() -> clear()
+        else -> false
     }
 
     /**

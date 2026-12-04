@@ -69,11 +69,25 @@ class HelperAdoptionTest {
         assertEquals(plain, adopt.replace(" ${HelperHandoff.ADOPT_ARG}", ""))
     }
 
-    @Test fun orphanPollsEvery5sForTenMinutesThenEvery30s() {
-        assertEquals(5_000L, HelperOrphanWait.delayMs(0))
+    @Test fun orphanPollsEverySecondFor2MinutesThenEvery5sUntil10ThenEvery30s() {
+        // The reinstalled app tries its own adbd launch ~3 s after its process starts: the first polls must beat it.
+        assertEquals(1_000L, HelperOrphanWait.delayMs(0))
+        assertEquals(1_000L, HelperOrphanWait.delayMs(2 * 60_000L - 1))
+        assertEquals(5_000L, HelperOrphanWait.delayMs(2 * 60_000L))
         assertEquals(5_000L, HelperOrphanWait.delayMs(10 * 60_000L - 1))
         assertEquals(30_000L, HelperOrphanWait.delayMs(10 * 60_000L))
         assertEquals(30_000L, HelperOrphanWait.delayMs(7 * 24 * 3_600_000L)) // no limit
+    }
+
+    @Test fun anIdleHelperStillLooksAtTheInstallEvery30s() = assertEquals(30_000L, HelperOrphanWait.IDLE_CHECK_MS)
+
+    @Test fun anotherAppUidOfTheSameUserMayBeTheReinstall() {
+        assertTrue(HelperOrphanWait.mayBeReinstall(10250, 10234)) // reinstall with a new uid
+        assertFalse(HelperOrphanWait.mayBeReinstall(10234, 10234)) // the app itself: the redeliver path
+        assertFalse(HelperOrphanWait.mayBeReinstall(1000, 10234)) // system uid
+        assertFalse(HelperOrphanWait.mayBeReinstall(99_123, 10234)) // isolated process uid
+        assertFalse(HelperOrphanWait.mayBeReinstall(1_010_250, 10234)) // another Android user
+        assertTrue(HelperOrphanWait.mayBeReinstall(1_010_250, 1_010_234)) // same secondary user
     }
 
     @Test fun orphanedMeansGoneOrANewInstall() {

@@ -161,4 +161,19 @@ class AdbIdentitySourceTest {
         assertNotEquals(first.publicKey, second.publicKey)
         assertArrayEquals(second.keyPair.private.encoded, store.bytes)
     }
+
+    @Test
+    fun keyAbsentOnlyWhenNothingIsStoredNotWhenUnreadable() {
+        val store = MemKeyStore()
+        val src = AdbIdentitySource(store, { "mika@x" })
+        assertTrue(src.keyAbsent()) // never made
+        src.forConnect()
+        assertFalse(src.keyAbsent())
+        src.forget()
+        assertTrue(src.keyAbsent()) // forgotten: the helper's copy must go too
+        store.bytes = crt.encoded
+        store.unreadable = true
+        assertNull(src.storedKey())
+        assertFalse(src.keyAbsent()) // stored but unreadable: keep the copy adbd trusts
+    }
 }

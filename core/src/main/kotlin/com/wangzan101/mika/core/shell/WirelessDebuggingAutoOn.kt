@@ -70,6 +70,7 @@ enum class AutoOnSkip {
  * delayed re-try ([FLIP_BACK_RETRY_MS]) before blocking, and the block lapses after [NOT_ALLOWED_TTL_MS].
  * 有的系统对这一项另有处理(写入被拒、写了不生效),一样停下,不钻各家的实现。
  * 写之间按 [gapAfter] 拉开间隔;连着写了 [MAX_WRITES] 次助手都没起来也停下。
+ * (The tolerated flip-backs above are not counted in [MAX_WRITES]; see [flippedBack].)
  */
 class WirelessDebuggingAutoOn(
     /** 用户要不要这一项(没在 Mika 里关掉「自动打开无线调试」)。 */
@@ -229,6 +230,11 @@ class WirelessDebuggingAutoOn(
         _lastOff.value = AutoOffOutcome.HelperStopped
     }
 
+    /** Time left before [AutoOnBlock.NotAllowedHere] lapses (see [gate]); null when that is not the block. */
+    @Synchronized
+    fun notAllowedLeftMs(): Long? =
+        if (_blocked.value == AutoOnBlock.NotAllowedHere) (blockedAt + NOT_ALLOWED_TTL_MS - now()).coerceAtLeast(0L) else null
+
     /** 换了 Wi-Fi、用户亲手打开了无线调试或点了重试、助手起来了:从头算。 */
     @Synchronized
     fun reset() {
@@ -254,6 +260,11 @@ class WirelessDebuggingAutoOn(
         val retryIn = FLIP_BACK_RETRY_MS.getOrNull(flipBacks++)
         if (retryIn != null) {
             retryAt = now() + retryIn
+            // A tolerated flip-back does not count toward [MAX_WRITES]: it is already bounded by [FLIP_BACK_RETRY_MS],
+            // and counting it turned a boot race into a GaveUp that never lapses. Seen after a reboot on the trusted
+            // Wi-Fi: write #1 held, the launch failed (adbd not ready), the system closed the switch late, writes #2
+            // and #3 flipped back, and the third write hit MAX_WRITES, so the helper stayed down until the owner acted.
+            writes--
         } else {
             blockedAt = now()
             block(AutoOnBlock.NotAllowedHere)

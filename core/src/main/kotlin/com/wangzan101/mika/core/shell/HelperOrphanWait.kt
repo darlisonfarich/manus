@@ -20,14 +20,45 @@ sealed interface InstallState {
  * [HelperAdoption]). A package back with another certificate never gets the helper: it is released and exits.
  */
 object HelperOrphanWait {
-    /** First [FAST_WINDOW_MS] of the wait: the usual uninstall + reinstall takes seconds to a few minutes. */
+    /**
+     * First [FIRST_WINDOW_MS] of the wait: a look every second. The reinstalled app's own engine tries to start a helper
+     * over adbd about 3 s after its process starts, with a brand new key ("Allow USB debugging?"); the adoption has to
+     * reach the app before that, and a quick uninstall + reinstall lands in this window.
+     */
+    const val FIRST_MS = 1_000L
+    const val FIRST_WINDOW_MS = 2 * 60_000L
+    /** Then until [FAST_WINDOW_MS]: the usual uninstall + reinstall takes seconds to a few minutes. */
     const val FAST_MS = 5_000L
     const val FAST_WINDOW_MS = 10 * 60_000L
     /** Afterwards: a PackageManager query every 30 s costs nothing worth saving and keeps the wait unbounded. */
     const val SLOW_MS = 30_000L
 
+    /**
+     * While the helper is idle (no app connected, not in the wait) it still reads the install this often. The uninstall
+     * can come while the app is already dead (force-stopped, or swiped away so there is nothing to restore) or land after
+     * the death notice was handled, and then nothing else looks: the reinstall gets a new uid the uid listener used to
+     * ignore, and the helper idled until reboot while the reinstalled app asked "Allow USB debugging?".
+     */
+    const val IDLE_CHECK_MS = 30_000L
+
     /** Delay before the next poll, [waitedMs] after the wait began. */
-    fun delayMs(waitedMs: Long): Long = if (waitedMs < FAST_WINDOW_MS) FAST_MS else SLOW_MS
+    fun delayMs(waitedMs: Long): Long = when {
+        waitedMs < FIRST_WINDOW_MS -> FIRST_MS
+        waitedMs < FAST_WINDOW_MS -> FAST_MS
+        else -> SLOW_MS
+    }
+
+    /**
+     * A process of [uid] started while the helper is not connected: worth one PackageManager read when it may be the
+     * reinstall (usually a new uid): an app uid ([FIRST_APP_ID]..[LAST_APP_ID]) of the same Android user, not the app's own.
+     */
+    fun mayBeReinstall(uid: Int, appUid: Int): Boolean =
+        uid != appUid && uid / PER_USER_RANGE == appUid / PER_USER_RANGE && uid % PER_USER_RANGE in FIRST_APP_ID..LAST_APP_ID
+
+    private const val PER_USER_RANGE = 100_000
+    /** android.os.Process.FIRST_APPLICATION_UID / LAST_APPLICATION_UID (stable since API 1). */
+    private const val FIRST_APP_ID = 10_000
+    private const val LAST_APP_ID = 19_999
 
     /**
      * Is [now] no longer the install the helper was started for ([baseline])? Gone, or installed again: another uid,

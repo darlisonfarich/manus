@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import com.wangzan101.mika.core.adb.AdbConnectPort
@@ -24,6 +25,7 @@ import com.wangzan101.mika.core.adb.AdbTls
 import com.wangzan101.mika.core.adb.LocalPortScan
 import com.wangzan101.mika.core.adb.NioPortScanner
 import com.wangzan101.mika.core.adb.PortCache
+import com.wangzan101.mika.core.shell.BootRestore
 import com.wangzan101.mika.core.shell.BuiltinShellEngine
 import com.wangzan101.mika.core.shell.BuiltinShellPlatform
 import com.wangzan101.mika.core.shell.HelperHandoff
@@ -91,6 +93,17 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
     @Volatile var lastHelperLaunchStage: String? = null
         private set
 
+    /** Elapsed-realtime end of a boot restore's wait for Wi-Fi ([BootRestore.autoOnWanted]); 0 when none. */
+    @Volatile private var bootRestoreUntil = 0L
+
+    /**
+     * The boot restore found no Wi-Fi ([waiting]: the watchdog may open the switch when one connects, for
+     * [BootRestore.WIFI_WAIT_MS]) or that wait is over (the helper came up, or it timed out).
+     */
+    fun bootRestoreWaitsForWifi(waiting: Boolean) {
+        bootRestoreUntil = if (waiting) SystemClock.elapsedRealtime() + BootRestore.WIFI_WAIT_MS else 0L
+    }
+
     /**
      * 要起助手时替用户打开无线调试:只由 App 自己写系统设置(要起助手时没有别的连接可用)。
      * Once opened it stays on, gadget or not (no restoreAfterLaunch): on HyperOS (POCO X8 Pro, measured) adbd is
@@ -100,7 +113,11 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
      */
     val wirelessAutoOn: WirelessDebuggingAutoOn by lazy {
         WirelessDebuggingAutoOn(
-            wants = { consent().wants(RecoveryCapability.AutoWirelessDebugging) },
+            wants = {
+                BootRestore.autoOnWanted(
+                    consent().wants(RecoveryCapability.AutoWirelessDebugging), bootRestoreUntil, SystemClock.elapsedRealtime(),
+                )
+            },
             canWrite = { app.checkSelfPermission(PermissionCommands.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED },
             read = platform::wirelessDebugging,
             write = { DeveloperSettings.turnOnWirelessDebugging(app.contentResolver) },

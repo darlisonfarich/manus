@@ -2,7 +2,9 @@ package com.wangzan101.mika.core.shell
 
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RecoveryPolicyTest {
@@ -127,5 +129,24 @@ class RecoveryPolicyTest {
         assertEquals(BootRestore.Gate.Skip, BootRestore.gate(sdkInt = 34, consent = declined, holdsPermission = true))
         // 打开过,但授权没了(被系统或用户收回):如实报出来,不去硬写
         assertEquals(BootRestore.Gate.PermissionMissing, BootRestore.gate(sdkInt = 34, consent = on, holdsPermission = false))
+    }
+
+    @Test
+    fun bootWithoutWifiWaitsForItAndLetsTheWatchdogOpenTheSwitch() {
+        val on = RecoveryConsent(applied = setOf(RecoveryCapability.RestoreAfterReboot))
+        assertEquals(BootRestore.Gate.WaitForWifi, BootRestore.gate(sdkInt = 34, consent = on, holdsPermission = true, wifi = false))
+        // Not applied or no permission: same answers as with Wi-Fi (nothing to wait for)
+        assertEquals(BootRestore.Gate.Skip, BootRestore.gate(sdkInt = 34, consent = RecoveryConsent(), holdsPermission = true, wifi = false))
+        assertEquals(BootRestore.Gate.PermissionMissing, BootRestore.gate(sdkInt = 34, consent = on, holdsPermission = false, wifi = false))
+
+        // RestoreAfterReboot on, AutoWirelessDebugging off: the watchdog may open the switch while the restore waits...
+        val until = 1_000L + BootRestore.WIFI_WAIT_MS
+        assertTrue(BootRestore.autoOnWanted(autoWireless = false, waitingUntil = until, now = 1_000L))
+        assertTrue(BootRestore.autoOnWanted(autoWireless = false, waitingUntil = until, now = until - 1))
+        // ...not after the wait (30 min after boot) nor once it is cleared (helper up)
+        assertFalse(BootRestore.autoOnWanted(autoWireless = false, waitingUntil = until, now = until))
+        assertFalse(BootRestore.autoOnWanted(autoWireless = false, waitingUntil = 0L, now = 1_000L))
+        // The owner's own AutoWirelessDebugging choice is unaffected
+        assertTrue(BootRestore.autoOnWanted(autoWireless = true, waitingUntil = 0L, now = 1_000L))
     }
 }
