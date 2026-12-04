@@ -421,6 +421,8 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
 
         override fun forget() {
             root.turnOffStart()
+            // Build 66: a forgotten key must not come back with a later reinstall.
+            runCatching { hub.shell.value?.clearAdbKeyCopy() }
             hub.forget()
             AndroidAdb.forget(app)
             prefs.edit().remove("port").apply()
@@ -447,6 +449,15 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         /** adbd's tcp port on this phone (`adb tcpip`); the same number the PC command uses. */
         const val LOCAL_ADB_PORT = 5555
         private const val KEY_LOCAL_PORT = "localPort"
+
+        /** Build 66: the wireless-paired flag carried with the adb key (see AdbKeyCarry). */
+        fun pairedFlag(context: Context): Boolean =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("paired", false)
+
+        /** Build 66: an adopted reinstall whose saved key was paired is paired again (adbd still trusts that key). */
+        fun markPaired(context: Context) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("paired", true).commit()
+        }
         private const val KEY_LOCAL_PORT_AUTO_OPEN = "localPortAutoOpen"
         private const val KEY_LAST_KEY_OFFER = "localPortKeyOfferedAt"
         private const val LOCAL_PROBE_MS = 300

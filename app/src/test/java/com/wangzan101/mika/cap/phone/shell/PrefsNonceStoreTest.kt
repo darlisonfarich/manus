@@ -85,6 +85,39 @@ class PrefsNonceStoreTest {
         assertTrue(prefs.contains("resume")) // load never writes; the next save drops it
     }
 
+    // Build 66: only an install that never held a key may adopt a helper for a reinstall (see HelperAdoption).
+    @Test fun aFreshInstallNeverHeldAKeyEvenWithTheUsbStartKey() {
+        val prefs = FakePrefs()
+        val store = HelperHub.PrefsNonceStore(prefs)
+        assertFalse(store.everHeldKey())
+        store.save(NonceSlots(usb = "u", usbAt = 5)) // the "start from a computer" script, written at every start
+        assertFalse(store.everHeldKey())
+    }
+
+    @Test fun unpairingDoesNotMakeAnInstallLookFresh() {
+        val prefs = FakePrefs()
+        val store = HelperHub.PrefsNonceStore(prefs)
+        store.save(NonceSlots(session = "k", sessionPid = 7, epoch = 3))
+        store.save(NonceSlots()) // HandoffNonces.clear()
+        assertEquals(NonceSlots(), store.load())
+        assertTrue(store.everHeldKey())
+    }
+
+    @Test fun aLaunchKeyCounts() {
+        val store = HelperHub.PrefsNonceStore(FakePrefs())
+        store.save(NonceSlots(launch = "l", launchAt = 1))
+        store.save(NonceSlots())
+        assertTrue(store.everHeldKey())
+    }
+
+    @Test fun anInstallFromBeforeTheMarkCountsThroughWhatItLeft() {
+        fun held(vararg kv: Pair<String, Any>) = HelperHub.PrefsNonceStore(FakePrefs().apply { kv.forEach { (k, v) -> values[k] = v } }).everHeldKey()
+        assertTrue(held("handedOffAt" to 1_700_000_000_000L)) // unpaired before build 66: slots empty, handoff time kept
+        assertTrue(held("resume" to "legacy"))
+        assertTrue(held("epoch" to 2L))
+        assertFalse(held("epoch" to 0L, "usbAt" to 5L))
+    }
+
     @Test fun anEmptyStoreLoadsWithNoSessionKey() {
         val store = HelperHub.PrefsNonceStore(FakePrefs())
         assertNull(store.load().session)

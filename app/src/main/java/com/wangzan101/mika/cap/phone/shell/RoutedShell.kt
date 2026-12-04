@@ -309,6 +309,9 @@ class RoutedShell(
     override fun saveLinkRescue(data: ByteArray?): Boolean = viaHelper("saveLinkRescue") { it.saveLinkRescue(data) }
     override fun loadLinkRescue(): ByteArray? = viaHelper("loadLinkRescue") { it.loadLinkRescue() }
     override fun clearLinkRescue(): Boolean = viaHelper("clearLinkRescue") { it.clearLinkRescue() }
+    override fun saveAdbKeyCopy(data: ByteArray?): Boolean = viaHelper("saveAdbKeyCopy") { it.saveAdbKeyCopy(data) }
+    override fun loadAdbKeyCopy(): ByteArray? = viaHelper("loadAdbKeyCopy") { it.loadAdbKeyCopy() }
+    override fun clearAdbKeyCopy(): Boolean = viaHelper("clearAdbKeyCopy") { it.clearAdbKeyCopy() }
     override fun setClipText(text: String): Int = viaHelper("setClipText") { it.setClipText(text) }
     override fun restoreClip(): Boolean = viaHelper("restoreClip") { it.restoreClip() }
     override fun savedClipText(): String? = viaHelper("savedClipText") { it.savedClipText() }
