@@ -93,22 +93,17 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
 
     /**
      * 要起助手时替用户打开无线调试:只由 App 自己写系统设置(要起助手时没有别的连接可用)。
-     * With a paired gadget owning phone recovery the switch is opened only for the launch and written back
-     * to off right after the handoff, so the user's debugging setting stays off (see [WirelessDebuggingAutoOn.closeAfterLaunch]).
+     * Once opened it stays on, gadget or not (no restoreAfterLaunch): on HyperOS (POCO X8 Pro, measured) adbd is
+     * restarted on every USB function change while wireless debugging is off, and the helper, in adbd's cgroup,
+     * dies with it; with wireless debugging on adbd survives. With USB debugging off, closing it stops adbd outright.
+     * The owner can still turn it off by hand: nothing writes it back until the helper is needed again.
      */
     val wirelessAutoOn: WirelessDebuggingAutoOn by lazy {
-        val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         WirelessDebuggingAutoOn(
             wants = { consent().wants(RecoveryCapability.AutoWirelessDebugging) },
             canWrite = { app.checkSelfPermission(PermissionCommands.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED },
             read = platform::wirelessDebugging,
             write = { DeveloperSettings.turnOnWirelessDebugging(app.contentResolver) },
-            restoreAfterLaunch = { com.wangzan101.mika.gadget.GadgetLink.ownsPhoneRecovery(app) },
-            writeOff = { DeveloperSettings.turnOffWirelessDebugging(app.contentResolver) },
-            // Learned per phone and re-tested after a while: a one-off helper loss must not keep the switch on for good.
-            offStopsHelper = { System.currentTimeMillis() - prefs.getLong(KEY_OFF_STOPS_HELPER_AT, 0L) in 0..OFF_STOPS_HELPER_TTL_MS },
-            learnOffStopsHelper = { prefs.edit().putLong(KEY_OFF_STOPS_HELPER_AT, System.currentTimeMillis()).apply() },
-            closingStopsAdb = { runCatching { !DeveloperSettings.usbDebugging(app.contentResolver) }.getOrDefault(true) },
         )
     }
 
@@ -460,8 +455,6 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         private const val KEY_OFFER_EVERY_MS = 10 * 60_000L
         /** After an update or a StaleApk refusal, how long the old helper gets to start its successor. */
         private const val SELF_UPGRADE_WINDOW_MS = 20_000L
-        private const val KEY_OFF_STOPS_HELPER_AT = "wirelessOffStopsHelperAt"
-        private const val OFF_STOPS_HELPER_TTL_MS = 7 * 24 * 60 * 60_000L
         /** 看门狗经 su 起助手时等 su 回话(授权过的马上回;要弹授权框时给用户一点时间)。 */
         private const val ROOT_ASK_MS = 45_000L
     }

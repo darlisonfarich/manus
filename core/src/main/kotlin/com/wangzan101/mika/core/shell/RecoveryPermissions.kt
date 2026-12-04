@@ -133,6 +133,12 @@ class RecoveryPermissions(
     private val runner: () -> ShellCommandRunner?,
     private val store: RecoveryConsentStore,
     private val packageName: String,
+    /**
+     * Mika holds WRITE_SECURE_SETTINGS right now (checkSelfPermission). The record alone can lie: a reinstall
+     * that keeps the data, or a revoke from outside, drops the grant while [RecoveryConsent.applied] still says
+     * on, and nothing would grant it again. Defaults to trusting the record.
+     */
+    private val holdsWriteSecureSettings: () -> Boolean = { true },
 ) {
     private val lock = Mutex()
     private val _autoFailed = MutableStateFlow<Set<RecoveryCapability>>(emptySet())
@@ -168,7 +174,12 @@ class RecoveryPermissions(
     suspend fun applyPending(): PermissionResult = lock.withLock {
         val shell = runner() ?: return@withLock PermissionResult.NoRunner
         var failure: PermissionResult? = null
-        for (c in store.consent.value.pending) {
+        // Grant again what the record says applied but the system no longer has (record kept as is until it works,
+        // so the boot restore still reports PermissionMissing meanwhile).
+        val lost = if (runCatching(holdsWriteSecureSettings).getOrDefault(true)) emptySet()
+            else RecoveryCapability.entries.filter { it.writesSecureSettings }.toSet()
+        val current = store.consent.value
+        for (c in current.copy(applied = current.applied - lost).pending) {
             val r = run(shell, listOf(c), on = true)
             if (r == PermissionResult.Done) store.save(store.consent.value.withApplied(c, true))
             else if (failure == null) failure = r
