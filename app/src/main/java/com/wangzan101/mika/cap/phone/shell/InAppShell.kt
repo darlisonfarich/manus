@@ -461,6 +461,10 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
     override fun saveLinkRescue(data: ByteArray?): Boolean = false
     override fun loadLinkRescue(): ByteArray? = null
     override fun clearLinkRescue(): Boolean = false
+    // Build 66: only the shell helper keeps the adb key copy (outside the app's data); the app alone has nowhere to keep it.
+    override fun saveAdbKeyCopy(data: ByteArray?): Boolean = false
+    override fun loadAdbKeyCopy(): ByteArray? = null
+    override fun clearAdbKeyCopy(): Boolean = false
 
     // The accessibility gestures were already tried by the caller; raw injection is the helper's.
     override fun injectTap(displayId: Int, x: Int, y: Int): Boolean = false

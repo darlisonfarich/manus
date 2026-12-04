@@ -12,6 +12,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.Process
+import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
 import com.wangzan101.mika.core.adb.AdbConnectPort
@@ -24,6 +25,7 @@ import com.wangzan101.mika.core.adb.AdbTls
 import com.wangzan101.mika.core.adb.LocalPortScan
 import com.wangzan101.mika.core.adb.NioPortScanner
 import com.wangzan101.mika.core.adb.PortCache
+import com.wangzan101.mika.core.shell.BootRestore
 import com.wangzan101.mika.core.shell.BuiltinShellEngine
 import com.wangzan101.mika.core.shell.BuiltinShellPlatform
 import com.wangzan101.mika.core.shell.HelperHandoff
@@ -91,24 +93,34 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
     @Volatile var lastHelperLaunchStage: String? = null
         private set
 
+    /** Elapsed-realtime end of a boot restore's wait for Wi-Fi ([BootRestore.autoOnWanted]); 0 when none. */
+    @Volatile private var bootRestoreUntil = 0L
+
+    /**
+     * The boot restore found no Wi-Fi ([waiting]: the watchdog may open the switch when one connects, for
+     * [BootRestore.WIFI_WAIT_MS]) or that wait is over (the helper came up, or it timed out).
+     */
+    fun bootRestoreWaitsForWifi(waiting: Boolean) {
+        bootRestoreUntil = if (waiting) SystemClock.elapsedRealtime() + BootRestore.WIFI_WAIT_MS else 0L
+    }
+
     /**
      * 要起助手时替用户打开无线调试:只由 App 自己写系统设置(要起助手时没有别的连接可用)。
-     * With a paired gadget owning phone recovery the switch is opened only for the launch and written back
-     * to off right after the handoff, so the user's debugging setting stays off (see [WirelessDebuggingAutoOn.closeAfterLaunch]).
+     * Once opened it stays on, gadget or not (no restoreAfterLaunch): on HyperOS (POCO X8 Pro, measured) adbd is
+     * restarted on every USB function change while wireless debugging is off, and the helper, in adbd's cgroup,
+     * dies with it; with wireless debugging on adbd survives. With USB debugging off, closing it stops adbd outright.
+     * The owner can still turn it off by hand: nothing writes it back until the helper is needed again.
      */
     val wirelessAutoOn: WirelessDebuggingAutoOn by lazy {
-        val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         WirelessDebuggingAutoOn(
-            wants = { consent().wants(RecoveryCapability.AutoWirelessDebugging) },
+            wants = {
+                BootRestore.autoOnWanted(
+                    consent().wants(RecoveryCapability.AutoWirelessDebugging), bootRestoreUntil, SystemClock.elapsedRealtime(),
+                )
+            },
             canWrite = { app.checkSelfPermission(PermissionCommands.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED },
             read = platform::wirelessDebugging,
             write = { DeveloperSettings.turnOnWirelessDebugging(app.contentResolver) },
-            restoreAfterLaunch = { com.wangzan101.mika.gadget.GadgetLink.ownsPhoneRecovery(app) },
-            writeOff = { DeveloperSettings.turnOffWirelessDebugging(app.contentResolver) },
-            // Learned per phone and re-tested after a while: a one-off helper loss must not keep the switch on for good.
-            offStopsHelper = { System.currentTimeMillis() - prefs.getLong(KEY_OFF_STOPS_HELPER_AT, 0L) in 0..OFF_STOPS_HELPER_TTL_MS },
-            learnOffStopsHelper = { prefs.edit().putLong(KEY_OFF_STOPS_HELPER_AT, System.currentTimeMillis()).apply() },
-            closingStopsAdb = { runCatching { !DeveloperSettings.usbDebugging(app.contentResolver) }.getOrDefault(true) },
         )
     }
 
@@ -426,6 +438,8 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
 
         override fun forget() {
             root.turnOffStart()
+            // Build 66: a forgotten key must not come back with a later reinstall.
+            runCatching { hub.shell.value?.clearAdbKeyCopy() }
             hub.forget()
             AndroidAdb.forget(app)
             prefs.edit().remove("port").apply()
@@ -452,6 +466,15 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         /** adbd's tcp port on this phone (`adb tcpip`); the same number the PC command uses. */
         const val LOCAL_ADB_PORT = 5555
         private const val KEY_LOCAL_PORT = "localPort"
+
+        /** Build 66: the wireless-paired flag carried with the adb key (see AdbKeyCarry). */
+        fun pairedFlag(context: Context): Boolean =
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("paired", false)
+
+        /** Build 66: an adopted reinstall whose saved key was paired is paired again (adbd still trusts that key). */
+        fun markPaired(context: Context) {
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("paired", true).commit()
+        }
         private const val KEY_LOCAL_PORT_AUTO_OPEN = "localPortAutoOpen"
         private const val KEY_LAST_KEY_OFFER = "localPortKeyOfferedAt"
         private const val LOCAL_PROBE_MS = 300
@@ -460,8 +483,6 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         private const val KEY_OFFER_EVERY_MS = 10 * 60_000L
         /** After an update or a StaleApk refusal, how long the old helper gets to start its successor. */
         private const val SELF_UPGRADE_WINDOW_MS = 20_000L
-        private const val KEY_OFF_STOPS_HELPER_AT = "wirelessOffStopsHelperAt"
-        private const val OFF_STOPS_HELPER_TTL_MS = 7 * 24 * 60 * 60_000L
         /** 看门狗经 su 起助手时等 su 回话(授权过的马上回;要弹授权框时给用户一点时间)。 */
         private const val ROOT_ASK_MS = 45_000L
     }

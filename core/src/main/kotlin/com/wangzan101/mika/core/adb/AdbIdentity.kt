@@ -143,6 +143,34 @@ class AdbIdentitySource(
         problem = null
     }
 
+    /**
+     * Build 66: the stored key (PKCS#8) to hand to the helper's copy (see [AdbKeyCopy]); null when there is none or it
+     * cannot be read. Never creates one.
+     */
+    @Synchronized
+    fun storedKey(): ByteArray? = cached?.keyPair?.private?.encoded ?: runCatching { store.read() }.getOrNull()
+
+    /**
+     * Build 66: no key stored at all (forgotten, or never made), so the helper's copy must go too. A key that is stored
+     * but unreadable right now is NOT absent ([AdbKeyStore.read] keeps the two apart): its copy is the key adbd trusts.
+     */
+    @Synchronized
+    fun keyAbsent(): Boolean = cached == null && runCatching { store.read() == null }.getOrDefault(false)
+
+    /**
+     * Build 66: a fresh install adopted by the helper takes back the previous install's key, which adbd already trusts
+     * (no "Allow USB debugging?" dialog). Checked before it replaces anything: an unreadable copy throws
+     * [AdbKeyUnreadableException] and leaves the store as it was.
+     */
+    @Synchronized
+    fun adopt(pkcs8: ByteArray): AdbIdentity {
+        val id = AdbIdentity.fromPkcs8(pkcs8, name())
+        store.write(pkcs8)
+        state = AdbKeyState.Loaded
+        problem = null
+        return id.also { cached = it }
+    }
+
     private fun load(): AdbIdentity {
         val bytes = try {
             store.read()

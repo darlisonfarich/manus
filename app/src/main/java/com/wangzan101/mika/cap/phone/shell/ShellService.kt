@@ -41,6 +41,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
 import com.wangzan101.mika.core.shell.DevtoolsSocket
+import com.wangzan101.mika.core.shell.HelperStateFiles
 import com.wangzan101.mika.core.uistate.AppCopies
 import com.wangzan101.mika.core.uistate.PressKeys
 import java.io.File
@@ -64,6 +65,11 @@ class ShellService(
     private val allowedUid: Int,
     /** 静音记录放的目录;shell 身份能写的位置。 */
     stateDir: File = File("/data/local/tmp"),
+    /**
+     * Build 66: the package this helper serves; it names the shell-only copies (see [HelperStateFiles]). Null or not a
+     * valid package name: those copies are refused rather than shared under one name with another package.
+     */
+    servedPackage: String? = null,
 ) : IMikaShell.Stub() {
     private val context: Context = ShellContext.create()
     private val displays = HashMap<Int, VirtualDisplay>()
@@ -1190,37 +1196,92 @@ class ShellService(
 
     /**
      * Build 65: the link's rescue copy kept as shell, where uninstalling the app does not reach (the app's own data and its
-     * Block Store copy are not enough: the 03/12 reinstall came back unpaired). One fixed file, directory 0700 and file 0600
-     * owned by shell: no app can read it, only shell (that is, whoever already has adb on this phone). Written atomically.
+     * Block Store copy are not enough: the 03/12 reinstall came back unpaired). One file per served package (build 66,
+     * see [HelperStateFiles]), directory 0700 and file 0600 owned by shell: no app can read it, only shell (that is,
+     * whoever already has adb on this phone). Written atomically.
      */
-    private val rescueDir = java.io.File("/data/local/tmp/muse-manus")
-    private val rescueFile = java.io.File(rescueDir, "link-rescue.json")
+    private val rescueDir = java.io.File(HelperStateFiles.DIR)
 
-    override fun saveLinkRescue(data: ByteArray?): Boolean = try {
-        if (data == null || data.isEmpty() || data.size > RESCUE_MAX_BYTES) false else synchronized(rescueFile) {
-            rescueDir.mkdirs()
-            android.system.Os.chmod(rescueDir.path, 0b111_000_000) // 0700
-            val tmp = java.io.File(rescueDir, "link-rescue.json.tmp")
-            tmp.outputStream().use { out -> out.write(data); out.fd.sync() }
-            android.system.Os.chmod(tmp.path, 0b110_000_000) // 0600
-            tmp.renameTo(rescueFile)
+    /**
+     * One shell-only copy: [file] named after the served package; [legacy] the fixed name builds 65/66 used, read once
+     * (release package only) and retired as soon as [file] holds a copy or the copy is cleared.
+     */
+    private class ShellOnlyCopy(val file: java.io.File, val legacy: java.io.File?)
+
+    private fun shellOnlyCopy(name: String?, legacyName: String?): ShellOnlyCopy? =
+        name?.let { ShellOnlyCopy(java.io.File(rescueDir, it), legacyName?.let { l -> java.io.File(rescueDir, l) }) }
+
+    private val rescueCopy = shellOnlyCopy(
+        HelperStateFiles.linkRescue(servedPackage), HelperStateFiles.legacy(servedPackage, HelperStateFiles.LEGACY_LINK_RESCUE),
+    )
+
+    override fun saveLinkRescue(data: ByteArray?): Boolean = saveShellOnly(rescueCopy, data, RESCUE_MAX_BYTES, "saveLinkRescue")
+
+    override fun loadLinkRescue(): ByteArray? = loadShellOnly(rescueCopy, RESCUE_MAX_BYTES, "loadLinkRescue")
+
+    override fun clearLinkRescue(): Boolean = clearShellOnly(rescueCopy, "clearLinkRescue")
+
+    /**
+     * Build 66: the app's adb key and paired flag ([com.wangzan101.mika.core.adb.AdbKeyCopy]), kept like the rescue copy.
+     * The key grants an adb shell; this file is readable by shell only, so whoever can read it already has that shell.
+     */
+    private val adbKeyCopy = shellOnlyCopy(
+        HelperStateFiles.adbKey(servedPackage), HelperStateFiles.legacy(servedPackage, HelperStateFiles.LEGACY_ADB_KEY),
+    )
+
+    override fun saveAdbKeyCopy(data: ByteArray?): Boolean =
+        saveShellOnly(adbKeyCopy, data, com.wangzan101.mika.core.adb.AdbKeyCopy.MAX_BYTES, "saveAdbKeyCopy")
+
+    override fun loadAdbKeyCopy(): ByteArray? = loadShellOnly(adbKeyCopy, com.wangzan101.mika.core.adb.AdbKeyCopy.MAX_BYTES, "loadAdbKeyCopy")
+
+    override fun clearAdbKeyCopy(): Boolean = clearShellOnly(adbKeyCopy, "clearAdbKeyCopy")
+
+    /** Saves [data] as [copy]; a copy with no valid package name is refused (null). */
+    private fun saveShellOnly(copy: ShellOnlyCopy?, data: ByteArray?, max: Int, what: String): Boolean = try {
+        if (copy == null) {
+            Log.e(TAG, "$what refused: no valid package to name the copy")
+            false
+        } else if (data == null || data.isEmpty() || data.size > max) false else synchronized(copy) {
+            // The new name holds the copy now: the fixed-name one must never be read back instead of it.
+            writeShellOnly(copy.file, data).also { saved -> if (saved) copy.legacy?.delete() }
         }
     } catch (t: Throwable) {
-        Log.e(TAG, "saveLinkRescue failed", t)
+        Log.e(TAG, "$what failed", t)
         false
     }
 
-    override fun loadLinkRescue(): ByteArray? = try {
-        synchronized(rescueFile) { if (rescueFile.isFile) rescueFile.readBytes().takeIf { it.size in 1..RESCUE_MAX_BYTES } else null }
+    /** One shell-only file under [rescueDir]: directory 0700, file 0600, written to a temp file, synced, then renamed. */
+    private fun writeShellOnly(file: java.io.File, data: ByteArray): Boolean {
+        rescueDir.mkdirs()
+        android.system.Os.chmod(rescueDir.path, 0b111_000_000) // 0700
+        val tmp = java.io.File(rescueDir, file.name + ".tmp")
+        tmp.outputStream().use { out -> out.write(data); out.fd.sync() }
+        android.system.Os.chmod(tmp.path, 0b110_000_000) // 0600
+        return tmp.renameTo(file)
+    }
+
+    private fun loadShellOnly(copy: ShellOnlyCopy?, max: Int, what: String): ByteArray? = try {
+        if (copy == null) null else synchronized(copy) {
+            fun read(f: java.io.File) = if (f.isFile) f.readBytes().takeIf { it.size in 1..max } else null
+            read(copy.file) ?: copy.legacy?.let { old ->
+                // A build 65/66 copy under the fixed name moves to the new name once (then only that one is read); a
+                // failed move still hands it back, so the reinstall is not left without it.
+                read(old)?.also { b -> if (runCatching { writeShellOnly(copy.file, b) }.getOrDefault(false)) old.delete() }
+            }
+        }
     } catch (t: Throwable) {
-        Log.e(TAG, "loadLinkRescue failed", t)
+        Log.e(TAG, "$what failed", t)
         null
     }
 
-    override fun clearLinkRescue(): Boolean = try {
-        synchronized(rescueFile) { !rescueFile.exists() || rescueFile.delete() }
+    private fun clearShellOnly(copy: ShellOnlyCopy?, what: String): Boolean = try {
+        copy != null && synchronized(copy) {
+            fun gone(f: java.io.File?) = f == null || !f.exists() || f.delete()
+            // Both names: a forgotten copy must not come back from the fixed-name file.
+            gone(copy.file) and gone(copy.legacy)
+        }
     } catch (t: Throwable) {
-        Log.e(TAG, "clearLinkRescue failed", t)
+        Log.e(TAG, "$what failed", t)
         false
     }
 

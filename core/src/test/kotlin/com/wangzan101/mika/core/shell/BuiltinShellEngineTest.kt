@@ -436,16 +436,77 @@ class BuiltinShellEngineTest {
     }
 
     @Test
-    fun retriesStopAfterMaxAttemptsUntilAskedAgain() = runTest {
+    fun afterTheBackoffAPairedMikaOnWifiKeepsRetryingSlowly() = runTest {
         platform.pairedFlag = true
         platform.launchResults += List(10) { AdbConnectionException.Reason.CONNECT_FAILED }
         val e = engine()
         e.start()
-        advanceUntilIdle()
+        // grace 3 s, then 1 s and 2 s of backoff: three tries by t = 6 s
+        advanceTimeBy(6_001)
         assertEquals(3, launches())
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
+        // Backoff used up: one try a minute, without limit (adbd can take long to settle after a reboot)
+        advanceTimeBy(59_998)
+        assertEquals(3, launches())
+        advanceTimeBy(2)
+        assertEquals(4, launches())
+        advanceTimeBy(6 * 60_000L)
+        assertEquals(10, launches())
+        advanceUntilIdle()
+        assertEquals(11, launches())
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun theUserCanRetryDuringTheSlowRetries() = runTest {
+        platform.pairedFlag = true
+        platform.launchResults += List(3) { AdbConnectionException.Reason.CONNECT_FAILED }
+        val e = engine()
+        e.start()
+        advanceTimeBy(6_001)
+        assertEquals(3, launches())
         e.retry()
         assertEquals(4, launches())
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun aNeedDoesNotWaitForTheSlowRetry() = runTest {
+        platform.pairedFlag = true
+        platform.launchResults += List(4) { AdbConnectionException.Reason.CONNECT_FAILED }
+        val e = engine()
+        e.start()
+        advanceTimeBy(6_001)
+        assertEquals(3, launches())
+        // A command needs the helper: tried now (as when the watchdog had stopped), not a minute later
+        e.need()
+        runCurrent()
+        assertEquals(4, launches())
+        // Failed again: still slow (the backoff does not start over on a need)
+        advanceTimeBy(59_000)
+        assertEquals(4, launches())
+        advanceTimeBy(1_001)
+        assertEquals(5, launches())
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun wifiComingBackRestartsAfterARetryableFailure() = runTest {
+        platform.pairedFlag = true
+        platform.launchResults += List(4) { AdbConnectionException.Reason.CONNECT_FAILED }
+        val e = engine()
+        e.start()
+        advanceTimeBy(6_001)
+        assertEquals(3, launches())
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
+        // A Wi-Fi connects: start over at once instead of waiting for the slow retry
+        e.wifiAvailable()
+        runCurrent()
+        assertEquals(4, launches())
+        // and the backoff starts over too
+        advanceTimeBy(1_001)
+        assertEquals(5, launches())
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
     }
 
     @Test
@@ -555,23 +616,91 @@ class BuiltinShellEngineTest {
         revert = true
         val e = engine(autoOn = autoOn())
         e.start()
-        advanceUntilIdle()
+        // Bounded steps, not advanceUntilIdle: the block's one retry at its lapse (10 min) is tested on its own below
+        advanceTimeBy(2 * 60_000)
+        // Two delayed re-tries (boot races), then the network is taken as not allowed
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed), e.status.value)
-        assertEquals(1, switchWrites)
+        assertEquals(3, switchWrites)
         assertEquals(0, launches())
 
         // 要用助手、开关又变了:不再写(每写一次系统就弹一次框)
         e.need()
         e.wirelessDebuggingChanged()
-        advanceUntilIdle()
-        assertEquals(1, switchWrites)
+        advanceTimeBy(60_000)
+        assertEquals(3, switchWrites)
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed), e.status.value)
 
         // 换到了允许过的 Wi-Fi:再写一次,这次开着
         revert = false
         e.wifiAvailable()
         advanceUntilIdle()
+        assertEquals(4, switchWrites)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun aNotAllowedBlockIsRetriedOnceWhenItLapses() = runTest {
+        // Boot race on the trusted Wi-Fi that outlasted both tolerated flip-backs: blocked as not allowed.
+        platform.pairedFlag = true
+        platform.wireless = false
+        revert = true
+        val e = engine(autoOn = autoOn())
+        e.start()
+        advanceTimeBy(2 * 60_000)
+        assertEquals(3, switchWrites)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed), e.status.value)
+        // The system settled, but the block holds for its 10 minutes: no write (no prompt) before that.
+        revert = false
+        advanceTimeBy(WirelessDebuggingAutoOn.NOT_ALLOWED_TTL_MS - 3 * 60_000)
+        assertEquals(3, switchWrites)
+        // At the lapse the engine comes back by itself (same Wi-Fi, nobody asked) and the write sticks.
+        advanceUntilIdle()
+        assertEquals(4, switchWrites)
+        assertEquals(1, launches())
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun onANetworkThatIsReallyNotAllowedTheLapseCostsOnePromptPerWifi() = runTest {
+        platform.pairedFlag = true
+        platform.wireless = false
+        revert = true
+        val e = engine(autoOn = autoOn())
+        e.start()
+        advanceTimeBy(WirelessDebuggingAutoOn.NOT_ALLOWED_TTL_MS + 3 * 60_000)
+        // Three writes, then the one retry at the lapse flips back too and blocks again.
+        assertEquals(4, switchWrites)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed), e.status.value)
+        // No further retry by itself on this Wi-Fi, however long it stays.
+        advanceTimeBy(5 * WirelessDebuggingAutoOn.NOT_ALLOWED_TTL_MS)
+        advanceUntilIdle()
+        assertEquals(4, switchWrites)
+        assertEquals(0, launches())
+        // A Wi-Fi change starts over (and arms the lapse retry again).
+        revert = false
+        e.wifiAvailable()
+        advanceUntilIdle()
+        assertEquals(5, switchWrites)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun aFlipBackRightAfterBootIsRetriedOnTheSameWifi() = runTest {
+        platform.pairedFlag = true
+        platform.wireless = false
+        revert = true
+        val e = engine(autoOn = autoOn())
+        e.start()
+        // grace 3 s, write, flipped back by the system a moment later
+        advanceTimeBy(4_000)
+        assertEquals(1, switchWrites)
+        assertEquals(BuiltinShellStatus.WirelessDebuggingOff, e.status.value)
+        // The system settles (trusted network): the engine writes again by itself 20 s later, no Wi-Fi change needed
+        revert = false
+        advanceTimeBy(20_000)
         assertEquals(2, switchWrites)
+        advanceUntilIdle()
+        assertEquals(1, launches())
         assertEquals(BuiltinShellStatus.Running, e.status.value)
     }
 
@@ -630,6 +759,8 @@ class BuiltinShellEngineTest {
         val e = engine(Backoff(maxAttempts = 1))
         e.retry()
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.HelperStartFailed), e.status.value)
+        // Paired on Wi-Fi the slow retry keeps going: let it succeed so runTest's final drain ends
+        platform.deliverOnLaunch = true
     }
 
     @Test
@@ -1053,18 +1184,74 @@ class BuiltinShellEngineTest {
     }
 
     @Test
-    fun aSwitchOpenedForAFailedLaunchIsClosedWhenTheWatchdogGivesUp() = runTest {
+    fun aSwitchOpenedForAFailedLaunchStaysOnWhenTheWatchdogGivesUp() = runTest {
         platform.pairedFlag = true
         platform.wireless = false
-        repeat(3) { platform.launchResults.addLast(AdbConnectionException.Reason.CONNECT_FAILED) }
+        platform.launchResults += AdbConnectionException.Reason.UNAUTHORIZED
+        // Even where closing after a launch is asked for: closing makes HyperOS restart adbd on every USB change.
         val auto = gadgetAutoOn()
         val e = engine(autoOn = auto)
         e.start()
         advanceUntilIdle()
-        assertEquals(3, launches())
+        assertEquals(1, launches())
         assertEquals(1, switchWrites)
-        assertEquals(1, offWrites)
+        assertEquals(0, offWrites)
+        assertEquals(true, platform.wireless)
+        assertEquals(AutoOffOutcome.KeptOn, auto.lastOff.value)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.AuthorizationRevoked, BuiltinShellFix.RePair), e.status.value)
+    }
+
+    @Test
+    fun aSwitchMikaOpenedStaysOnSoTheNextLossNeedsNoWrite() = runTest {
+        // Production wiring: no restoreAfterLaunch, gadget or not.
+        platform.pairedFlag = true
+        platform.wireless = false
+        val auto = autoOn()
+        val e = engine(autoOn = auto)
+        e.start()
+        advanceUntilIdle()
+        assertEquals(1, switchWrites)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+        assertEquals(true, platform.wireless)
+        assertEquals(AutoOffOutcome.KeptOn, auto.lastOff.value)
+
+        // A USB change takes the helper: the switch is still on, the relaunch writes nothing
+        helper.value = null
+        advanceUntilIdle()
+        assertEquals(2, launches())
+        assertEquals(1, switchWrites)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+
+        // The owner turns it off by hand: nothing writes it back while the helper runs...
+        platform.wireless = false
+        e.wirelessDebuggingChanged()
+        advanceUntilIdle()
+        assertEquals(1, switchWrites)
         assertEquals(false, platform.wireless)
-        assertEquals(AutoOffOutcome.Restored, auto.lastOff.value)
+        // ...only the gated auto-on, once the helper is needed again
+        helper.value = null
+        advanceUntilIdle()
+        assertEquals(2, switchWrites)
+        assertEquals(3, launches())
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun theSwitchStaysOnThroughSlowRetries() = runTest {
+        platform.pairedFlag = true
+        platform.wireless = false
+        platform.launchResults += List(4) { AdbConnectionException.Reason.CONNECT_FAILED }
+        val auto = gadgetAutoOn()
+        val e = engine(autoOn = auto)
+        e.start()
+        // grace, settle 3 s, three backoff tries: the backoff is used up, the switch was not closed
+        advanceTimeBy(10_000)
+        assertEquals(3, launches())
+        assertEquals(0, offWrites)
+        assertEquals(true, platform.wireless)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
+        advanceTimeBy(60_000)
+        assertEquals(4, launches())
+        assertEquals(1, switchWrites)
     }
 }

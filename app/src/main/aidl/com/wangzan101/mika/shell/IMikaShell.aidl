@@ -144,11 +144,19 @@ interface IMikaShell {
     int mediaPlayFromSearch(String packageName, String query) = 56;
 
     // Build 65: the link's rescue copy (identity, pairing, SDK token) kept by the helper as shell, outside the app's data,
-    // so it outlives uninstalling the app: one fixed file under /data/local/tmp, readable by shell only. save: false when
+    // so it outlives uninstalling the app: one file per package (build 66) under /data/local/tmp, readable by shell only. save: false when
     // too big or not written; load: null (or empty from an older helper) when there is none; clear: false when it stays.
     boolean saveLinkRescue(in byte[] data) = 57;
     byte[] loadLinkRescue() = 58;
     boolean clearLinkRescue() = 59;
+
+    // Build 66: the copy of the app's adb key and wireless-paired flag (AdbKeyCopy bytes), kept by the helper next to the
+    // rescue copy so a reinstall adopted by the helper imports the key adbd already trusts (no "Allow USB debugging?").
+    // Same rules: one shell-only file per package (dir 0700, file 0600), atomic, size cap. save: false when too big or not
+    // written; load: null when there is none; clear: false when it stays.
+    boolean saveAdbKeyCopy(in byte[] data) = 60;
+    byte[] loadAdbKeyCopy() = 61;
+    boolean clearAdbKeyCopy() = 62;
 
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;

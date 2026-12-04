@@ -85,13 +85,27 @@ object RecoveryPolicy {
 object BootRestore {
     const val MIN_SDK = 31
 
-    enum class Gate { Act, Skip, PermissionMissing }
+    /** [WaitForWifi]: no Wi-Fi yet (usual at BOOT_COMPLETED); a switch written now is flipped straight back to off. */
+    enum class Gate { Act, Skip, PermissionMissing, WaitForWifi }
 
-    fun gate(sdkInt: Int, consent: RecoveryConsent, holdsPermission: Boolean): Gate = when {
+    /** How long a boot restore that found no Wi-Fi keeps waiting for one (see [autoOnWanted]). */
+    const val WIFI_WAIT_MS = 30 * 60_000L
+
+    fun gate(sdkInt: Int, consent: RecoveryConsent, holdsPermission: Boolean, wifi: Boolean = true): Gate = when {
         sdkInt < MIN_SDK || !consent.isApplied(RecoveryCapability.RestoreAfterReboot) -> Gate.Skip
         !holdsPermission -> Gate.PermissionMissing
+        !wifi -> Gate.WaitForWifi
         else -> Gate.Act
     }
+
+    /**
+     * Whether the watchdog may open wireless debugging by itself ([WirelessDebuggingAutoOn]'s `wants`). Normally the
+     * owner's AutoWirelessDebugging choice ([autoWireless]). A boot restore waiting for Wi-Fi ([Gate.WaitForWifi]) hands
+     * the restore to the watchdog, which is what sees the Wi-Fi arrive; with RestoreAfterReboot on and
+     * AutoWirelessDebugging off the watchdog would then never open the switch and the restore never happened. So the
+     * wait counts too, until [waitingUntil] (0 once the helper is up or the wait is over).
+     */
+    fun autoOnWanted(autoWireless: Boolean, waitingUntil: Long, now: Long): Boolean = autoWireless || now < waitingUntil
 }
 
 /** 上一次开机自动恢复的结果,给设置页如实显示。 */
@@ -103,4 +117,9 @@ enum class RestoreOutcome {
     SettingUnavailable,
     /** 开关打开了,但没能连上(比如不在信任的 Wi-Fi 上)。 */
     NotRecovered,
+    /**
+     * Booted without Wi-Fi: the watchdog opens the switch and relaunches the helper when a Wi-Fi connects
+     * ([BootRestore.WIFI_WAIT_MS] at most); replaced by [Restored] or [NotRecovered] when that ends.
+     */
+    WaitingForWifi,
 }

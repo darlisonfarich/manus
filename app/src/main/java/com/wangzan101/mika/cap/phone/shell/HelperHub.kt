@@ -14,6 +14,8 @@ import com.wangzan101.mika.cap.phone.PhoneServices
 import com.wangzan101.mika.core.shell.Attach
 import com.wangzan101.mika.core.shell.HandoffNonces
 import com.wangzan101.mika.core.shell.HandoffRejectionState
+import com.wangzan101.mika.cap.phone.shell.adb.AdbKeyCarry
+import com.wangzan101.mika.core.shell.HelperAdoption
 import com.wangzan101.mika.core.shell.HelperHandoff
 import com.wangzan101.mika.core.shell.HelperRestoreReport
 import com.wangzan101.mika.core.shell.NonceSlots
@@ -71,8 +73,9 @@ class HelperHub(context: Context) {
 
     /** 交给助手的本进程令牌:Mika 进程一死,助手就从它的死亡通知得知,撤掉 Mika 留下的改动。 */
     private val token = Binder()
+    private val nonceStore: PrefsNonceStore by lazy { PrefsNonceStore(app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)) }
     private val nonces: HandoffNonces by lazy {
-        HandoffNonces(PrefsNonceStore(app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)), SystemClock::elapsedRealtime, System::currentTimeMillis)
+        HandoffNonces(nonceStore, SystemClock::elapsedRealtime, System::currentTimeMillis)
     }
 
     /** 经 adbd 起新助手前调:这个一次性口令经 exec 流的标准输入交给助手。 */
@@ -121,8 +124,15 @@ class HelperHub(context: Context) {
                 putLong(HelperHandoff.KEY_AGREED_EPOCH, verdict.minEpoch)
             }
         }
+        // Build 66: no valid proof, but a helper for a reinstall asking to be adopted by an install that never held a key
+        // (see HelperAdoption); the checks above and the binder identity below apply all the same.
+        val proposedEpoch = extras?.getLong(HelperHandoff.KEY_EPOCH, 0L) ?: 0L
+        val adopting = verdict !is Attach.Verified && HelperAdoption.allowed(
+            marker = extras?.getBoolean(HelperHandoff.KEY_ADOPT, false) == true,
+            verdict = verdict, epoch = proposedEpoch, slots = gate.slots(), everHeldKey = nonceStore.everHeldKey(),
+        )
         // A proof that fits no valid key: the binder the other side hands over is not touched
-        if (verdict !is Attach.Verified) return reject(HelperHandoff.Reject.BadProof)
+        if (verdict !is Attach.Verified && !adopting) return reject(HelperHandoff.Reject.BadProof)
         val shell = IMikaShell.Stub.asInterface(binder!!)
         val ids = runCatching { shell.identity() }.getOrNull()
         if (ids == null || ids.size < 2 || ids[0] != callingUid || ids[1] != callingPid) {
@@ -134,8 +144,22 @@ class HelperHub(context: Context) {
             return reject(HelperHandoff.Reject.NoBinder)
         }
         // The epoch is saved before the answer leaves: a Mika killed right after still agrees with the helper.
-        gate.commit(verdict)
-        epoch = verdict.epoch
+        val agreed: Long
+        var sessionKey: String? = null
+        if (verdict is Attach.Verified) {
+            gate.commit(verdict)
+            agreed = verdict.epoch
+        } else {
+            // Adopted: a new session key, saved like a commit; the helper proves with it from the next reconnection on.
+            sessionKey = gate.adopt(callingPid, proposedEpoch) ?: return reject(HelperHandoff.Reject.BadProof)
+            agreed = proposedEpoch
+            runCatching { app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putLong(KEY_ADOPTED_AT, System.currentTimeMillis()).apply() }
+            Log.i(TAG, "helper pid $callingPid adopted after a reinstall")
+            // Before the helper is published (and so before anything uses adb): take back the previous install's adb key,
+            // which adbd already trusts, so no "Allow USB debugging?" dialog shows up.
+            runCatching { AdbKeyCarry.restore(app, shell) }.onFailure { Log.w(TAG, "adb key copy not restored", it) }
+        }
+        epoch = agreed
         // 换了新的助手:旧的随后会被新的结束,它的死亡通知因为不是当前这个而被忽略
         lastHandoffRejection = null
         acceptedAt = SystemClock.elapsedRealtime()
@@ -149,8 +173,9 @@ class HelperHub(context: Context) {
         Log.i(TAG, "helper pid $callingPid handed off")
         return Bundle().apply {
             putBoolean(HelperHandoff.KEY_ACCEPTED, true)
-            putLong(HelperHandoff.KEY_AGREED_EPOCH, verdict.epoch)
+            putLong(HelperHandoff.KEY_AGREED_EPOCH, agreed)
             putBinder(HelperHandoff.KEY_TOKEN, token)
+            sessionKey?.let { putString(HelperHandoff.KEY_SESSION_KEY, it) }
         }
     }
 
@@ -177,8 +202,10 @@ class HelperHub(context: Context) {
         fun onOff(key: String) = if (prefs.getBoolean(key, false)) "on" else "off"
         val handedOff = prefs.getLong(KEY_HANDED_OFF_AT, 0L)
         val lost = prefs.getLong(KEY_LOST_AT, 0L)
+        val adopted = prefs.getLong(KEY_ADOPTED_AT, 0L)
         return listOf(
             "helper last handoff" to (if (handedOff > 0) format(handedOff) else "none"),
+            "helper adopted" to (if (adopted > 0) format(adopted) else "none"),
             "helper last lost" to (if (lost > 0) format(lost) +
                 " (usb debugging ${onOff(KEY_LOST_USB)}, wireless debugging ${onOff(KEY_LOST_WIFI)}, developer options ${onOff(KEY_LOST_DEV)})"
             else "none"),
@@ -205,6 +232,8 @@ class HelperHub(context: Context) {
         const val KEY_LOST_USB = "lostUsbDebugging"
         const val KEY_LOST_WIFI = "lostWirelessDebugging"
         const val KEY_LOST_DEV = "lostDeveloperOptions"
+        /** Build 66: when a helper for a reinstall was adopted (see [HelperAdoption]); kept for the diagnostics. */
+        const val KEY_ADOPTED_AT = "adoptedAt"
     }
 
     /**
@@ -226,13 +255,28 @@ class HelperHub(context: Context) {
 
         // 同步写:助手拿到纪元后 Mika 可能马上被杀,新进程要认得它
         override fun save(slots: NonceSlots) {
-            prefs.edit().putString(KEY_SESSION, slots.session).putString("launch", slots.launch).putLong("launchAt", slots.launchAt)
+            val edit = prefs.edit().putString(KEY_SESSION, slots.session).putString("launch", slots.launch).putLong("launchAt", slots.launchAt)
                 .putString("usb", slots.usb).putLong("usbAt", slots.usbAt)
-                .putInt("sessionPid", slots.sessionPid).putLong("epoch", slots.epoch).remove(KEY_LEGACY_RESUME).commit()
+                .putInt("sessionPid", slots.sessionPid).putLong("epoch", slots.epoch).remove(KEY_LEGACY_RESUME)
+            if (slots.session != null || slots.launch != null) edit.putBoolean(KEY_EVER_KEYED, true)
+            edit.commit()
         }
+
+        /**
+         * Build 66: has this install ever held a session or launch key? Durable: unpairing saves empty slots and epoch 0,
+         * which alone would look like a fresh install, so the mark is never removed. Installs from before the mark count
+         * through what they left behind: a session key (also the v56 one), a launch key, an epoch, or a handoff time
+         * (written on every accepted handoff and never cleared). Such an install never adopts (see [HelperAdoption]).
+         */
+        fun everHeldKey(): Boolean = prefs.getBoolean(KEY_EVER_KEYED, false) || prefs.getString(KEY_SESSION, null) != null ||
+            prefs.getString(KEY_LEGACY_RESUME, null) != null || prefs.getString("launch", null) != null ||
+            prefs.getLong("epoch", 0L) > 0 || prefs.contains(KEY_HANDED_OFF_AT)
 
         companion object {
             const val KEY_SESSION = "session"
+
+            /** See [everHeldKey]. */
+            const val KEY_EVER_KEYED = "everKeyed"
 
             /** The v56 session key, read once as the initial session key and then removed. */
             const val KEY_LEGACY_RESUME = "resume"

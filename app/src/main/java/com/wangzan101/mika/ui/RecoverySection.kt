@@ -114,7 +114,8 @@ object RecoveryCopy {
 
     /** 「重启后自动恢复」下面,上次开机的结果;正常恢复了不多说。 */
     fun lastRestore(o: RestoreOutcome?): String? = when (o) {
-        null, RestoreOutcome.Restored -> null
+        // Still waiting for Wi-Fi after boot: not a problem yet (it becomes Restored or NotRecovered)
+        null, RestoreOutcome.Restored, RestoreOutcome.WaitingForWifi -> null
         RestoreOutcome.PermissionMissing -> tr(R.string.rec_permission_missing)
         RestoreOutcome.SettingUnavailable -> tr(R.string.rec_setting_unavailable)
         RestoreOutcome.NotRecovered -> tr(R.string.rec_not_recovered)

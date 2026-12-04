@@ -200,6 +200,42 @@ class RecoveryPermissionsTest {
     }
 
     @Test
+    fun applyPendingGrantsAgainAWriteSecureSettingsGrantThatWasLost() = runTest {
+        var shell = FakeShell(a11y = mika)
+        val store = Store(RecoveryConsent(applied = all))
+        var holds = true
+        val p = RecoveryPermissions({ shell }, store, pkg, holdsWriteSecureSettings = { holds })
+        // Record and system agree: nothing to run
+        assertEquals(PermissionResult.Done, p.applyPending())
+        assertTrue(shell.ran.isEmpty())
+
+        // Reinstalled keeping the data, or revoked from outside: the record still says applied
+        holds = false
+        assertEquals(PermissionResult.Done, p.applyPending())
+        assertEquals(List(2) { PermissionCommands.grantWriteSecureSettings(pkg) }, shell.ran)
+        assertEquals(RecoveryConsent(applied = all), store.consent.value)
+
+        // The owner declined one of the two: the grant still comes back for the other one
+        shell.ran.clear()
+        store.save(RecoveryConsent(applied = all - autoOn, declined = setOf(autoOn)))
+        assertEquals(PermissionResult.Done, p.applyPending())
+        assertEquals(listOf(PermissionCommands.grantWriteSecureSettings(pkg)), shell.ran)
+
+        // Declined both: never granted again
+        shell.ran.clear()
+        store.save(RecoveryConsent(applied = setOf(a11y, battery), declined = setOf(restore, autoOn)))
+        assertEquals(PermissionResult.Done, p.applyPending())
+        assertTrue(shell.ran.isEmpty())
+
+        // A refused grant is reported quietly and the record is kept (boot restore still says PermissionMissing)
+        shell = FakeShell(a11y = mika, failOn = "pm grant")
+        store.save(RecoveryConsent(applied = all))
+        assertTrue(p.applyPending() is PermissionResult.Failed)
+        assertEquals(setOf(restore, autoOn), p.autoFailed.value)
+        assertEquals(RecoveryConsent(applied = all), store.consent.value)
+    }
+
+    @Test
     fun appliesEachTimeTheHelperBecomesRunning() = runTest {
         val shell = FakeShell()
         val status = MutableStateFlow<BuiltinShellStatus>(BuiltinShellStatus.NotPaired)

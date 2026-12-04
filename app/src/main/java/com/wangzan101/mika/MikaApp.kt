@@ -380,6 +380,8 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
                 if (helper == null) return@collect
                 runCatching { com.wangzan101.mika.gadget.HelperGrants.ensure(this@MikaApp, helper) }
                 runCatching { com.wangzan101.mika.gadget.PairingRescue.onHelperUp(this@MikaApp) }
+                // Build 66: the helper keeps a copy of the adb key, so a reinstall it adopts needs no "Allow USB debugging?".
+                runCatching { com.wangzan101.mika.cap.phone.shell.adb.AdbKeyCarry.save(this@MikaApp, helper) }
             }
         }
         // Build 58: after a reboot the system binds the accessibility service, and with it this process, even when
