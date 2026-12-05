@@ -166,6 +166,40 @@ class HelperlessRecoveryTest {
         assertEquals(DisplayMode.AppOwned, wish.mode)
     }
 
+    // ---- build 68: always the trusted screen while a helper is up ----
+
+    @Test fun preferringTrustedWantsTheHelperScreenFromTheStart() {
+        val wish = ScreenWish(preferTrusted = true)
+        assertEquals(DisplayMode.HelperOwned, wish.mode)
+        assertFalse("already the helper's screen: nothing to fall back to", wish.fallBack(helperUp = true))
+    }
+
+    @Test fun preferringTrustedKeepsThePreferenceAcrossAHelperDeath() {
+        val wish = ScreenWish(preferTrusted = true)
+        wish.lost() // the helper died with its screen; the session makes the app's own while there is no helper
+        assertEquals("the next helper makes the trusted screen again", DisplayMode.HelperOwned, wish.mode)
+    }
+
+    @Test fun aHelperThatCannotMakeTheTrustedScreenDoesNotLoop() {
+        val wish = ScreenWish(preferTrusted = true)
+        wish.refused()
+        assertEquals("the app's own until another helper comes: no rebuild loop", DisplayMode.AppOwned, wish.mode)
+        wish.newHelper()
+        assertEquals(DisplayMode.HelperOwned, wish.mode)
+        wish.refused()
+        assertTrue("a refused opening may still ask the helper's screen again", wish.fallBack(helperUp = true))
+        assertEquals(DisplayMode.HelperOwned, wish.mode)
+    }
+
+    @Test fun withoutThePreferenceARefusedHelperScreenStillEndsTheFallbackAsBefore() {
+        val wish = ScreenWish()
+        wish.fallBack(helperUp = true)
+        wish.refused()
+        assertEquals(DisplayMode.AppOwned, wish.mode)
+        wish.newHelper()
+        assertEquals("a new helper alone does not change the build 57 order", DisplayMode.AppOwned, wish.mode)
+    }
+
     // ---- the debugging warning: read from the settings, before the helper needs to rise ----
 
     @Test fun debuggingOnIsNotAWarning() {

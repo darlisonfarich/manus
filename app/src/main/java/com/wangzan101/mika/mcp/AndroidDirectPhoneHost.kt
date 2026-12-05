@@ -941,7 +941,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         try {
             // The helper is only an accelerator (trusted display, real key injection): the session never waits for it.
             val inApp = InAppShell(context)
-            val shell = RoutedShell({ services.hub.shell.value }, inApp)
+            // Build 68: the agent's window is the helper's trusted screen whenever the helper is up (the owner's choice);
+            // the app's own screen only without a helper, with build 67's way back (WindowEscape) as its net.
+            val shell = RoutedShell({ services.hub.shell.value }, inApp, preferTrusted = ALWAYS_TRUSTED_SCREEN)
+            // The helper's screen is wanted now: a refusal or an escape on an app screen only needs the screen rebuilt.
+            fun trustedWanted(cause: String) =
+                shell.fallBackToHelperScreen(cause) || (shell.helperUp() && shell.wishMode() == DisplayMode.HelperOwned.word)
             val a11y = withTimeoutOrNull(12_000L) { ScreenAccessibility.instance.filterNotNull().first() }
                 ?: throw IllegalStateException("accessibility unavailable")
             val metrics = context.resources.displayMetrics
@@ -1014,10 +1019,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     },
                     appAccess = app.appAccess,
                     // Refused on the app's own screen: the helper's trusted screen is the fallback (display_mode in the log).
-                    launchRefused = { !main && shell.fallBackToHelperScreen() },
+                    launchRefused = { !main && trustedWanted("launch_refused") },
                     // Build 67: the app left the app's screen for the owner's by itself (its own next screen is refused on an
                     // untrusted display, see WindowEscape): the same fallback, named apart in the log.
-                    appLeftScreen = { !main && shell.fallBackToHelperScreen(APP_LEFT_SCREEN_CAUSE) },
+                    appLeftScreen = { !main && trustedWanted(APP_LEFT_SCREEN_CAUSE) },
                     escapeNote = { line -> if (link != null) runCatching { GadgetLink.log("link: $line") } },
                     // Keys and the clipboard are the helper's route; without it text goes in by ACTION_SET_TEXT only.
                     entryByKeys = {
@@ -1814,6 +1819,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         const val SCREEN_MAIN = "main"
         /** Build 67: the fallback cause when an app left the app's own screen for the owner's by itself (see WindowEscape). */
         const val APP_LEFT_SCREEN_CAUSE = "app_left_screen"
+        /**
+         * Build 68 (the owner's choice, 05/12): the agent's window is the helper's trusted screen whenever the helper is up,
+         * as in the old bridge. An app's own next screen is refused on the app's untrusted screen and lands on the owner's
+         * (build 67); on the trusted one it stays. The cost: the trusted screen dies with its helper, and the apps on it close.
+         */
+        const val ALWAYS_TRUSTED_SCREEN = true
         /**
          * Build 60: how long an opening may take before its caller hears `start_app_timeout`. An opening in a new window
          * (make the screen, the helper takes it, the app starts, settles and draws) passed the old 10 s on the device;

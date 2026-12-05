@@ -181,4 +181,62 @@ class RoutedShellTest {
         assertEquals(DisplayHealth.MODE_CHANGED, shell.displayHealth(id))
         assertEquals(Hands.Partial, shell.hands(id))
     }
+
+    // ---- build 68: always the trusted screen while a helper is up ----
+
+    private val trusted = RoutedShell({ helper }, app, note = { notes += it }, nowMs = { now }, preferTrusted = true)
+
+    private fun makeTrustedScreen(): Int = trusted.createDisplay(surface(), 720, 1600, 320)
+
+    @Test fun withAHelperUpTheFirstScreenIsTheHelpersTrustedOne() {
+        newHelper().nextDisplayId = 300
+        val id = makeTrustedScreen()
+        assertEquals(300, id)
+        assertEquals("helper_owned", trusted.displayMode(id))
+        assertTrue(notes.contains("shell: display_mode helper_owned cause=always_trusted"))
+        assertEquals(null, trusted.displayHealth(id))
+        assertEquals(Hands.Complete, trusted.hands(id))
+    }
+
+    @Test fun withoutAHelperTheAppScreenServesUntilAHelperComes() {
+        val id = makeTrustedScreen()
+        assertEquals("app_owned", trusted.displayMode(id))
+        assertTrue(notes.contains("shell: display_mode app_owned cause=no_helper"))
+        assertEquals("app_owned", trusted.wishMode())
+        assertEquals(null, trusted.displayHealth(id))
+
+        newHelper().nextDisplayId = 301
+        assertEquals("helper_owned", trusted.wishMode())
+        assertEquals(DisplayHealth.MODE_CHANGED, trusted.displayHealth(id)) // the session rebuilds on the trusted screen
+        assertEquals(Hands.Complete, trusted.hands(id)) // ...without an `ausentes` flash
+        val next = makeTrustedScreen()
+        assertEquals("helper_owned", trusted.displayMode(next))
+    }
+
+    @Test fun theTrustedScreenDiesWithItsHelperAndComesBackWithTheNext() {
+        newHelper().nextDisplayId = 302
+        val id = makeTrustedScreen()
+        helper = null
+        assertEquals(DisplayHealth.NOT_OWNED, trusted.displayHealth(id))
+        assertEquals("app_owned", trusted.wishMode())
+        val app1 = makeTrustedScreen()
+        assertEquals("app_owned", trusted.displayMode(app1))
+
+        newHelper().nextDisplayId = 303
+        assertEquals(DisplayHealth.MODE_CHANGED, trusted.displayHealth(app1))
+        assertEquals("helper_owned", trusted.displayMode(makeTrustedScreen()))
+    }
+
+    @Test fun aHelperThatCannotMakeTheTrustedScreenLeavesTheAppScreenWithoutALoop() {
+        val h = newHelper()
+        h.createRefusal = "refused"
+        val id = makeTrustedScreen()
+        assertEquals("app_owned", trusted.displayMode(id))
+        assertTrue(notes.contains("shell: display_mode app_owned cause=helper_display_refused"))
+        assertEquals("no rebuild loop on the same helper", null, trusted.displayHealth(id))
+        assertEquals(Hands.Complete, trusted.hands(id)) // the helper still takes the app's screen over
+
+        newHelper().nextDisplayId = 304 // another helper may make it
+        assertEquals(DisplayHealth.MODE_CHANGED, trusted.displayHealth(id))
+    }
 }

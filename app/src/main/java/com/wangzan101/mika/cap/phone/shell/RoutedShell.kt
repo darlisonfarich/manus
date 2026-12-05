@@ -43,9 +43,26 @@ class RoutedShell(
     private val note: (String) -> Unit = { GadgetLink.log(it) },
     /** Monotonic clock for the adoption backoff; injected so the JVM tests can drive it. */
     private val nowMs: () -> Long = { SystemClock.uptimeMillis() },
+    /**
+     * Build 68: the helper's own trusted screen whenever a helper is up (see [ScreenWish]); the app's screen only without
+     * one. False keeps the build 57 order (the app's screen first, the helper's as the fallback).
+     */
+    private val preferTrusted: Boolean = false,
 ) : IMikaShell.Stub() {
     private val ledger = DisplayLedger()
-    private val wish = ScreenWish()
+    private val wish = ScreenWish(preferTrusted)
+    /** The helper the wish last saw: a different one may make the trusted screen even if the last one refused. */
+    @Volatile private var lastHelper: IMikaShell? = null
+
+    /** The helper in hand now, telling the wish when it is a new one. */
+    private fun currentHelper(): IMikaShell? {
+        val h = helper()
+        if (h != null && h !== lastHelper) {
+            lastHelper = h
+            wish.newHelper()
+        }
+        return h
+    }
     private val adoptPolicy = AdoptPolicy()
     private var cappedNoted = false
 
@@ -95,8 +112,12 @@ class RoutedShell(
         return true
     }
 
-    /** The kind of screen wanted now (`app_owned` / `helper_owned`), as the word the diagnostics show. */
-    fun wishMode(): String = wish.mode.word
+    /**
+     * The kind of screen wanted now (`app_owned` / `helper_owned`), as the word the diagnostics show. Without a helper it is
+     * always the app's own: the helper's screen cannot be made (build 68: the wish keeps the trusted preference for when a
+     * helper comes back, so this reads the effective one).
+     */
+    fun wishMode(): String = (if (helperUp()) wish.mode else DisplayMode.AppOwned).word
 
     /** Why an opening of a new app cannot go ahead on [displayId] now (see [OpenGate]); null when it can. */
     fun openRefusal(displayId: Int): String? {
@@ -150,7 +171,7 @@ class RoutedShell(
         if (mode == DisplayMode.HelperOwned && !held) wish.lost()
         // The rebuild budget ran out (M3): the screen is being kept instead of rebuilt in a loop; say so once.
         if (mode == DisplayMode.AppOwned) noteRebuildCapped(inApp.rebuildCapped())
-        val wanted = if (helperUp()) wish.mode else DisplayMode.AppOwned
+        val wanted = if (currentHelper() != null) wish.mode else DisplayMode.AppOwned
         return DisplayHealth.verdict(
             recorded = ledger.known(displayId), mode = mode, held = held, wanted = wanted,
             // Only the app's own screens are visible to the app's display manager.
@@ -201,16 +222,18 @@ class RoutedShell(
      * goes back to the app's and the app's screen is made instead.
      */
     override fun createDisplay(surface: Surface, width: Int, height: Int, dpi: Int): Int {
-        val h = helper()
+        val h = currentHelper()
         if (h != null && wish.mode == DisplayMode.HelperOwned) {
             val id = try { h.createDisplay(surface, width, height, dpi) } catch (e: RemoteException) { -1 }
             if (id >= 0) {
                 ledger.recordHelperOwned(id, h)
-                note("shell: display_mode helper_owned")
+                note("shell: display_mode helper_owned" + if (preferTrusted) " cause=always_trusted" else "")
                 return id
             }
-            wish.lost()
+            wish.refused()
             note("shell: display_mode app_owned cause=helper_display_refused")
+        } else if (preferTrusted && h == null) {
+            note("shell: display_mode app_owned cause=no_helper")
         }
         val id = inApp.createDisplay(surface, width, height, dpi)
         if (id >= 0) {

@@ -214,21 +214,52 @@ class DisplayLedger {
  * Which kind of screen the session wants made next. The app owned screen is the default. When a helper is up and opening
  * an app on that screen was refused, the helper owned screen is the fallback ([fallBack]); it lasts while that helper
  * does, and the first loss of a helper owned screen puts the wish back to app owned ([lost]).
+ *
+ * Build 68 ([preferTrusted], the owner's choice on 05/12, "sempre confiável"): the helper owned screen is wanted whenever a
+ * helper is up, from the first screen on, as in the old bridge. An app owned screen is untrusted, and an app's own next
+ * screen is refused there and lands on the owner's screen (WhatsApp, build 67). The app owned screen stays for the time
+ * without a helper; when a helper comes back the wish is the trusted screen again. If a helper cannot make one ([refused]),
+ * the wish is the app's own until another helper comes ([newHelper]) or an opening is refused again ([fallBack]), so a
+ * helper that always refuses never loops the rebuild.
  */
-class ScreenWish {
-    @Volatile var mode: DisplayMode = DisplayMode.AppOwned
-        private set
+class ScreenWish(private val preferTrusted: Boolean = false) {
+    /** An opening (or an app leaving the screen) asked for the helper's screen. */
+    @Volatile private var fellBack = false
+    /** The helper in hand could not make its own screen. */
+    @Volatile private var helperRefused = false
+
+    val mode: DisplayMode
+        get() = when {
+            helperRefused -> DisplayMode.AppOwned
+            fellBack || preferTrusted -> DisplayMode.HelperOwned
+            else -> DisplayMode.AppOwned
+        }
 
     /** The opening was refused on the app owned screen: true when the wish changed (a helper is up and it was not yet). */
     fun fallBack(helperUp: Boolean): Boolean {
         if (!helperUp || mode == DisplayMode.HelperOwned) return false
-        mode = DisplayMode.HelperOwned
+        fellBack = true
+        helperRefused = false
         return true
     }
 
-    /** The helper owned screen could not be made, or was lost with its helper: back to the app's own. */
+    /**
+     * The helper owned screen was lost with its helper: the fallback ends. Without [preferTrusted] that is the app's own
+     * screen again; with it, the trusted screen is wanted again once a helper is up.
+     */
     fun lost() {
-        mode = DisplayMode.AppOwned
+        fellBack = false
+    }
+
+    /** The helper could not make its own screen: the app's own, until [newHelper] or [fallBack]. */
+    fun refused() {
+        fellBack = false
+        helperRefused = true
+    }
+
+    /** Another helper is in hand (the last one died or was replaced): it may make the trusted screen. */
+    fun newHelper() {
+        helperRefused = false
     }
 }
 
