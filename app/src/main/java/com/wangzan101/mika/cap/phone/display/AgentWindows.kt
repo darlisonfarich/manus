@@ -30,6 +30,11 @@ class AgentWindows<T : Any>(
      * possible), so the windows behind hold their apps without costing the phone.
      */
     private val activate: (T, Boolean) -> Unit = { _, _ -> },
+    /**
+     * Build 68 (review B, item 1): a cause word for which a window behind is rebuilt in place, keeping its app (its screen
+     * was only of the wrong kind, and the session moves its apps to the new one), instead of being dropped from the set.
+     */
+    private val rebuiltInPlace: (String) -> Boolean = { false },
 ) : ScreenSlot<T> {
     init {
         require(max >= 1) { "at least one window" }
@@ -82,7 +87,7 @@ class AgentWindows<T : Any>(
      */
     override fun check(): String? {
         val (front, behind) = synchronized(lock) { windows.firstOrNull() to windows.drop(1) }
-        val dead = behind.filter { it.slot.check() != null }
+        val dead = behind.filter { w -> w.slot.check()?.let { !rebuiltInPlace(it) } == true }
         if (dead.isNotEmpty()) {
             synchronized(lock) { windows.removeAll(dead.toSet()) }
             note()

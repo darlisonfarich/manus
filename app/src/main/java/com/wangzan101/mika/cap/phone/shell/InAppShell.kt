@@ -465,6 +465,8 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
     override fun saveAdbKeyCopy(data: ByteArray?): Boolean = false
     override fun loadAdbKeyCopy(): ByteArray? = null
     override fun clearAdbKeyCopy(): Boolean = false
+    override fun lastStartNote(): String? = null
+    override fun displayTrusted(displayId: Int): Int = 0
 
     // The accessibility gestures were already tried by the caller; raw injection is the helper's.
     override fun injectTap(displayId: Int, x: Int, y: Int): Boolean = false

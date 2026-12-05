@@ -141,6 +141,8 @@ class FakeMikaShell(private val nowMs: () -> Long) : IMikaShell, AppShell {
     override fun clearLinkRescue(): Boolean = unused()
     override fun saveAdbKeyCopy(data: ByteArray?): Boolean = unused()
     override fun loadAdbKeyCopy(): ByteArray? = unused()
+    override fun lastStartNote(): String? = null
+    override fun displayTrusted(displayId: Int): Int = -1
     override fun clearAdbKeyCopy(): Boolean = unused()
     override fun setClipText(text: String): Int = unused()
     override fun restoreClip(): Boolean = unused()

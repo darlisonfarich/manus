@@ -1134,7 +1134,8 @@ class AndroidScreen(
         // 0,9 s depois jogou o login na tela principal; sem vigia ninguém viu, e o Muse leu uma janela vazia seis vezes.
         val spillWatch = if (parkNeedsUser) armSpillWatch() else null
         // Build 67: o que estava em cima na tela do dono antes da abertura (para ver se o app fugiu para lá, ver [WindowEscape])
-        val mainBefore = if (parkNeedsUser && user == null) mainTopTask() else -1
+        // Review A item 7 / review B item 7: for another copy too (the way back compares package and user).
+        val mainBefore = if (parkNeedsUser) mainTopTask() else -1
         // 画面新鲜度从这次启动开始算:之后的截图、认字只认这之后到的帧(见 FrameFreshness)
         val startedAt = System.nanoTime()
         beforeOpen(packageName, user)
@@ -1166,6 +1167,9 @@ class AndroidScreen(
             ShellService.START_IN_USE_BY_OTHER -> return@withContext IN_USE_BY_OTHER
             ShellService.START_NOT_FOUND -> return@withContext ActionResult.Failed("app_not_found")
             ShellService.START_USER_NOT_ALLOWED -> return@withContext ActionResult.Failed(COPY_NOT_FOUND)
+            ShellService.START_USED_ON_MAIN -> return@withContext ActionResult.Failed("app_in_use_by_user", HINT_USED_ON_MAIN)
+            ShellService.START_MAIN_TASK_STUCK -> return@withContext ActionResult.Failed(MAIN_TASK_STUCK, HINT_MAIN_TASK_STUCK)
+            ShellService.START_COPY_NOT_ARRIVED -> return@withContext ActionResult.Failed(COPY_NOT_OPENED, HINT_COPY_NOT_ARRIVED)
             else -> return@withContext ActionResult.Failed("launch_failed")
         }
         // 同一个 App 只是回到已有静态页时可能不会来新帧,旧帧仍就是当前画面;冷启动、另一份用户或换 App 必须等新帧。
@@ -1179,9 +1183,8 @@ class AndroidScreen(
         if (spill?.opened?.needsUser == true) return@withContext ActionResult.Failed(APP_NEEDS_USER, hintLateSpill(spill.opened))
         // Build 67: o app abriu a tela seguinte sozinho e o sistema a levou para a tela do dono (WhatsApp, 05/12): vai para a
         // tela confiável do ajudante em vez de ficar na frente do dono.
-        if (user != null || spillWatch == null) return@withContext opened
         val ourTask = _target.value?.takeIf { it.packageName == packageName }?.taskId ?: -1
-        when (val r = reclaimEscaped(packageName, AppCopyReader.myUser, ourTask, mainBefore, spill, spillWatch.since)) {
+        when (val r = reclaimEscaped(packageName, user ?: AppCopyReader.myUser, ourTask, mainBefore, spill, spillWatch.since)) {
             Reclaim.Stayed -> opened
             Reclaim.Moved -> ok()
             is Reclaim.Lost -> r.result
@@ -1269,7 +1272,7 @@ class AndroidScreen(
         val task = if (onTop) shell.topTaskId(displayId) else -1
         _target.value = TargetApp(packageName, task, if (task >= 0) userOf(task) else user ?: -1)
         if (!onTop && user != null) {
-            // 要的是另一份,系统却先问打开哪一个:自己逐个点选项,认开出来的是哪一份,不交给模型猜
+            // Another copy was asked for and the system asks which one: closed and named, never tapped (see resolveCopyChooser)
             if (chooserTargets(packageName, before) != null) return resolveCopyChooser(packageName, user, before, hint)
                 .also { if (it is ActionResult.Failed) clearGuardIfUnchanged() }
             // 直接开出来的是这个 App 的别的那份:照实失败,不当成要的那份
@@ -1308,9 +1311,9 @@ class AndroidScreen(
     }
 
     /**
-     * 要的是另一份用户 [user] 里的那份,系统却在 Mika 屏上问打开哪一个(选项可能名字一模一样,看不出哪个是哪份):
-     * 逐个点选项,等开出来,读最上面任务所属的用户;是要的那份就算打开。不是就按一次返回让它退到后台(那可能是用户手上那份的任务,
-     * 不结束它),再打开一次、点下一个。都试过还不是,照实失败 copy_not_opened,说开出来的是哪一份;不把错的那份当成功。
+     * The copy in [user] was asked for and the app came up, or the system asked which copy to open. Looks for a while: the
+     * requested copy on top of the agent's window is an opening; a chooser is closed (Back) and named, never tapped (build
+     * 68, pre-mortem item 4 and review B item 6); anything else is copy_not_opened, naming the copy that did open.
      */
     private suspend fun resolveCopyChooser(packageName: String, user: Int, before: String?, hint: String?): ActionResult {
         fun topTask() = runCatching { shell.topTaskId(displayId) }.getOrDefault(-1)
@@ -1325,39 +1328,22 @@ class AndroidScreen(
         // reuses the owner's task (task affinity) and pulls it into the agent's window, where it would die with that screen.
         // The helper now opens a copy by the direct call, then the launcher's way, and counts only a task of the copy, so
         // a chooser left here is closed and named instead of tapped.
-        opened()?.let { return it }
-        if (chooserTargets(packageName, before) != null) {
-            runCatching { shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
-            waitStable(SETTLE_CAP_MS)
-            Log.i(TAG, "copy chooser shown for $packageName user $user: closed, not tapped")
-            return ActionResult.Failed(COPY_CHOOSER_SHOWN, "The system asked which copy to open; nothing was picked. Requested: the copy in user $user.")
-        }
-        var tried = 0
-        var shown: Int? = null
+        // Review B, item 6: the chooser can show up late on a slow system, so look for a while before deciding; the old loop
+        // that tapped its options one by one is gone. A chooser the system put on the owner's screen is closed by the helper
+        // (see ShellService.startCopy), which never taps it either.
+        val until = SystemClock.uptimeMillis() + LAUNCH_WAIT_MS
         while (true) {
-            val targets = chooserTargets(packageName, before) ?: break
-            if (tried >= targets.size) break
-            val (x, y) = targets[tried++]
-            if (!runCatching { shell.injectTap(displayId, x, y) }.getOrDefault(false)) break
-            val deadline = SystemClock.uptimeMillis() + LAUNCH_WAIT_MS
-            while (foregroundTaskPackage() != packageName && SystemClock.uptimeMillis() < deadline) delay(POLL_MS)
-            waitStable(SETTLE_CAP_MS)
-            if (foregroundTaskPackage() != packageName) break
             opened()?.let { return it }
-            shown = userOf(topTask())
-            Log.i(TAG, "chooser option $tried opened user $shown, not the requested $user")
-            runCatching { shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
-            waitStable(SETTLE_CAP_MS)
-            if (tried >= targets.size) break
-            if (runCatching { shell.startAppInUser(displayId, packageName, user, false) }.getOrDefault(ShellService.START_ERROR) != ShellService.START_OK) break
-            val until = SystemClock.uptimeMillis() + LAUNCH_WAIT_MS
-            while (chooserTargets(packageName, before) == null && SystemClock.uptimeMillis() < until) {
-                // 这一次直接开出了要的那份
-                opened()?.let { return it }
-                delay(POLL_MS)
+            if (chooserTargets(packageName, before) != null) {
+                runCatching { shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
+                waitStable(SETTLE_CAP_MS)
+                Log.i(TAG, "copy chooser shown for $packageName user $user: closed, not tapped")
+                return ActionResult.Failed(COPY_CHOOSER_SHOWN, "The system asked which copy to open; nothing was picked. Requested: the copy in user $user.")
             }
+            if (SystemClock.uptimeMillis() >= until) break
+            delay(POLL_MS)
         }
-        return copyNotOpened(user, shown)
+        return copyNotOpened(user, userOf(topTask()).takeIf { foregroundTaskPackage() == packageName })
     }
 
     /** 要的那份 [user] 没打开;[shown] 是开出来的那份所属的用户(没开出来或读不到为 null / 负数)。 */
@@ -1649,6 +1635,23 @@ class AndroidScreen(
             .also { copies -> copiedPackages = copiedPackages + copies.map { it.packageName } }
     }
 
+    /**
+     * Build 68 (review A, item 1): the same reading for the link's routing, but null when it cannot be read (no helper
+     * answer, users or packages not listed), never an empty list that would read as "this app has no copy".
+     */
+    suspend fun appCopiesOrNull(): List<AppCopy>? = withContext(Dispatchers.IO) {
+        runCatching { AppCopyReader.read(shell, listApps()) }.getOrNull()
+            ?.also { copies -> copiedPackages = copiedPackages + copies.map { it.packageName } }
+    }
+
+    /** Packages listed with another copy so far in this session (the link remembers them, review B item 8). */
+    val copiedSoFar: Set<String> get() = copiedPackages
+
+    /** Review B, item 5: the agent's window died with its helper; the app on it is gone, so it is no longer the target. */
+    fun forgetTarget() {
+        _target.value = null
+    }
+
     /** 列出过另一份的包:换没换成另一份([switchedTo])只对它们问。 */
     @Volatile private var copiedPackages: Set<String> = emptySet()
 
@@ -1728,12 +1731,16 @@ class AndroidScreen(
         if (verdict == WindowEscape.Stayed) return Reclaim.Stayed
         val left = verdict as? WindowEscape.Left
         Log.i(TAG, "$pkg left the agent's window: $verdict")
-        if (!escapeRecovered.add(pkg) || !appLeftScreen()) {
+        // Review B, item 9: the one recovery per app (and copy) is spent only when the switch to the helper's screen happened;
+        // an escape with no helper up does not burn it.
+        val key = "$pkg@$user"
+        if (key in escapeRecovered || !appLeftScreen()) {
             // Puxado de volta para a janela antiga: está com o agente, só não é confiável; segue como está.
             if (left == null) return Reclaim.Stayed
             runCatching { escapeNote("screen: $pkg left_agent_window recovered=false") }
             return Reclaim.Lost(ActionResult.Failed(APP_LEFT_AGENT_WINDOW, HINT_APP_LEFT_AGENT_WINDOW))
         }
+        escapeRecovered.add(key)
         // A tarefa a levar: a que está na tela do dono, ou a que a vigia já puxou para a janela não confiável.
         val task = left?.taskId ?: runCatching { shell.topTaskId(displayId) }.getOrDefault(-1)
         // A janela não confiável sai (a sessão a estaciona, ver AndroidDirectPhoneHost.create) e a próxima é a tela
@@ -2603,6 +2610,14 @@ class AndroidScreen(
         val myUser: Int get() = AppCopyReader.myUser
         const val COPY_NOT_FOUND = "copy_not_found"
         const val COPY_NOT_OPENED = "copy_not_opened"
+        /** Build 68 (review A, item 2): a background task of the app on the owner's screen would neither close nor move. */
+        const val MAIN_TASK_STUCK = "app_stuck_on_main_screen"
+        const val HINT_MAIN_TASK_STUCK = "The app has a task behind the owner's screen that could not be closed or moved, so it was not " +
+            "opened (opening it would bring that task to the front on the owner's screen). Ask the owner to close it in recents."
+        const val HINT_USED_ON_MAIN = "The owner used this app on their screen a moment ago, or it is playing there; its task is " +
+            "left alone. Try again later or ask the owner."
+        const val HINT_COPY_NOT_ARRIVED = "The other copy was asked to open but did not reach the agent's window; nothing was " +
+            "left on the owner's screen. Try once more; if it repeats, tell the owner."
         const val PASTE_UNAVAILABLE = "paste_unavailable"
         const val INPUT_NOT_SENT = "input_not_sent"
         const val HINT_PASTE_BLOCKED = "The clipboard could not be used safely right now. " +

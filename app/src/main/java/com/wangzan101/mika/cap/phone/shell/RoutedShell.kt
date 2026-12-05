@@ -227,7 +227,11 @@ class RoutedShell(
             val id = try { h.createDisplay(surface, width, height, dpi) } catch (e: RemoteException) { -1 }
             if (id >= 0) {
                 ledger.recordHelperOwned(id, h)
-                note("shell: display_mode helper_owned" + if (preferTrusted) " cause=always_trusted" else "")
+                // Review A item 6 / review B item 10: the helper makes its screen without the trusted flags when the shell
+                // lacks ADD_TRUSTED_DISPLAY; the log says which it is (0 = no, 1 = yes, else unknown, as from an older helper).
+                val trusted = when (runCatching { h.displayTrusted(id) }.getOrDefault(-1)) { 1 -> true; 0 -> false; else -> null }
+                note("shell: display_mode helper_owned" + (if (preferTrusted) " cause=always_trusted" else "") +
+                    " trusted=" + when (trusted) { true -> "yes"; false -> "no"; null -> "unknown" })
                 return id
             }
             wish.refused()
@@ -341,6 +345,8 @@ class RoutedShell(
     override fun saveAdbKeyCopy(data: ByteArray?): Boolean = viaHelper("saveAdbKeyCopy") { it.saveAdbKeyCopy(data) }
     override fun loadAdbKeyCopy(): ByteArray? = viaHelper("loadAdbKeyCopy") { it.loadAdbKeyCopy() }
     override fun clearAdbKeyCopy(): Boolean = viaHelper("clearAdbKeyCopy") { it.clearAdbKeyCopy() }
+    override fun lastStartNote(): String? = helper()?.let { h -> runCatching { h.lastStartNote() }.getOrNull() }
+    override fun displayTrusted(displayId: Int): Int = helper()?.let { h -> runCatching { h.displayTrusted(displayId) }.getOrNull() } ?: -1
     override fun setClipText(text: String): Int = viaHelper("setClipText") { it.setClipText(text) }
     override fun restoreClip(): Boolean = viaHelper("restoreClip") { it.restoreClip() }
     override fun savedClipText(): String? = viaHelper("savedClipText") { it.savedClipText() }
