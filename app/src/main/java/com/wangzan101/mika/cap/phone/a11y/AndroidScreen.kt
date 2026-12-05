@@ -145,6 +145,13 @@ class AndroidScreen(
      * ACTION_SET_TEXT through accessibility is used: a screen the app made is not trusted and gets no keyboard.
      */
     private val entryByKeys: () -> Boolean = { true },
+    /**
+     * Build 67: the app the agent works in left the app's own screen for the owner's by itself (see [WindowEscape]): asks
+     * the session to use the helper's own trusted screen from now on, like [launchRefused], and says whether it will.
+     */
+    private val appLeftScreen: () -> Boolean = { false },
+    /** Build 67: where an escape and what came of it is written (the link's own log in the Muse's session). */
+    private val escapeNote: (String) -> Unit = {},
 ) : ScreenPort {
     /** 屏还没建时为 -1;只在确认屏已建好之后用。 */
     private val displayId get() = display.current?.displayId ?: -1
@@ -1126,6 +1133,8 @@ class AndroidScreen(
         // Build 64 (sessão do Muse): vigiar a tela do dono também na abertura. O Spotify deslogado abriu na janela do agente e
         // 0,9 s depois jogou o login na tela principal; sem vigia ninguém viu, e o Muse leu uma janela vazia seis vezes.
         val spillWatch = if (parkNeedsUser) armSpillWatch() else null
+        // Build 67: o que estava em cima na tela do dono antes da abertura (para ver se o app fugiu para lá, ver [WindowEscape])
+        val mainBefore = if (parkNeedsUser && user == null) mainTopTask() else -1
         // 画面新鲜度从这次启动开始算:之后的截图、认字只认这之后到的帧(见 FrameFreshness)
         val startedAt = System.nanoTime()
         beforeOpen(packageName, user)
@@ -1167,7 +1176,16 @@ class AndroidScreen(
         // O que a abertura jogou na tela do dono: um login/verificação vira "precisa do dono" (guardado na janela do agente,
         // ver [parkPopup]), mesmo quando a abertura em si pareceu falhar (o app saiu da janela do agente junto).
         val spill = takeSpill(spillWatch)
-        if (spill?.opened?.needsUser == true) ActionResult.Failed(APP_NEEDS_USER, hintLateSpill(spill.opened)) else opened
+        if (spill?.opened?.needsUser == true) return@withContext ActionResult.Failed(APP_NEEDS_USER, hintLateSpill(spill.opened))
+        // Build 67: o app abriu a tela seguinte sozinho e o sistema a levou para a tela do dono (WhatsApp, 05/12): vai para a
+        // tela confiável do ajudante em vez de ficar na frente do dono.
+        if (user != null || spillWatch == null) return@withContext opened
+        val ourTask = _target.value?.takeIf { it.packageName == packageName }?.taskId ?: -1
+        when (val r = reclaimEscaped(packageName, ourTask, mainBefore, spill, spillWatch.since)) {
+            Reclaim.Stayed -> opened
+            Reclaim.Moved -> ok()
+            is Reclaim.Lost -> r.result
+        }
     }
 
     /**
@@ -1636,6 +1654,9 @@ class AndroidScreen(
         lateSpill()?.let { return ActionResult.Failed("opened_elsewhere", hintLateSpill(it.opened)) }
         val beforeTree = treeHash()
         val beforeFrame = frameSignature()
+        // Build 67: o app em que o agente trabalha, e o que estava em cima na tela do dono, antes do passo ([WindowEscape])
+        val escapeFrom = if (parkNeedsUser) _target.value?.takeIf { it.packageName == foregroundTaskPackage() } else null
+        val mainBefore = if (escapeFrom != null) mainTopTask() else -1
         val w = armSpillWatch()
         val changed = withEventClock { clock ->
             clock.mark()
@@ -1644,7 +1665,81 @@ class AndroidScreen(
         // 从挪回来的任务里又打开了一个的,一并算进来
         val profile = adoptFromAdopted(w)
         val spill = takeSpill(w)
+        if (escapeFrom != null && w != null) {
+            when (val r = reclaimEscaped(escapeFrom.packageName, escapeFrom.taskId, mainBefore, spill, w.since)) {
+                Reclaim.Stayed -> Unit
+                Reclaim.Moved -> return ok(changed = true, relocatedTo = relocatedTo, inProfile = profile)
+                is Reclaim.Lost -> return r.result
+            }
+        }
         return ok(changed = changed || spill?.opened?.pulledBack == true, relocatedTo = relocatedTo, spill = spill, inProfile = profile)
+    }
+
+    // ---------- Build 67: o app fugiu da janela do agente para a tela do dono ----------
+
+    private sealed interface Reclaim {
+        /** Nada fugiu. */
+        data object Stayed : Reclaim
+        /** Fugiu e está de novo com o agente, agora na tela confiável do ajudante. */
+        data object Moved : Reclaim
+        /** Fugiu e não deu para trazer de volta (sem ajudante, ou já tinha fugido uma vez): o resultado diz isso ao Muse. */
+        class Lost(val result: ActionResult) : Reclaim
+    }
+
+    /** Apps já levados uma vez para a tela confiável depois de fugir: uma segunda fuga só é avisada (nada de laço). */
+    private val escapeRecovered: MutableSet<String> = java.util.concurrent.ConcurrentHashMap.newKeySet()
+
+    /** A tarefa em cima na tela do dono; -1 sem saber. */
+    private fun mainTopTask(): Int = runCatching { shell.topTaskId(Display.DEFAULT_DISPLAY) }.getOrDefault(-1)
+
+    /**
+     * Depois de uma abertura ou de um passo em [pkg] (tarefa [ourTask] na janela do agente; [mainBefore] estava em cima na
+     * tela do dono antes; [since] quando o passo começou): se [pkg] fugiu para a tela do dono ([WindowEscape]), pede a tela
+     * confiável do ajudante ([appLeftScreen]), refaz a janela do agente nela e leva para lá a mesma tarefa, sem reabrir o
+     * app: da tela do dono, ou da janela antiga quando a vigia já a tinha puxado para lá. Sem ajudante, ou numa segunda fuga
+     * do mesmo app, o app fica onde está e o Muse ouve
+     * `app_left_agent_window` em vez de continuar trabalhando numa janela vazia.
+     */
+    private suspend fun reclaimEscaped(pkg: String, ourTask: Int, mainBefore: Int, spill: Spill?, since: Long): Reclaim {
+        if (!hasDisplay) return Reclaim.Stayed
+        val mainTask = mainTopTask()
+        val mainTop = if (mainTask >= 0) runCatching { shell.packageOfTask(mainTask) }.getOrNull() else null
+        val verdict = WindowEscape.decide(
+            pkg = pkg, ourTask = ourTask, mainBefore = mainBefore,
+            agentTop = foregroundTaskPackage(), mainTask = mainTask, mainTop = mainTop,
+            pulledBackNew = spill?.opened?.let { it.pulledBack && it.packageName == pkg } == true,
+            ownerTapped = userTaps.any { it.at >= since },
+        )
+        if (verdict == WindowEscape.Stayed) return Reclaim.Stayed
+        val left = verdict as? WindowEscape.Left
+        Log.i(TAG, "$pkg left the agent's window: $verdict")
+        if (!escapeRecovered.add(pkg) || !appLeftScreen()) {
+            // Puxado de volta para a janela antiga: está com o agente, só não é confiável; segue como está.
+            if (left == null) return Reclaim.Stayed
+            runCatching { escapeNote("screen: $pkg left_agent_window recovered=false") }
+            return Reclaim.Lost(ActionResult.Failed(APP_LEFT_AGENT_WINDOW, HINT_APP_LEFT_AGENT_WINDOW))
+        }
+        // A tarefa a levar: a que está na tela do dono, ou a que a vigia já puxou para a janela não confiável.
+        val task = left?.taskId ?: runCatching { shell.topTaskId(displayId) }.getOrDefault(-1)
+        // A janela não confiável sai (a sessão a estaciona, ver AndroidDirectPhoneHost.create) e a próxima é a tela
+        // confiável do ajudante; a mesma tarefa vai para lá, sem reabrir o app.
+        display.check()
+        val id = display.get().displayId
+        val startedAt = System.nanoTime()
+        frameGuardSince = startedAt
+        val sent = task >= 0 && runCatching { shell.moveTask(task, id) }.getOrDefault(false)
+        val deadline = SystemClock.uptimeMillis() + LAUNCH_WAIT_MS
+        while (sent && foregroundTaskPackage() != pkg && SystemClock.uptimeMillis() < deadline) delay(POLL_MS)
+        waitStable(SETTLE_CAP_MS)
+        if (!sent || foregroundTaskPackage() != pkg) {
+            runCatching { escapeNote("screen: $pkg left_agent_window recovered=false moved=$sent") }
+            return Reclaim.Lost(ActionResult.Failed(APP_LEFT_AGENT_WINDOW, HINT_APP_LEFT_AGENT_WINDOW))
+        }
+        adopted += task
+        _target.value = TargetApp(pkg, task, userOf(task))
+        awaitFrameAfter(startedAt)
+        runCatching { escapeNote("screen: $pkg left_agent_window recovered=true from=${if (left != null) "main" else "app_window"}") }
+        return Reclaim.Moved
     }
 
     // ---------- 开到用户主屏上的 ----------
@@ -2492,6 +2587,10 @@ class AndroidScreen(
         const val HINT_PASTE_BLOCKED = "The clipboard could not be used safely right now. " +
             "Call hand_to_user so the user can type in this field."
         val IN_USE_BY_OTHER = ActionResult.Failed(APP_IN_USE_BY_OTHER_TASK)
+        /** Build 67: the app left the agent's window for the owner's screen and could not be brought back. */
+        const val APP_LEFT_AGENT_WINDOW = "app_left_agent_window"
+        const val HINT_APP_LEFT_AGENT_WINDOW = "The app opened its next screen by itself and Android put it on the owner's main " +
+            "screen; it is no longer in your window. Do not keep acting or reading here: tell the owner it is on their screen."
 
         const val QUIET_MS = 500L
 

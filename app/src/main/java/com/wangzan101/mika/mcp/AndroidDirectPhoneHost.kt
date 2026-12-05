@@ -492,6 +492,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     private suspend fun call(owner: String, name: String, rawArgs: JsonObject, link: GadgetPhoneLease?): JsonObject {
         val stay = rawArgs[STAY_ARG] == JsonPrimitive(true)
         val args = if (STAY_ARG in rawArgs) JsonObject(rawArgs - STAY_ARG) else rawArgs
+        // Build 67: which screen the Muse asked an opening for, written down (05/12: the WhatsApp on the owner's screen could
+        // only be told apart from the log by inference; target main and an app that left the agent's window look alike).
+        if (link != null && name == "phone_launch_app") runCatching {
+            val asked = (rawArgs["package"] as? JsonPrimitive)?.contentOrNull
+            GadgetLink.log("link: open_app $asked target=${DirectPhoneMainLaunch.target(args)?.wire ?: "invalid"} stay=$stay")
+        }
         val mainLaunch = link != null && name == "phone_launch_app" &&
             DirectPhoneMainLaunch.target(args) == DirectPhoneMainLaunch.Target.Main
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull
@@ -1009,6 +1015,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     appAccess = app.appAccess,
                     // Refused on the app's own screen: the helper's trusted screen is the fallback (display_mode in the log).
                     launchRefused = { !main && shell.fallBackToHelperScreen() },
+                    // Build 67: the app left the app's screen for the owner's by itself (its own next screen is refused on an
+                    // untrusted display, see WindowEscape): the same fallback, named apart in the log.
+                    appLeftScreen = { !main && shell.fallBackToHelperScreen(APP_LEFT_SCREEN_CAUSE) },
+                    escapeNote = { line -> if (link != null) runCatching { GadgetLink.log("link: $line") } },
                     // Keys and the clipboard are the helper's route; without it text goes in by ACTION_SET_TEXT only.
                     entryByKeys = {
                         !main && (display.current?.displayId?.let { id -> shell.hands(id) == Hands.Complete } ?: shell.helperUp())
@@ -1083,7 +1093,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * The hands as the link log names them: `principal` on the phone's own screen (build 58), otherwise the hands on
      * the agent's screen ([handsOf]).
      */
-    private fun handsWord(s: Session): String = if (s.main) MAIN_HANDS else handsOf(s).word
+    private fun handsWord(s: Session): String = when {
+        s.main -> MAIN_HANDS
+        // Build 67: the agent's screen is made on first use; before that it is not "ausentes" (nothing is missing), only
+        // not made yet. The log said `hands ausentes` at every session start on 05/12 while the calculator worked.
+        s.display.current == null -> PENDING_HANDS
+        else -> handsOf(s).word
+    }
 
     /** The hands the session has on its screen: `completas`, `parciais`, or `ausentes` when there is no screen standing. */
     private fun handsOf(s: Session): Hands {
@@ -1791,9 +1807,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     companion object {
         /** The hands word of a session on the phone's own screen (build 58). */
         const val MAIN_HANDS = "principal"
+        /** Build 67: the hands word before the agent's screen is made (it is made on first use). */
+        const val PENDING_HANDS = "pendentes"
         /** The call argument naming the screen (build 60): absent or "agent" = the agent's window, "main" = the phone's. */
         const val SCREEN_ARG = "screen"
         const val SCREEN_MAIN = "main"
+        /** Build 67: the fallback cause when an app left the app's own screen for the owner's by itself (see WindowEscape). */
+        const val APP_LEFT_SCREEN_CAUSE = "app_left_screen"
         /**
          * Build 60: how long an opening may take before its caller hears `start_app_timeout`. An opening in a new window
          * (make the screen, the helper takes it, the app starts, settles and draws) passed the old 10 s on the device;
