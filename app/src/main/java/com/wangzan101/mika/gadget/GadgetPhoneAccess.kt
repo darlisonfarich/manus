@@ -39,6 +39,33 @@ object GadgetPhoneAccess {
     /** @return true somente se gravou de verdade (a UI só mostra sucesso com true). */
     fun setWritesEnabled(context: Context, on: Boolean): Boolean = core(context).setWritesEnabled(on)
 
+    /**
+     * Build 68: "o agente usa só a cópia" (dono, 05/12). Ligado, uma abertura na janela do agente de um app que tem outra
+     * cópia (Apps duplos, perfil de trabalho) usa essa cópia, e a cópia do dono nunca abre na janela do agente (só na tela
+     * dele, com target main). Só a UI local grava; leitura falha-fechada para desligado. Ver [com.wangzan101.mika.mcp.DirectPhoneCopyRouting].
+     */
+    fun agentUsesCopy(context: Context): Boolean =
+        runCatching { prefs(context).getBoolean(KEY_AGENT_USES_COPY, false) }.getOrDefault(false)
+
+    /** @return true somente se gravou de verdade. */
+    fun setAgentUsesCopy(context: Context, on: Boolean): Boolean =
+        runCatching { prefs(context).edit().putBoolean(KEY_AGENT_USES_COPY, on).commit() }.getOrDefault(false)
+
+    /** Pacotes já vistos com outra cópia: sem o ajudante a lista de cópias não é lida, e isso não pode virar "não tem cópia". */
+    fun knownCopyPackages(context: Context): Set<String> =
+        runCatching { prefs(context).getStringSet(KEY_COPY_PACKAGES, null)?.toSet() }.getOrNull().orEmpty()
+
+    fun rememberCopyPackages(context: Context, packages: Collection<String>) {
+        if (packages.isEmpty()) return
+        val known = knownCopyPackages(context)
+        if (known.containsAll(packages)) return
+        runCatching { prefs(context).edit().putStringSet(KEY_COPY_PACKAGES, known + packages).apply() }
+    }
+
+    private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private const val KEY_AGENT_USES_COPY = "link_agent_uses_copy"
+    private const val KEY_COPY_PACKAGES = "link_copy_packages"
+
     private fun core(context: Context): GadgetPhoneAccessCore {
         val app = context.applicationContext
         return GadgetPhoneAccessCore(

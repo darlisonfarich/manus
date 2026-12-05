@@ -201,6 +201,33 @@ fun GadgetLinkControls(reload: () -> Unit, onOpenHelperSetup: () -> Unit = {}) {
                 enabled = phoneControl,
             )
         }
+        // Build 68: o agente trabalha só na outra cópia do app (Apps duplos), nunca na do dono (pedido do dono, 05/12).
+        var agentCopy by remember { mutableStateOf(GadgetPhoneAccess.agentUsesCopy(context)) }
+        Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Agente usa só a cópia de Apps duplos", style = MikaType.Label, color = c.ink)
+                Text(
+                    "Num app com outra cópia (Apps duplos, perfil de trabalho), o agente abre a cópia na janela dele. O seu app nunca abre lá; na sua tela, só quando você pedir.",
+                    style = MikaType.Caption, color = c.ink3, modifier = Modifier.padding(top = 2.dp),
+                )
+            }
+            MikaSwitch(
+                agentCopy,
+                { on ->
+                    val saved = GadgetPhoneAccess.setAgentUsesCopy(context, on)
+                    agentCopy = GadgetPhoneAccess.agentUsesCopy(context)
+                    if (!saved) {
+                        Toast.makeText(
+                            context,
+                            "Não consegui salvar a alteração neste aparelho; ela pode se perder ao fechar o app.",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    }
+                },
+                Modifier.testTag("gadget-link-agent-copy"),
+                enabled = phoneControl,
+            )
+        }
         // O ajudante é OUTRO sistema (o controle que o próprio app usa nas tarefas dele): linha separada,
         // abrindo a configuração DELE — nunca mais sequestra o Ativar do cartão Telefone.
         Text("Ajudante do Mika (controle interno)", style = MikaType.Label, color = c.ink, modifier = Modifier.padding(top = 12.dp))

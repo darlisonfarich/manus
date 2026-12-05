@@ -1181,7 +1181,7 @@ class AndroidScreen(
         // tela confiável do ajudante em vez de ficar na frente do dono.
         if (user != null || spillWatch == null) return@withContext opened
         val ourTask = _target.value?.takeIf { it.packageName == packageName }?.taskId ?: -1
-        when (val r = reclaimEscaped(packageName, ourTask, mainBefore, spill, spillWatch.since)) {
+        when (val r = reclaimEscaped(packageName, AppCopyReader.myUser, ourTask, mainBefore, spill, spillWatch.since)) {
             Reclaim.Stayed -> opened
             Reclaim.Moved -> ok()
             is Reclaim.Lost -> r.result
@@ -1320,6 +1320,17 @@ class AndroidScreen(
             if (userOf(task) != user) return null
             _target.value = TargetApp(packageName, task, user)
             return ok(hint = hint)
+        }
+        // Build 68 (pre-mortem item 4): never pick in the system's "open with which" blind. The option for the owner's copy
+        // reuses the owner's task (task affinity) and pulls it into the agent's window, where it would die with that screen.
+        // The helper now opens a copy by the direct call, then the launcher's way, and counts only a task of the copy, so
+        // a chooser left here is closed and named instead of tapped.
+        opened()?.let { return it }
+        if (chooserTargets(packageName, before) != null) {
+            runCatching { shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
+            waitStable(SETTLE_CAP_MS)
+            Log.i(TAG, "copy chooser shown for $packageName user $user: closed, not tapped")
+            return ActionResult.Failed(COPY_CHOOSER_SHOWN, "The system asked which copy to open; nothing was picked. Requested: the copy in user $user.")
         }
         var tried = 0
         var shown: Int? = null
@@ -1666,7 +1677,7 @@ class AndroidScreen(
         val profile = adoptFromAdopted(w)
         val spill = takeSpill(w)
         if (escapeFrom != null && w != null) {
-            when (val r = reclaimEscaped(escapeFrom.packageName, escapeFrom.taskId, mainBefore, spill, w.since)) {
+            when (val r = reclaimEscaped(escapeFrom.packageName, escapeFrom.userId.takeIf { it >= 0 } ?: AppCopyReader.myUser, escapeFrom.taskId, mainBefore, spill, w.since)) {
                 Reclaim.Stayed -> Unit
                 Reclaim.Moved -> return ok(changed = true, relocatedTo = relocatedTo, inProfile = profile)
                 is Reclaim.Lost -> return r.result
@@ -1700,10 +1711,14 @@ class AndroidScreen(
      * do mesmo app, o app fica onde está e o Muse ouve
      * `app_left_agent_window` em vez de continuar trabalhando numa janela vazia.
      */
-    private suspend fun reclaimEscaped(pkg: String, ourTask: Int, mainBefore: Int, spill: Spill?, since: Long): Reclaim {
+    private suspend fun reclaimEscaped(pkg: String, user: Int, ourTask: Int, mainBefore: Int, spill: Spill?, since: Long): Reclaim {
         if (!hasDisplay) return Reclaim.Stayed
+        // Build 68 (pre-mortem item 2): only this copy of the app counts. The same package in another user on the owner's
+        // screen (the owner's own WhatsApp while the agent works in the dual-apps copy) is not an escape and is never moved.
+        // An unknown user (-1) is not proof either way: nothing is moved then.
+        if (user < 0) return Reclaim.Stayed
         val mainTask = mainTopTask()
-        val mainTop = if (mainTask >= 0) runCatching { shell.packageOfTask(mainTask) }.getOrNull() else null
+        val mainTop = if (mainTask >= 0 && userOf(mainTask) == user) runCatching { shell.packageOfTask(mainTask) }.getOrNull() else null
         val verdict = WindowEscape.decide(
             pkg = pkg, ourTask = ourTask, mainBefore = mainBefore,
             agentTop = foregroundTaskPackage(), mainTask = mainTask, mainTop = mainTop,
@@ -2611,6 +2626,7 @@ class AndroidScreen(
         const val READBACK_QUIET_MS = 200L
         const val READBACK_CAP_MS = 800L
         const val LAUNCH_WAIT_MS = 5_000L
+        const val COPY_CHOOSER_SHOWN = "copy_chooser_shown"
         const val IN_USE_RETRY_MS = 3_000L
         const val IN_USE_POLL_MS = 500L
         const val POLL_MS = 100L

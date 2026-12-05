@@ -313,10 +313,44 @@ class ShellService(
         val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
         intent.addFlags(AGENT_TASK_FLAGS)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
-        // 另一份用户里的先走桌面打开图标的那条路:有的系统对程序启动的另一份先弹「用哪一个打开」,桌面这条路不弹
         val component = intent.component
-        if (userId != myUser && component != null && startAsLauncher(component, userId, options)) return START_OK
-        val ok = try {
+        val ok = if (userId != myUser && component != null) startCopy(displayId, packageName, userId, intent, component, options)
+            else startDirect(displayId, packageName, userId, intent, options)
+        if (ok) START_OK else startFailure(displayId)
+    }
+
+    /**
+     * Build 68 (pre-mortem of 05/12, item 3): another copy (dual apps, work profile) opens first by the direct call, which
+     * keeps [AGENT_TASK_FLAGS] (out of the owner's recents) and the agent's screen. The launcher's way rebuilds the intent
+     * with its own flags and answers nothing when the system refuses, so it is only the second try, for systems that ask
+     * "open with which" on the direct call. Each try counts only once a task of this copy is on [displayId].
+     */
+    private fun startCopy(displayId: Int, packageName: String, userId: Int, intent: Intent, component: ComponentName, options: Bundle): Boolean {
+        if (startDirect(displayId, packageName, userId, intent, options) && copyArrived(displayId, packageName, userId)) {
+            Log.i(TAG, "copy_start $packageName user $userId path=direct display=$displayId")
+            return true
+        }
+        if (startAsLauncher(component, userId, options) && copyArrived(displayId, packageName, userId)) {
+            Log.i(TAG, "copy_start $packageName user $userId path=launcher display=$displayId")
+            return true
+        }
+        Log.w(TAG, "copy_start $packageName user $userId path=none display=$displayId")
+        return false
+    }
+
+    /** A task of [packageName] in [userId] showed up on [displayId] within [COPY_ARRIVE_MS]. */
+    private fun copyArrived(displayId: Int, packageName: String, userId: Int): Boolean {
+        val until = SystemClock.uptimeMillis() + COPY_ARRIVE_MS
+        while (true) {
+            if (runCatching { tasksOn(displayId).any { isCopy(it, packageName, userId) } }.getOrDefault(false)) return true
+            if (SystemClock.uptimeMillis() >= until) return false
+            Thread.sleep(COPY_POLL_MS)
+        }
+    }
+
+    /** IActivityTaskManager.startActivityAsUser as shell, with [options] (the agent's screen); `am start` when it is missing. */
+    private fun startDirect(displayId: Int, packageName: String, userId: Int, intent: Intent, options: Bundle): Boolean {
+        return try {
             val start = taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
             // (caller, callingPackage, callingFeatureId, intent, resolvedType, resultTo, resultWho,
             //  requestCode, flags, profilerInfo, options, userId)
@@ -328,11 +362,10 @@ class ShellService(
             result >= 0
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
-            val component = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
+            val component = intent.component?.flattenToShortString() ?: return false
             val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
             exec("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component) == 0
         }
-        if (ok) START_OK else startFailure(displayId)
     }
 
     /**
@@ -1923,6 +1956,9 @@ class ShellService(
         const val AM_EXCLUDE_FROM_RECENTS = "--activity-exclude-from-recents"
         const val START_OK = 0
         const val START_IN_USE_ON_MAIN = 1
+        /** Build 68: how long a started copy has to show a task on the agent's screen, and how often that is looked at. */
+        const val COPY_ARRIVE_MS = 2_000L
+        const val COPY_POLL_MS = 100L
         const val START_NOT_FOUND = 2
         const val START_ERROR = 3
         /** 冷启动被改成了普通启动:App 在 Mika 的屏以外还有任务。 */

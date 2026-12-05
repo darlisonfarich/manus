@@ -717,10 +717,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                         }
                         "phone_run" -> batch(s, args, progress, isCancelled)
                         else -> {
-                            val reason = launchBlocker(s, name, args)
+                            // Build 68: which copy of the app this opening uses, before anything checks "in use" on it.
+                            val (routed, copyRefusal) = routeCopy(s, name, args)
+                            if (copyRefusal != null || routed == null) return@attempt GerIntentAttempt.Done(fail(copyRefusal ?: "copy_not_found"))
+                            val reason = launchBlocker(s, name, routed)
                             if (reason != null) GerIntentAttempt.Blocked(reason)
                             else if (busy()) GerIntentAttempt.Blocked("task_running")
-                            else action(s, name, args)
+                            else action(s, name, routed)
                         }
                     }
                 } catch (e: CancellationException) { throw e }
@@ -854,12 +857,41 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * we must independently query the physical screen via the existing Binder
      * visibleOnMainScreen(), which matches startApp's actual ownership gate.
      */
+    /**
+     * Build 68 (pre-mortem of 05/12, item 1): the copy an opening in the agent's window uses, decided in code by
+     * [DirectPhoneCopyRouting] (the owner's switch "o agente usa só a cópia"), never left to the Muse remembering `user`.
+     * Returns the arguments to run with, or a refusal code. Only the link's openings in the agent's window are routed.
+     */
+    private suspend fun routeCopy(s: Session, name: String, args: JsonObject): Pair<JsonObject?, String?> {
+        if (name != "phone_launch_app" || s.link == null || s.main) return args to null
+        if (DirectPhoneMainLaunch.target(args) != DirectPhoneMainLaunch.Target.Virtual) return args to null
+        val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return args to null
+        val user = (args["user"] as? JsonPrimitive)?.intOrNull
+        val copyOnly = GadgetPhoneAccess.agentUsesCopy(context)
+        if (!copyOnly && user == null) return args to null
+        // Without the helper the app cannot see other users: unknown, not "no copy".
+        val copies = if (!s.shell.helperUp()) null
+            else runCatching { s.screen.appCopies() }.getOrNull()?.filter { it.packageName == pkg }?.map { it.userId }
+        if (!copies.isNullOrEmpty()) GadgetPhoneAccess.rememberCopyPackages(context, listOf(pkg))
+        val route = DirectPhoneCopyRouting.route(copyOnly, pkg, user, android.os.Process.myUid() / 100_000, copies,
+            GadgetPhoneAccess.knownCopyPackages(context))
+        if (route is DirectPhoneCopyRouting.Route.Refuse) {
+            runCatching { GadgetLink.log("link: open_app $pkg copy_refused=${route.code} copy_only=$copyOnly") }
+            return null to route.code
+        }
+        val chosen = (route as DirectPhoneCopyRouting.Route.Open).user
+        if (chosen != user) runCatching { GadgetLink.log("link: open_app $pkg routed_to_user=${chosen ?: "own"} copy_only=$copyOnly") }
+        return (if (chosen == null) JsonObject(args - "user") else JsonObject(args + ("user" to JsonPrimitive(chosen)))) to null
+    }
+
     private fun launchBlocker(s: Session, name: String, args: JsonObject): String? {
         if (name != "phone_launch_app") return null
         // On the phone's own screen an app already in front is the normal case, not "in use by the user".
         if (s.main) return null
         // An app held in one of the agent's own windows is not busy elsewhere: the opening brings its window forward.
-        val heldHere = (args["package"] as? JsonPrimitive)?.contentOrNull?.let { pkg -> (s.display as? AgentWindows<*>)?.apps?.contains(pkg) }
+        // Build 68: the windows know packages, not copies; an opening of another copy (user) is always checked below.
+        val heldHere = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { "user" !in args }
+            ?.let { pkg -> (s.display as? AgentWindows<*>)?.apps?.contains(pkg) }
         if (heldHere == true) return null
         // The user using the app on the main screen is no obstacle to opening it there.
         if (DirectPhoneMainLaunch.target(args) == DirectPhoneMainLaunch.Target.Main) return null
@@ -881,8 +913,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val owner = directOwner(s.owner)
         val reserved = !scheduler.appFree(pkg, owner, scheduler.ger::isActiveOwner, { true })
         if (reserved) return "app_busy"
-        val display = runCatching { shell.displayOfPackage(pkg) }.getOrNull()
-            ?: return "app_presence_unknown"
+        val display = runCatching {
+            if ("user" in args) shell.displayOfPackageInUser(pkg, userId) else shell.displayOfPackage(pkg)
+        }.getOrNull() ?: return "app_presence_unknown"
         return DirectPhoneLaunchPreflight.blockedCause(
             userVisible = false,
             reservedByOther = false,
@@ -1354,8 +1387,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         }
     }
 
-    private suspend fun action(s: Session, external: String, args: JsonObject): GerIntentAttempt<JsonObject> {
+    private suspend fun action(s: Session, external: String, rawArgs: JsonObject): GerIntentAttempt<JsonObject> {
         val tool = ACTIONS[external] ?: return GerIntentAttempt.Done(fail("unknown_tool"))
+        // Build 68: a batch step opening an app reaches here without the single call's routing; routing again is a no-op.
+        val (routedArgs, copyRefusal) = routeCopy(s, external, rawArgs)
+        if (copyRefusal != null || routedArgs == null) return GerIntentAttempt.Done(fail(copyRefusal ?: "copy_not_found"))
+        val args = routedArgs
         // A batch step of volume or media (build 61): the phone's, like the single call, never a key on a screen.
         if (external in AUDIO_TOOLS) {
             if (!remoteEnabled(s.link) || !writesEnabled(s.link)) return GerIntentAttempt.Done(fail("write_disabled"))
