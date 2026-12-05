@@ -51,7 +51,8 @@ internal object GadgetPhoneActions {
         "owner may ask for (or approve when you ask). The owner's previous app comes back by itself ~25 s after your last " +
         "step there, unless stay is true. If the app shows a screen only the owner can handle (login, password, " +
         "verification) the call fails with app_needs_user and that screen is kept in your window: ask the owner whether to " +
-        "open it on their screen, and if yes call this again with target main (it hands that very screen over). Never type " +
+        "open it on their screen, and if yes call this again with target main (it hands that very screen over). If the call " +
+        "fails with app_left_agent_window, the app moved itself to the owner's screen: stop acting on it and tell the owner. Never type " +
         "the owner's passwords. The local app, stop and write authorization applies to both."
     private val stayParam = ParamSpec(ParamType.BOOLEAN,
         "With target main: keep the app in front of the owner when you finish (they want to use it); default false.")
