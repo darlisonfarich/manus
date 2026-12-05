@@ -280,7 +280,7 @@ class ShellService(
 
     /**
      * 先确认用户没在主屏用这个 App:若它在主屏有可见的任务就不启动(返回 [START_IN_USE_ON_MAIN]),
-     * 否则系统会把用户正在看的界面挪走或打断。后台任务可以被拉到虚拟屏上。
+     * 否则系统会把用户正在看的界面挪走或打断。Build 68:主屏上只在后台的任务先关掉(和最近任务里划掉一样),见 [MainScreenClaim]。
      * 再解析启动入口(包里有些 Activity 是跳板,直接启动会立刻跳走、只在虚拟屏留下空任务),
      * 以 shell 包名调用 IActivityTaskManager.startActivityAsUser,带 ActivityOptions.setLaunchDisplayId。
      * 占用只看本来那份(Mika 所在用户里的):用户在主屏用着装在别的用户里的那份时,不挡这一份。
@@ -294,9 +294,11 @@ class ShellService(
      */
     private fun start(displayId: Int, packageName: String, userId: Int): Int = synchronized(launchLock) {
         if (!ownDisplay(displayId)) return START_ERROR
-        try {
-            if (inUseOnMainScreen(packageName, userId)) return START_IN_USE_ON_MAIN
+        val claim = try {
+            val claim = mainScreenClaim(packageName, userId)
+            if (claim is MainScreenClaim.InUse) return START_IN_USE_ON_MAIN
             if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) return START_IN_USE_BY_OTHER
+            claim as MainScreenClaim.Free
         } catch (t: Throwable) {
             // 看不清主屏状态时宁可不启动,也不冒险打扰用户
             Log.e(TAG, "cannot inspect main-screen tasks", t)
@@ -304,6 +306,10 @@ class ShellService(
         }
         // 上次任务留下的那个任务还在主屏后面:整个挪回来,接着那一页做,不另开一个从头来
         if (resumeKept(displayId, packageName, userId)) return START_OK
+        // Build 68: the owner is not using it, so its tasks on the owner's screen are only in the background. Close them
+        // (as a swipe in recents would) so the app opens fresh on the agent's window and nothing of it is left on, or
+        // pulled from, the owner's screen. See [MainScreenClaim].
+        closeBackground(claim, packageName, displayId)
         val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
         intent.addFlags(AGENT_TASK_FLAGS)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
@@ -675,10 +681,28 @@ class ShellService(
     }
 
     /** 该包在主屏有可见任务,或者就是主屏最上面的任务。[userId] 不为空时只看那份用户里的(见 [sameCopy])。 */
-    private fun inUseOnMainScreen(packageName: String, userId: Int? = null): Boolean {
+    private fun inUseOnMainScreen(packageName: String, userId: Int? = null): Boolean =
+        mainScreenClaim(packageName, userId) is MainScreenClaim.InUse
+
+    /** Build 68: this copy's tasks on the owner's screen, judged by [MainScreenClaim] (in use, or only in the background). */
+    private fun mainScreenClaim(packageName: String, userId: Int?): MainScreenClaim {
         val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
-        return tasksOn(Display.DEFAULT_DISPLAY).withIndex().any { (index, task) ->
-            isCopy(task, packageName, userId) && (visibleField?.getBoolean(task) ?: (index == 0))
+        val idField = TASK_INFO.getField("taskId")
+        return MainScreenClaim.decide(tasksOn(Display.DEFAULT_DISPLAY).map { task ->
+            MainScreenClaim.Row(idField.getInt(task), isCopy(task, packageName, userId), visibleField?.getBoolean(task))
+        })
+    }
+
+    /**
+     * Build 68: closes the background tasks [MainScreenClaim] found on the owner's screen before the launch on
+     * [displayId]. A task that will not close is left as it is; the launch goes on (the build 67 way back still brings
+     * the app to the agent's window if the system opens it on the owner's screen).
+     */
+    private fun closeBackground(claim: MainScreenClaim.Free, packageName: String, displayId: Int) {
+        for (id in claim.closeTaskIds) {
+            val closed = runCatching { removeTask(id) }.getOrDefault(false)
+            if (closed) synchronized(kept) { kept.remove(id) }
+            Log.i(TAG, "main screen: closed background task $id of $packageName before opening on display $displayId ok=$closed")
         }
     }
 
