@@ -2364,8 +2364,14 @@ class AndroidScreen(
         if (!pacing.paced) return a11y.gesture(displayId, pathOf(points), durationMs)
         delay(pacing.approach())
         val stroke = pacing.stroke(points.map { it.first.toDouble() to it.second.toDouble() }, durationMs, bow, screenWidth to screenHeight)
+        val path = pathOf(stroke.points.map { it.x.roundToInt() to it.y.roundToInt() })
+        // Build 68: on MIUI/HyperOS the system may drop touches the shell injects into a background screen while still
+        // answering "sent" (reported by another project, issue 48 of DIYgod/pinky; not measured here). The agent's window is
+        // now the helper's screen, where injection would go first, so the accessibility gesture (the path proven on the
+        // app's own screen) goes first there; injection is only the fallback.
+        if (DROPS_SHELL_INPUT_ON_BACKGROUND) return a11y.gesture(displayId, path, stroke.durationMs) || injectStroke(stroke.points)
         if (injectStroke(stroke.points)) return true
-        return a11y.gesture(displayId, pathOf(stroke.points.map { it.x.roundToInt() to it.y.roundToInt() }), stroke.durationMs)
+        return a11y.gesture(displayId, path, stroke.durationMs)
     }
 
     private fun injectStroke(points: List<GesturePacing.Point>): Boolean = runCatching {
@@ -2627,6 +2633,10 @@ class AndroidScreen(
         const val READBACK_CAP_MS = 800L
         const val LAUNCH_WAIT_MS = 5_000L
         const val COPY_CHOOSER_SHOWN = "copy_chooser_shown"
+        /** Xiaomi's systems (MIUI/HyperOS: Xiaomi, Redmi, POCO); see [drag]. */
+        val DROPS_SHELL_INPUT_ON_BACKGROUND: Boolean = runCatching {
+            (android.os.Build.MANUFACTURER ?: "").lowercase(java.util.Locale.ROOT) in setOf("xiaomi", "redmi", "poco")
+        }.getOrDefault(false)
         const val IN_USE_RETRY_MS = 3_000L
         const val IN_USE_POLL_MS = 500L
         const val POLL_MS = 100L
