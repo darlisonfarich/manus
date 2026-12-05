@@ -153,6 +153,18 @@ class GadgetPhoneActionsTest {
         assertTrue("app_needs_user" in open.description)
     }
 
+    @Test fun anotherCopyOfTheAppCanBeOpenedByItsUser() {
+        var sent: JsonObject? = null
+        val specs = GadgetPhoneActions.specs({ "active" }) { _, args -> sent = args; json("""{"ok":true}""") }
+        val open = CommandCatalog.museManus(emptyList(), controlCommands = specs).find("phone.open_app")!!
+        assertEquals(ParamType.INTEGER, open.optional.getValue("user").type)
+        assertTrue("phone.list_apps" in open.description)
+        val (checked, problem) = open.checkParams(json("""{"package":"com.whatsapp","request_id":"r","user":999}"""))
+        assertEquals(null, problem)
+        open.handler.run(checked!!)
+        assertEquals("999", sent!!["user"].toString())
+    }
+
     @Test fun mapsNestedFailuresWithoutEchoingPrivateData() {
         fun code(raw: String) = (GadgetPhoneActions.result("phone.run_batch", json(raw)) as CommandResult.Err)
         assertEquals(ErrorCode.LOCAL_GATE_DENIED, code("""{"ok":false,"results":[{"ok":false,"error":"needs_user"}]}""").code)

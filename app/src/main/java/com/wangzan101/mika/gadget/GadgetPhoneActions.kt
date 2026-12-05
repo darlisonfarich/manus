@@ -52,8 +52,14 @@ internal object GadgetPhoneActions {
         "step there, unless stay is true. If the app shows a screen only the owner can handle (login, password, " +
         "verification) the call fails with app_needs_user and that screen is kept in your window: ask the owner whether to " +
         "open it on their screen, and if yes call this again with target main (it hands that very screen over). If the call " +
-        "fails with app_left_agent_window, the app moved itself to the owner's screen: stop acting on it and tell the owner. Never type " +
+        "fails with app_left_agent_window, the app moved itself to the owner's screen: stop acting on it and tell the owner. " +
+        "If phone.list_apps lists another copy of the app (an entry with user, e.g. a dual-apps clone), user opens that copy " +
+        "instead: it has its own task and account, so it opens in your window even while the owner uses the main one " +
+        "(app_in_use_by_user is about the copy you asked for). Never type " +
         "the owner's passwords. The local app, stop and write authorization applies to both."
+    /** Build 68: the link reaches the copy in another user (dual apps, work profile) the host already opens for its own tasks. */
+    private val userParam = ParamSpec(ParamType.INTEGER,
+        "Only to open another copy of the app (a dual-apps clone or work-profile copy): the user value of that copy's phone.list_apps entry. Leave out for the main app.")
     private val stayParam = ParamSpec(ParamType.BOOLEAN,
         "With target main: keep the app in front of the owner when you finish (they want to use it); default false.")
 
@@ -122,7 +128,7 @@ internal object GadgetPhoneActions {
             }
             CommandSpec(stub.name, description,
                 if (media) mediaRequired else stub.required,
-                (if (openApp) stub.optional + ("target" to openAppTarget) + ("stay" to stayParam)
+                (if (openApp) stub.optional + ("target" to openAppTarget) + ("stay" to stayParam) + ("user" to userParam)
                 else if (media) mediaSearchParams + stub.optional else stub.optional) +
                     (if (stub.name in screenActions) mapOf("screen" to screenParam) else emptyMap()),
                 stub.timeoutMs, stub.writes, implemented = true,

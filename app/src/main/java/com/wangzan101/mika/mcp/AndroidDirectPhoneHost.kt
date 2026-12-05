@@ -97,6 +97,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
 /**
@@ -496,7 +497,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // only be told apart from the log by inference; target main and an app that left the agent's window look alike).
         if (link != null && name == "phone_launch_app") runCatching {
             val asked = (rawArgs["package"] as? JsonPrimitive)?.contentOrNull
-            GadgetLink.log("link: open_app $asked target=${DirectPhoneMainLaunch.target(args)?.wire ?: "invalid"} stay=$stay")
+            GadgetLink.log("link: open_app $asked target=${DirectPhoneMainLaunch.target(args)?.wire ?: "invalid"} stay=$stay" + ((args["user"] as? JsonPrimitive)?.intOrNull?.let { " user=$it" } ?: ""))
         }
         val mainLaunch = link != null && name == "phone_launch_app" &&
             DirectPhoneMainLaunch.target(args) == DirectPhoneMainLaunch.Target.Main
@@ -864,7 +865,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (DirectPhoneMainLaunch.target(args) == DirectPhoneMainLaunch.Target.Main) return null
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
         val shell = s.shell
-        val userId = android.os.Process.myUid() / 100_000
+        // Build 68: another copy (user from phone_list_apps) is judged on its own tasks: the owner using the main copy on
+        // their screen does not block the clone, which has a task of its own and opens in the agent's window.
+        val userId = (args["user"] as? JsonPrimitive)?.intOrNull ?: (android.os.Process.myUid() / 100_000)
         val userVisible = runCatching { shell.visibleOnMainScreen(pkg, userId) }.getOrNull()
         if (userVisible != false) {
             return DirectPhoneLaunchPreflight.blockedCause(
@@ -1368,6 +1371,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // local authorization (also checked when a batch step reaches it).
             if (s.link == null) return GerIntentAttempt.Done(fail("invalid_target"))
             if ((args["cold"] as? JsonPrimitive)?.contentOrNull == "true") return GerIntentAttempt.Done(fail("cold_on_main_unsupported"))
+            // Build 68: the owner's screen opens the owner's own copy only; another copy (user) opens in the agent's window.
+            if ("user" in args) return GerIntentAttempt.Done(fail("copy_on_main_unsupported"))
             mainLaunchDenial(external, args)?.let { return GerIntentAttempt.Done(gateDenied(it)) }
         }
         if (!remoteEnabled(s.link) || !writesEnabled(s.link))
