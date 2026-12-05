@@ -239,4 +239,18 @@ class RoutedShellTest {
         newHelper().nextDisplayId = 304 // another helper may make it
         assertEquals(DisplayHealth.MODE_CHANGED, trusted.displayHealth(id))
     }
+
+    // ---- build 68: the owner's screen is the helper's to see ----
+
+    @Test fun theOwnersScreenTopTaskIsAskedOfTheHelper() {
+        app.topTasks[0] = -1 // the app's own shell sees no tasks on the phone's screen
+        assertEquals("no helper: nothing known", -1, shell.topTaskId(0))
+        val h = newHelper()
+        h.topTasks[0] = 77
+        assertEquals(77, shell.topTaskId(0))
+        val id = makeScreen()
+        app.topTasks[id] = 5
+        h.topTasks[id] = 6
+        assertEquals("the session's own screen still routes by who holds it", 6, shell.topTaskId(id))
+    }
 }

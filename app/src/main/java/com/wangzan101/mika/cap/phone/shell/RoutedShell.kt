@@ -282,7 +282,13 @@ class RoutedShell(
     override fun startShare(displayId: Int, packageName: String, text: String): Int = on(displayId).startShare(displayId, packageName, text)
     override fun startSystemAction(displayId: Int, intent: Intent, asMika: PendingIntent?): Int =
         on(displayId).startSystemAction(displayId, intent, asMika)
-    override fun topTaskId(displayId: Int): Int = on(displayId).topTaskId(displayId)
+    /**
+     * Build 68: a screen this session did not make (the phone's own, display 0) is asked of the helper: the app sees no
+     * tasks there (InAppShell answers -1). Before this, the build 67 escape check always read "nothing on the owner's
+     * screen" and never brought WhatsApp back (05/12: open_app answered a bare `unavailable`).
+     */
+    override fun topTaskId(displayId: Int): Int =
+        if (ledger.known(displayId)) on(displayId).topTaskId(displayId) else viaHelper("topTaskId") { it.topTaskId(displayId) }
     override fun topActivity(displayId: Int): String? = on(displayId).topActivity(displayId)
     override fun moveTask(taskId: Int, displayId: Int): Boolean = on(displayId).moveTask(taskId, displayId)
     override fun injectKey(displayId: Int, keyCode: Int): Boolean =

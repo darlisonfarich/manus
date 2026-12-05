@@ -105,7 +105,9 @@ class FakeMikaShell(private val nowMs: () -> Long) : IMikaShell, AppShell {
     override fun startView(displayId: Int, action: String?, uri: String?, packageName: String?): Int = unused()
     override fun startShare(displayId: Int, packageName: String, text: String): Int = unused()
     override fun startSystemAction(displayId: Int, intent: Intent, asMika: PendingIntent?): Int = unused()
-    override fun topTaskId(displayId: Int): Int = unused()
+    /** The top task per display, as a test sets it; -1 elsewhere. */
+    val topTasks = mutableMapOf<Int, Int>()
+    override fun topTaskId(displayId: Int): Int = topTasks[displayId] ?: -1
     override fun topActivity(displayId: Int): String? = unused()
     override fun moveTask(taskId: Int, displayId: Int): Boolean = unused()
     override fun injectKey(displayId: Int, keyCode: Int): Boolean = unused()
