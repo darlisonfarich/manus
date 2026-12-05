@@ -193,7 +193,8 @@ class RoutedShellTest {
         val id = makeTrustedScreen()
         assertEquals(300, id)
         assertEquals("helper_owned", trusted.displayMode(id))
-        assertTrue(notes.contains("shell: display_mode helper_owned cause=always_trusted"))
+        // The fake helper answers no flag reading (an older helper): trusted=unknown.
+        assertTrue(notes.contains("shell: display_mode helper_owned cause=always_trusted trusted=unknown"))
         assertEquals(null, trusted.displayHealth(id))
         assertEquals(Hands.Complete, trusted.hands(id))
     }
