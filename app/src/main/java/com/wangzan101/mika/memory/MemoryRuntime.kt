@@ -1,6 +1,8 @@
 package com.wangzan101.mika.memory
 
 import android.content.Context
+import android.os.Looper
+import android.util.Log
 import com.wangzan101.mika.chat.ConversationStore
 import com.wangzan101.mika.core.memory.MemoryItem
 import com.wangzan101.mika.core.memory.MemoryNote
@@ -76,14 +78,37 @@ class MemoryRuntime(context: Context) {
     @Synchronized fun file(): EncryptedMemoryFile =
         file ?: EncryptedMemoryFile(app.filesDir, KeystoreKeyCipher(KEY_ALIAS), System::currentTimeMillis).also { file = it }
 
+    /**
+     * Build 69: the copy of memory and profile that survives an uninstall (see [MemoryRescue]). The files themselves
+     * stay as they were; the store and the profile read and write them through [RescuedMemoryPersistence] and
+     * [RescuedProfileBackend].
+     */
+    private val rescue: MemoryRescue by lazy {
+        MemoryRescue(
+            vault = { runCatching { BlockStoreKeyedVault(app) }.getOrNull() },
+            localMemory = { file().load() },
+            localProfile = { profileBackend().read() },
+            memoryPresent = { File(app.filesDir, MEMORY_FILE).exists() },
+            profilePresent = { File(app.filesDir, PROFILE_FILE).exists() },
+            log = { Log.i(TAG, it) },
+            onMainThread = { Looper.myLooper() == Looper.getMainLooper() },
+        )
+    }
+
+    private var profileBackend: FileProfileBackend? = null
+
+    @Synchronized private fun profileBackend(): FileProfileBackend =
+        profileBackend ?: FileProfileBackend(File(app.filesDir, PROFILE_FILE), KeystoreKeyCipher(KEY_ALIAS)).also { profileBackend = it }
+
     @Synchronized fun store(): MemoryStore =
-        store ?: MemoryStore(file(), System::currentTimeMillis, { UUID.randomUUID().toString() }).also { store = it }
+        store ?: MemoryStore(RescuedMemoryPersistence(file(), File(app.filesDir, MEMORY_FILE), rescue),
+            System::currentTimeMillis, { UUID.randomUUID().toString() }).also { store = it }
 
     @Synchronized fun skills(): PersonalSkillFiles =
         skills ?: PersonalSkillFiles(app.filesDir).also { skills = it }
 
     @Synchronized fun profile(): ProfileStore =
-        profile ?: ProfileStore(FileProfileBackend(File(app.filesDir, "memory/profile.bin"), KeystoreKeyCipher(KEY_ALIAS)), ids = { UUID.randomUUID().toString() }).also { profile = it }
+        profile ?: ProfileStore(RescuedProfileBackend(profileBackend(), File(app.filesDir, PROFILE_FILE), rescue), ids = { UUID.randomUUID().toString() }).also { profile = it }
 
     @Synchronized fun appKnowledge(): AppKnowledgeFiles =
         appKnowledge ?: AppKnowledgeFiles(app.filesDir).also { appKnowledge = it }
@@ -93,6 +118,8 @@ class MemoryRuntime(context: Context) {
 
     /** 「全部清除」:记忆、另存的坏文件、个人技能与草稿都删掉,并重建记忆密钥;对话里的记忆提示也去掉。 */
     @Synchronized fun wipeAll() {
+        // Build 69: the uninstall-proof copy goes first, so a fresh read can never bring the wiped memory back.
+        rescue.clear()
         store().clearAll()
         file().wipe()
         runCatching { KeyStore.getInstance("AndroidKeyStore").apply { load(null) }.deleteEntry(KEY_ALIAS) }
@@ -100,6 +127,8 @@ class MemoryRuntime(context: Context) {
         File(app.filesDir, "knowledge/app-drafts").deleteRecursively()
         stripMemory(null)
         _notes.update { m -> m.mapValues { (_, n) -> n.copy(skillNotes = emptyList()) } }
+        // And again once the files are gone: a mirror queued by clearAll() may have read them before the wipe.
+        rescue.clear()
     }
 
     /** 删掉了这些记忆([ids] 为 null = 全部):结果卡片和对话文件里不再提它们。 */
@@ -116,6 +145,9 @@ class MemoryRuntime(context: Context) {
 
     companion object {
         const val KEY_ALIAS = "mika-memory"
+        private const val TAG = "MikaMemory"
+        private const val MEMORY_FILE = "memory/memory.bin"
+        private const val PROFILE_FILE = "memory/profile.bin"
 
         fun of(context: Context): MemoryRuntime = (context.applicationContext as? Owner)?.memory
             ?: error("the Application (${context.applicationContext.javaClass.name}) must implement MemoryRuntime.Owner to give the memory runtime")
