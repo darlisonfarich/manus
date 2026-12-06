@@ -1,8 +1,8 @@
-# 模型设置（Muse Manus）
+# 模型设置（Manus）
 
 简体中文 | [English](models.en.md)
 
-Muse Manus 仅保留**自定义 OpenAI 兼容（Chat Completions）**模型连接。没有 ChatGPT、xAI、OpenRouter 账号登录，也没有 Anthropic Messages、Gemini GenerateContent 或 OpenAI Responses 适配器与预设。
+Manus 仅保留**自定义 OpenAI 兼容（Chat Completions）**模型连接。没有 ChatGPT、xAI、OpenRouter 账号登录，也没有 Anthropic Messages、Gemini GenerateContent 或 OpenAI Responses 适配器与预设。
 
 在「设置 › 模型」选择「自定义」，输入可信服务端的 Base URL 和模型 ID。按需要输入 API Key；本机或局域网的服务可无 Key。选择「测试并保存」验证工具调用，之后再用于主模型。可分别选择看图和轻量模型；如接口列出的模型不支持 Chat Completions，必须换模型或接入兼容的网关，应用不会静默改用其他协议或地址。
 

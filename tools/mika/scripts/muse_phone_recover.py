@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only MCP reconnection helper for Muse Manus.
+"""Read-only MCP reconnection helper for Manus.
 
 Never submits phone_launch_app, phone_run, phone_tap or any other write.
 The external Muse client must explicitly call this after reconnect and retain
@@ -139,7 +139,7 @@ def recover(client: McpReader, request_id: str, kind: str, commands=None) -> dic
 
 
 def main(argv=None) -> int:
-    p = argparse.ArgumentParser(description="Read-only Muse Manus MCP recovery; never replays commands")
+    p = argparse.ArgumentParser(description="Read-only Manus MCP recovery; never replays commands")
     p.add_argument("--url", required=True, help="Local or tailnet MCP URL ending in /mcp")
     p.add_argument("--request-id", required=True, help="Original stable request_id")
     p.add_argument("--kind", choices=("action", "batch"), required=True)

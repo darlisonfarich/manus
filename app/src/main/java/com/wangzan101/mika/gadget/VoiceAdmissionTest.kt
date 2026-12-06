@@ -71,7 +71,7 @@ object VoiceAdmissionTest {
         }
         val launcher = OkHttpLinkLauncher(
             client = OkHttpClient(),
-            device = { DeviceDescription(nodeId = identity.nodeId, displayName = "${Build.MODEL} (Muse Manus)", version = BuildConfig.VERSION_NAME) },
+            device = { DeviceDescription(nodeId = identity.nodeId, displayName = "${Build.MODEL} (Manus)", version = BuildConfig.VERSION_NAME) },
             clock = clock,
             log = {},
             appId = VoiceWire.APP_ID,

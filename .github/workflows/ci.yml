@@ -115,7 +115,7 @@ jobs:
             app/build/reports/tests/testDebugUnitTest
           retention-days: 7
           if-no-files-found: ignore
-      # Fork Muse Manus: publica o APK debug como artefato após build bem-sucedido.
+      # Fork Manus: publica o APK debug como artefato após build bem-sucedido.
       - name: Upload debug APK
         uses: actions/upload-artifact@v7
         with:

@@ -72,7 +72,7 @@ fun GadgetLinkControls(reload: () -> Unit, onOpenHelperSetup: () -> Unit = {}) {
             GadgetLink.missingPermissions(context).none { ActivityCompat.shouldShowRequestPermissionRationale(activity, it) }
         if (askedForGood) {
             // O sistema não pergunta mais: leva às configurações do app.
-            Toast.makeText(context, "Permita \"Dispositivos próximos\" para o Muse Manus e volte.", Toast.LENGTH_LONG).show()
+            Toast.makeText(context, "Permita \"Dispositivos próximos\" para o Manus e volte.", Toast.LENGTH_LONG).show()
             runCatching {
                 context.startActivity(
                     Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))

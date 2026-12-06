@@ -287,7 +287,7 @@ class VoiceWakeService : Service() {
         val open = PendingIntent.getActivity(this, 41, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
         return Notification.Builder(this, CHANNEL)
-            .setContentTitle("Muse Manus — ativação por voz")
+            .setContentTitle("Manus — ativação por voz")
             .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setOngoing(true)

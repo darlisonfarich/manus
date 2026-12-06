@@ -1,8 +1,8 @@
-# Model configuration — Muse Manus
+# Model configuration — Manus
 
 [简体中文](models.md) | English
 
-Muse Manus supports **Custom OpenAI-compatible (Chat Completions) endpoints only**. There are no account logins for ChatGPT, xAI or OpenRouter, no third-party provider presets, and no Anthropic Messages, Gemini GenerateContent or OpenAI Responses model adapters.
+Manus supports **Custom OpenAI-compatible (Chat Completions) endpoints only**. There are no account logins for ChatGPT, xAI or OpenRouter, no third-party provider presets, and no Anthropic Messages, Gemini GenerateContent or OpenAI Responses model adapters.
 
 In **Settings › Models**, choose Custom, enter a trusted server Base URL and model ID, then an API key if required. Use **Test and save** to verify the model can use tools. Choose a main model, with optional vision and lightweight models. If a listed model supports a different protocol only, choose an OpenAI-compatible model or your own trusted compatibility gateway. The app never silently switches to another adapter or host.
 
