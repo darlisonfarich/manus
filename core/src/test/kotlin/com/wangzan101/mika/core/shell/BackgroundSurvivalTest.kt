@@ -66,7 +66,7 @@ class BackgroundSurvivalTest {
 
     @Test fun hyperOsScreensComeFirstAndTheAppDetailsPageIsTheLastResort() {
         for (setting in listOf(SurvivalSetting.Autostart, SurvivalSetting.BatteryUnrestricted)) {
-            val c = BackgroundSurvival.settingsCandidates(setting, "com.example.app", "Muse Manus")
+            val c = BackgroundSurvival.settingsCandidates(setting, "com.example.app", "Manus")
             assertTrue(c.first().packageName?.startsWith("com.miui.") == true)
             assertEquals(BackgroundSurvival.APP_DETAILS, c.last().action)
         }
@@ -75,9 +75,9 @@ class BackgroundSurvivalTest {
     }
 
     @Test fun theBatteryScreenOfHyperOsCarriesThePackageAndLabel() {
-        val first = BackgroundSurvival.settingsCandidates(SurvivalSetting.BatteryUnrestricted, "com.example.app", "Muse Manus").first()
+        val first = BackgroundSurvival.settingsCandidates(SurvivalSetting.BatteryUnrestricted, "com.example.app", "Manus").first()
         assertEquals("com.example.app", first.extras["package_name"])
-        assertEquals("Muse Manus", first.extras["package_label"])
+        assertEquals("Manus", first.extras["package_label"])
     }
 
     @Test fun theFirstResolvableCandidateWinsAndNoneGivesNull() {

@@ -7,11 +7,11 @@ class GadgetLinkLogTextTest {
     @Test
     fun copiedLogIsAHeaderThenOneKeyValueLineEach() {
         val text = GadgetLink.logText(
-            "Muse Manus 0.1.41 (42, abc1234)",
+            "Manus 0.1.41 (42, abc1234)",
             listOf("helper" to "running", "link event" to "07:20:01 link: phone session ready"),
         )
         assertEquals(
-            "Muse Manus 0.1.41 (42, abc1234)\nhelper: running\nlink event: 07:20:01 link: phone session ready",
+            "Manus 0.1.41 (42, abc1234)\nhelper: running\nlink event: 07:20:01 link: phone session ready",
             text,
         )
     }

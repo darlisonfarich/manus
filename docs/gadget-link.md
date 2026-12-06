@@ -1,4 +1,4 @@
-# Muse Manus — celular como gadget Muse (gadget-link)
+# Manus — celular como gadget Muse (gadget-link)
 
 > Estado: **spike**. Meta: rodar o papel de *gadget* do Muse NO celular, como um
 > comunicador — um daemon que ouve a palavra-chave "oi Muse" e abre a sessão de
@@ -226,7 +226,7 @@ A tela do próprio telefone só entra quando a chamada pede `screen=main` (leitu
 ### A tela principal pela acessibilidade (build 59)
 
 - **Ver**: árvore da acessibilidade da tela 0; imagem pela captura da acessibilidade, sob demanda e no ritmo que o sistema aceita (333 ms no Android 14+), então tela parada nunca fica com frame velho (`MainSurface`). Janela protegida é dita pelo próprio sistema (Android 14+) e recusa a leitura (`surface_protected`), sem guardar imagem dela.
-- **Abrir**: app, link, compartilhamento e páginas do sistema com `startActivity` (o sistema liga o serviço de acessibilidade com `BIND_ALLOW_BACKGROUND_ACTIVITY_STARTS`). No HyperOS, a permissão "exibir janelas pop-up em segundo plano" do Muse Manus precisa estar ligada.
+- **Abrir**: app, link, compartilhamento e páginas do sistema com `startActivity` (o sistema liga o serviço de acessibilidade com `BIND_ALLOW_BACKGROUND_ACTIVITY_STARTS`). No HyperOS, a permissão "exibir janelas pop-up em segundo plano" do Manus precisa estar ligada.
 - **Tocar e gestos**: gestos da acessibilidade na tela 0.
 - **Digitar**: `ACTION_SET_TEXT`; onde ele não chega (campo web, campo sem nó editável), o editor de entrada do próprio serviço (Android 13+, `flagInputMethodEditor`): seleciona tudo e grava o texto no campo focado, sem área de transferência e sem ajudante. Só no campo com foco desta tela, nunca em senha.
 - **Teclas**: VOLTAR, HOME, recentes, notificações, ajustes rápidos, bloquear e print pelas ações globais; ENTER pela ação do teclado no campo focado (`ACTION_IME_ENTER`); apagar, tab, espaço, esc, início/fim e página acima/abaixo pelo editor de entrada (Android 13+).
@@ -234,7 +234,7 @@ A tela do próprio telefone só entra quando a chamada pede `screen=main` (leitu
 
 Diagnóstico: a primeira chamada com `screen=main` de uma sessão grava `link: hands principal display_mode=main (screen=main)`; o agente só deve chegar nela por ordem do dono.
 
-Bancos: o modo principal tirava do caminho o que é do Muse Manus e banco costuma rejeitar (tela virtual visível a outros apps, depuração e opções do desenvolvedor ligadas); com as janelas do agente e o ajudante de volta (build 60), as duas voltam a existir. Um serviço de acessibilidade ativo de app instalado por fora continua visível para quem procura: o app não se disfarça de ferramenta de acessibilidade nem se esconde. Telas de banco com `FLAG_SECURE` não são lidas pelo agente; pagamento e senha continuam pedindo o dono.
+Bancos: o modo principal tirava do caminho o que é do Manus e banco costuma rejeitar (tela virtual visível a outros apps, depuração e opções do desenvolvedor ligadas); com as janelas do agente e o ajudante de volta (build 60), as duas voltam a existir. Um serviço de acessibilidade ativo de app instalado por fora continua visível para quem procura: o app não se disfarça de ferramenta de acessibilidade nem se esconde. Telas de banco com `FLAG_SECURE` não são lidas pelo agente; pagamento e senha continuam pedindo o dono.
 
 ## Link vivo com a tela apagada (build 61)
 

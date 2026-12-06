@@ -33,7 +33,7 @@ object GadgetBackgroundState {
      * queries, and a screen that is not exported answers with an exception, which simply moves on to the next one.
      */
     fun open(context: Context, setting: SurvivalSetting): BackgroundSurvival.SettingsCandidate? {
-        val label = runCatching { context.applicationInfo.loadLabel(context.packageManager).toString() }.getOrDefault("Muse Manus")
+        val label = runCatching { context.applicationInfo.loadLabel(context.packageManager).toString() }.getOrDefault("Manus")
         return BackgroundSurvival.firstResolvable(BackgroundSurvival.settingsCandidates(setting, context.packageName, label)) { c ->
             runCatching { context.startActivity(intentFor(context, c)) }.isSuccess
         }

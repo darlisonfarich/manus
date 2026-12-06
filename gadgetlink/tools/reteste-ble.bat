@@ -1,6 +1,6 @@
 @echo off
 rem ============================================================================
-rem  reteste-ble.bat - reteste BLE do gadget-link (Muse Manus), sem digitar nada.
+rem  reteste-ble.bat - reteste BLE do gadget-link (Manus), sem digitar nada.
 rem  Clique duas vezes. Baixa a versao ATUAL do pc_central.py e do
 rem  link_pairing_v5.json do repositorio, prepara um venv proprio (.venv-reteste),
 rem  roda o autoteste e o --replay, salva o log e mostra o veredito.
@@ -8,7 +8,7 @@ rem  A logica fica em PowerShell, no fim deste arquivo (depois do "exit /b").
 rem  Uso de desenvolvimento: RETESTE_AUTO=1 pula as pausas.
 rem ============================================================================
 setlocal EnableExtensions
-title Reteste BLE - gadget-link (Muse Manus)
+title Reteste BLE - gadget-link (Manus)
 set "RT_SELF=%~f0"
 set "RT_DIR=%~dp0"
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$t=[IO.File]::ReadAllText($env:RT_SELF); $i=$t.LastIndexOf(([string][char]10)+'#PS-START'); Invoke-Expression $t.Substring($i)"
@@ -165,7 +165,7 @@ function Get-Verdict([int]$code, $lines) {
 function Main {
     try { Clear-Host } catch {}
     Say ('=' * 68) 'Cyan'
-    Say '  RETESTE BLE - gadget-link (Muse Manus)' 'Cyan'
+    Say '  RETESTE BLE - gadget-link (Manus)' 'Cyan'
     Say ('=' * 68) 'Cyan'
     Say ('  Data: ' + (Get-Date -Format 'dd/MM/yyyy HH:mm:ss') + '   PC: ' + $env:COMPUTERNAME)
     Say ('  Pasta: ' + $Dir)
