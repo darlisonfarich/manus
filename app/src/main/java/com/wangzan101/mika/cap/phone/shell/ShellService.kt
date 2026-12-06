@@ -42,6 +42,7 @@ import android.view.MotionEvent
 import android.view.Surface
 import com.wangzan101.mika.core.shell.DevtoolsSocket
 import com.wangzan101.mika.core.shell.HelperStateFiles
+import com.wangzan101.mika.core.shell.MediaSessionDump
 import com.wangzan101.mika.core.uistate.AppCopies
 import com.wangzan101.mika.core.uistate.PressKeys
 import java.io.File
@@ -1405,34 +1406,90 @@ class ShellService(
     }.getOrNull()
 
     /**
-     * Build 64: the phone's media sessions, as shell (MEDIA_CONTENT_CONTROL lets it list every app's session, which the app
-     * itself cannot without a notification listener). Read-only; see IMikaShell.mediaSessions for the shape.
+     * Build 64: the phone's media sessions, as shell (the app itself cannot list other apps' sessions without a
+     * notification listener). Read-only; see IMikaShell.mediaSessions for the shape.
+     *
+     * Build 71: on this phone the shell does NOT hold MEDIA_CONTENT_CONTROL, so getActiveSessions(null) throws
+     * SecurityException ("Missing permission to control media") — the Binder route never answered here, and the
+     * swallowed exception read as "no helper" in phone.status / phone.now_playing with the helper up. When the
+     * Binder route throws, fall back to `dumpsys media_session`, which the shell can read, parsed by
+     * [MediaSessionDump] into the same Bundle. A dump without the sessions marker is a failure (null), never
+     * evidence of nothing playing; a valid empty dump is an empty Bundle. Logs carry codes only — no title,
+     * artist or package.
      */
     private fun mediaControllers(): List<MediaController> =
         context.getSystemService(MediaSessionManager::class.java).getActiveSessions(null)
 
     override fun mediaSessions(): Bundle? = try {
         val sessions = mediaControllers()
-        Bundle().apply {
-            putStringArray("packages", sessions.map { it.packageName }.toTypedArray())
-            putIntArray("states", sessions.map { it.playbackState?.state ?: 0 }.toIntArray())
-            putLongArray("actions", sessions.map { it.playbackState?.actions ?: 0L }.toLongArray())
-            putStringArray("titles", sessions.map { it.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) }.toTypedArray())
-            putStringArray("artists", sessions.map { m ->
+        mediaSessionsBundle(
+            packages = sessions.map { it.packageName },
+            states = sessions.map { it.playbackState?.state ?: 0 },
+            actions = sessions.map { it.playbackState?.actions ?: 0L },
+            titles = sessions.map { it.metadata?.getString(MediaMetadata.METADATA_KEY_TITLE) },
+            artists = sessions.map { m ->
                 m.metadata?.let { it.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: it.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) }
-            }.toTypedArray())
-            putStringArray("errors", sessions.map { it.playbackState?.errorMessage?.toString() }.toTypedArray())
-            // Build 70 (phone.now_playing): position/duration and when the position was last true, so the app can
-            // extrapolate a playing session without another call. Parallel arrays like the rest; an older helper
-            // simply does not send them and the app reads position/duration as unknown. -1/0 = unknown.
-            putLongArray("positions", sessions.map { it.playbackState?.position ?: -1L }.toLongArray())
-            putLongArray("durations", sessions.map { it.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: -1L }.toLongArray())
-            putLongArray("positionUpdatedAts", sessions.map { it.playbackState?.lastPositionUpdateTime ?: 0L }.toLongArray())
-            putFloatArray("speeds", sessions.map { it.playbackState?.playbackSpeed ?: 0f }.toFloatArray())
-        }
+            },
+            errors = sessions.map { it.playbackState?.errorMessage?.toString() },
+            positions = sessions.map { it.playbackState?.position ?: -1L },
+            durations = sessions.map { it.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: -1L },
+            positionUpdatedAts = sessions.map { it.playbackState?.lastPositionUpdateTime ?: 0L },
+            speeds = sessions.map { it.playbackState?.playbackSpeed ?: 0f },
+        )
     } catch (t: Throwable) {
-        Log.e(TAG, "mediaSessions failed", t)
-        null
+        Log.w(TAG, "mediaSessions binder failed: ${t.javaClass.simpleName}; trying dumpsys")
+        mediaSessionsFromDump()
+    }
+
+    /** Build 71 fallback: the same sessions from `dumpsys media_session`; null when the dump cannot be read. */
+    private fun mediaSessionsFromDump(): Bundle? {
+        val (code, dump) = sh("dumpsys", "media_session")
+        val entries = if (code == 0) MediaSessionDump.parse(dump) else null
+        if (entries == null) {
+            Log.w(TAG, "mediaSessions dump failed")
+            return null
+        }
+        return mediaSessionsBundle(
+            packages = entries.map { it.packageName },
+            states = entries.map { it.state },
+            actions = entries.map { it.actions },
+            titles = entries.map { it.title },
+            artists = entries.map { it.artist },
+            errors = entries.map { it.error },
+            positions = entries.map { it.positionMs },
+            durations = entries.map { it.durationMs },
+            positionUpdatedAts = entries.map { it.updatedAtMs },
+            speeds = entries.map { it.speed },
+        )
+    }
+
+    /**
+     * The parallel arrays of IMikaShell.mediaSessions. Build 70 (phone.now_playing) added position/duration and
+     * when the position was last true, so the app can extrapolate a playing session without another call; an
+     * older helper simply does not send them and the app reads position/duration as unknown. -1/0 = unknown.
+     */
+    private fun mediaSessionsBundle(
+        packages: List<String>,
+        states: List<Int>,
+        actions: List<Long>,
+        titles: List<String?>,
+        artists: List<String?>,
+        errors: List<String?>,
+        positions: List<Long>,
+        durations: List<Long>,
+        positionUpdatedAts: List<Long>,
+        speeds: List<Float>,
+    ): Bundle = Bundle().apply {
+        putStringArray("packages", packages.toTypedArray())
+        putIntArray("states", states.toIntArray())
+        putLongArray("actions", actions.toLongArray())
+        putStringArray("titles", titles.toTypedArray())
+        putStringArray("artists", artists.toTypedArray())
+        putStringArray("errors", errors.toTypedArray())
+        putLongArray("positions", positions.toLongArray())
+        putLongArray("durations", durations.toLongArray())
+        putLongArray("positionUpdatedAts", positionUpdatedAts.toLongArray())
+        putFloatArray("speeds", speeds.toFloatArray())
     }
 
     override fun mediaPlayFromSearch(packageName: String, query: String): Int = try {
