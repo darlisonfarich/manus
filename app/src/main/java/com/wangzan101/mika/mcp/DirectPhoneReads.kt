@@ -66,6 +66,21 @@ internal class DirectPhoneReads(
     suspend fun checkActionSurface() { guarded { _, _ -> buildJsonObject {} } }
 
     /**
+     * Build 70 (phone.now_playing fallback): extract a small answer from ONE checked peek, on the phone.
+     * Same gates as [tree] (window protection, protected/password/black frame, app blocked, in use by the
+     * owner, changed during read) but a single peek and no snapshot leaves: only [extract]'s result does.
+     * The double-peek stability proof of [guarded] is for handing out a tree/screenshot that later steps
+     * act on; a now-playing title is read-only and stale-tolerant, so one peek is the light contract.
+     */
+    suspend fun <T> peekOnce(extract: (ScreenSnapshot) -> T): T = try {
+        val (snapshot, protection) = checkedPeek()
+        requireReadable(snapshot, protection)
+        extract(snapshot)
+    } catch (e: AppAccessDenied) {
+        throw CommandException(ErrorCode.LOCAL_GATE_DENIED, e.code)
+    }
+
+    /**
      * A passive read of a window that exists but cannot be read is not an answer: the window manager shows an app
      * there, accessibility gives no content. Reported as unstable first, so the executor's bounded retry can give a
      * window that is only still opening time to settle; the caller turns the leftover into a specific error. Actions
