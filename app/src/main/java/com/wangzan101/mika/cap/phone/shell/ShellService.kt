@@ -600,28 +600,59 @@ class ShellService(
         if (userId == myUser) return if (cold) restartApp(displayId, packageName) else startApp(displayId, packageName)
         if (!ownDisplay(displayId)) return START_ERROR
         startNote = null
-        val usable = try {
-            users()?.let { AppCopies.usable(myUser, it) }
+        var list = try {
+            users()
         } catch (t: Throwable) {
             Log.e(TAG, "cannot read users", t)
             startNote = "$packageName user $userId: cannot read users: ${brief(t)}"
-            null
+            return START_ERROR
         } ?: run {
-            if (startNote == null) startNote = "$packageName user $userId: users list unreadable"
+            startNote = "$packageName user $userId: users list unreadable"
             return START_ERROR
         }
+        // Build 68 (owner, 06/12): a dual-apps user the system stopped (Xiaomi stops 999 when idle) is started first,
+        // never a private, paused or unlinked one (see [AppCopies.startable]).
+        var started = ""
+        if (userId !in AppCopies.usable(myUser, list) && userId in AppCopies.startable(myUser, list)) {
+            started = startUser(userId)
+            list = runCatching { users() }.getOrNull() ?: list
+        }
+        val usable = AppCopies.usable(myUser, list)
         if (userId !in usable) {
             Log.w(TAG, "refused to start $packageName in user $userId")
-            startNote = "$packageName user $userId: user not usable for copies (usable=${usable.joinToString(",")})"
+            startNote = "$packageName user $userId: user not usable for copies (verdict=${AppCopies.reason(myUser, list, userId)}$started, " +
+                "usable=${usable.joinToString(",").ifEmpty { "none" }})"
             return START_USER_NOT_ALLOWED
         }
-        return if (cold) restart(displayId, packageName, userId) else start(displayId, packageName, userId)
+        val code = if (cold) restart(displayId, packageName, userId) else start(displayId, packageName, userId)
+        // The opening writes its own note; the user's start goes after it, in the same line.
+        if (started.isNotEmpty()) startNote = (startNote ?: "$packageName user $userId") + ";$started"
+        return code
     }
 
+    /**
+     * Build 68 (owner, 06/12): starts the stopped copy user [userId] and waits up to [USER_START_MS] for it to run unlocked.
+     * Returns a short note for the start note (" started_user=ok in 1200ms", " started_user=failed exit=1 ...").
+     */
+    private fun startUser(userId: Int): String {
+        val t0 = SystemClock.uptimeMillis()
+        // Without -w: the command returns at once and the poll below waits, so the opening stays inside its 18 s answer.
+        val (exit, out) = sh("am", "start-user", "$userId")
+        val deadline = t0 + USER_START_MS
+        do {
+            val u = runCatching { users() }.getOrNull()?.firstOrNull { it.id == userId }
+            if (u != null && u.running && u.unlocked) return " started_user=ok in ${SystemClock.uptimeMillis() - t0}ms"
+            SystemClock.sleep(USER_START_POLL_MS)
+        } while (SystemClock.uptimeMillis() < deadline)
+        Log.w(TAG, "user $userId did not start: exit=$exit $out")
+        return " started_user=failed exit=$exit out=${ExceptionLine.clean(out.trim().take(120))}"
+    }
+
+    // Build 68 (owner, 06/12): a stopped copy user is listed too: opening an app in it starts it (see [startAppInUser]).
     override fun appCopyUsers(): Bundle? = try {
         users()?.let { users ->
             Bundle().apply {
-                putIntArray(KEY_COPY_USERS, AppCopies.usable(myUser, users).toIntArray())
+                putIntArray(KEY_COPY_USERS, (AppCopies.usable(myUser, users) + AppCopies.startable(myUser, users)).distinct().toIntArray())
                 putString(KEY_COPY_SUMMARY, AppCopies.summary(myUser, users))
             }
         }
@@ -2116,6 +2147,9 @@ class ShellService(
         /** Build 68: how long a started copy has to show a task on the agent's screen, and how often that is looked at. */
         const val COPY_ARRIVE_MS = 2_000L
         const val COPY_POLL_MS = 100L
+        /** Build 68: how long a stopped copy user has to run unlocked once started, and how often that is looked at. */
+        const val USER_START_MS = 6_000L
+        const val USER_START_POLL_MS = 200L
         const val START_NOT_FOUND = 2
         const val START_ERROR = 3
         /** 冷启动被改成了普通启动:App 在 Mika 的屏以外还有任务。 */
@@ -2146,6 +2180,12 @@ class ShellService(
          * visible task gets.
          */
         const val START_USED_ON_MAIN = 12
+        /**
+         * Build 68 (diagnosis of 06/12): another copy was asked of the app's own route (InAppShell), which can never open
+         * another user. Not "the copy does not exist": the screen is not the helper's yet (or there is no helper). The
+         * opening moves to the helper's screen and tries once more; otherwise it fails as copy_needs_helper.
+         */
+        const val START_COPY_NEEDS_HELPER = 13
         /** The system's "open with which" screens (AOSP's resolver in the framework, Android 14's IntentResolver, HyperOS's dual apps). */
         private val CHOOSER_PACKAGES = setOf("android", "com.android.intentresolver", "com.miui.securitycore")
         /** PlaybackState states that mean the session is playing or about to (playing, seeking, buffering, connecting, skipping). */

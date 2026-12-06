@@ -1,18 +1,20 @@
 package com.wangzan101.mika.mcp
 
 /**
- * Build 68 (pre-mortem of 05/12, item 1): which copy of an app an opening in the agent's window uses. Decided here, in
- * code, and never left to the Muse remembering a parameter: with the owner's switch "o agente usa só a cópia" on, an app
- * that has another copy (dual apps, work profile) is opened in that copy, and the owner's own copy is never opened in the
- * agent's window (it opens only on the owner's screen, with target main). That keeps the build 68 rule "close the app's
- * background task before opening" away from the owner's own app.
+ * Build 68 (pre-mortem of 05/12, item 1; per-app choice of 06/12): which copy of an app an opening in the agent's window
+ * uses. Decided here, in code, and never left to the Muse remembering a parameter: the owner chooses per app
+ * ([AgentAppVersion]). An app set to [AgentAppVersion.Copy] that has another copy (dual apps, work profile) is opened in
+ * that copy, and the owner's own copy is never opened in the agent's window (it opens only on the owner's screen, with
+ * target main). That keeps the build 68 rule "close the app's background task before opening" away from the owner's own
+ * app. An app set to [AgentAppVersion.Normal] (the default for every app but WhatsApp) opens the owner's own version:
+ * asking for its copy is refused with [NORMAL_CHOSEN], so the Muse is told which version to use.
  *
  * [copies] are the users of this package's listed copies, or null when they cannot be read now (no helper: the app alone
- * cannot see other users; or the helper could not list users or packages). With the switch on, null fails closed (review
- * A item 1, review B item 8) when the helper answers or the package was seen with a copy before: unknown is never "no
- * copy", since opening the owner's copy would also close its background task. Without the helper, an app never seen with
- * a copy opens as before. [known] are the packages seen with a copy before (kept across restarts), so a copy
- * that is listed no more (its user stopped) reads as [UNAVAILABLE] and not as "this app has no copy".
+ * cannot see other users; or the helper could not list users or packages). For an app on its copy, null fails closed
+ * (review A item 1, review B item 8) when the helper answers or the package was seen with a copy before: unknown is never
+ * "no copy", since opening the owner's copy would also close its background task. Without the helper, an app never seen
+ * with a copy opens as before. [known] are the packages seen with a copy before (kept across restarts), so a copy that is
+ * listed no more (its user stopped) reads as [UNAVAILABLE] and not as "this app has no copy".
  */
 internal object DirectPhoneCopyRouting {
     sealed class Route {
@@ -27,23 +29,32 @@ internal object DirectPhoneCopyRouting {
     const val CHOICE_REQUIRED = "copy_choice_required"
     const val MAIN_RESERVED = "main_copy_reserved"
     const val UNREADABLE = "copy_list_unreadable"
+    const val NORMAL_CHOSEN = "normal_version_chosen"
 
     fun route(
-        copyOnly: Boolean, pkg: String, user: Int?, ownUser: Int, copies: List<Int>?, known: Set<String>, helperUp: Boolean = false,
-    ): Route {
+        version: AgentAppVersion, pkg: String, user: Int?, ownUser: Int, copies: List<Int>?, known: Set<String>, helperUp: Boolean = false,
+    ): Route = if (version == AgentAppVersion.Normal) normal(user, ownUser, copies, helperUp) else copy(pkg, user, ownUser, copies, known, helperUp)
+
+    /** The owner's own version: the app's own copy opens; another copy is refused, saying which one to use. */
+    private fun normal(user: Int?, ownUser: Int, copies: List<Int>?, helperUp: Boolean): Route = when {
+        user == null || user == ownUser -> Route.Open(null)
+        copies == null -> Route.Refuse(if (helperUp) UNREADABLE else NEEDS_HELPER)
+        user in copies -> Route.Refuse(NORMAL_CHOSEN)
+        else -> Route.Refuse(NOT_FOUND)
+    }
+
+    private fun copy(pkg: String, user: Int?, ownUser: Int, copies: List<Int>?, known: Set<String>, helperUp: Boolean): Route {
         if (copies == null) return when {
-            user == ownUser && !copyOnly -> Route.Open(null)
             user != null -> Route.Refuse(if (helperUp) UNREADABLE else NEEDS_HELPER)
             // The helper answers but the list failed: unknown, refused. No helper: only a package seen with a copy before is
-            // refused; another app (the calculator) opens as it would without the switch, on the app's own screen.
-            copyOnly && helperUp -> Route.Refuse(UNREADABLE)
-            copyOnly && pkg in known -> Route.Refuse(NEEDS_HELPER)
+            // refused; another app opens as it would with no copy, on the app's own screen.
+            helperUp -> Route.Refuse(UNREADABLE)
+            pkg in known -> Route.Refuse(NEEDS_HELPER)
             else -> Route.Open(null)
         }
         // Review A, item 9: the owner's own copy is reserved only for an app that has another copy (the calculator is not).
-        if (user == ownUser) return if (copyOnly && copies.isNotEmpty()) Route.Refuse(MAIN_RESERVED) else Route.Open(null)
+        if (user == ownUser) return if (copies.isNotEmpty()) Route.Refuse(MAIN_RESERVED) else Route.Open(null)
         if (user != null) return if (user in copies) Route.Open(user) else Route.Refuse(NOT_FOUND)
-        if (!copyOnly) return Route.Open(null)
         return when {
             copies.size == 1 -> Route.Open(copies.single())
             copies.size > 1 -> Route.Refuse(CHOICE_REQUIRED)
@@ -51,4 +62,7 @@ internal object DirectPhoneCopyRouting {
             else -> Route.Open(null)
         }
     }
+
+    /** The user to name in a refusal, so the Muse is told which version to open: the copy for [MAIN_RESERVED], none otherwise. */
+    fun hintUser(code: String, copies: List<Int>?): Int? = if (code == MAIN_RESERVED) copies?.singleOrNull() else null
 }
