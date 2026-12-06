@@ -18,6 +18,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 
 /** Only direct-screen tools. Task submission, credential entry and issuing approvals are separate local capabilities. */
 internal object GadgetPhoneActions {
@@ -54,13 +55,21 @@ internal object GadgetPhoneActions {
         "verification) the call fails with app_needs_user and that screen is kept in your window: ask the owner whether to " +
         "open it on their screen, and if yes call this again with target main (it hands that very screen over). If the call " +
         "fails with app_left_agent_window, the app moved itself to the owner's screen: stop acting on it and tell the owner. " +
-        "If phone.list_apps lists another copy of the app (an entry with user, e.g. a dual-apps clone), user opens that copy " +
-        "instead: it has its own task and account, so it opens in your window even while the owner uses the main one " +
+        "An app installed twice (dual apps, work profile: the phone shows both as the same name, told apart by a badge) " +
+        "has two phone.list_apps entries with user and profile (normal, user 0; copy, e.g. user 999), and agentUses true " +
+        "on the one the owner set you to use: open that one (user from that entry; leave user out for the normal one). The " +
+        "other is refused (main_copy_reserved / normal_version_chosen, saying which to use). A copy has its own task and " +
+        "account, so it opens in your window even while the owner uses the normal one " +
         "(app_in_use_by_user is about the copy you asked for). Never type " +
         "the owner's passwords. The local app, stop and write authorization applies to both."
+    /** Build 68 (owner, 06/12): the list tells the two versions of an app apart. */
+    private val listAppsDescription = "List installed application package names and labels. An app installed twice (dual " +
+        "apps, work profile) is listed once per version, each with user, profile (normal or copy), a label saying which " +
+        "(e.g. \"WhatsApp (normal, u0)\", \"WhatsApp (cópia, u999)\") and agentUses: true on the version the owner set you " +
+        "to use. An entry without user is an app installed once."
     /** Build 68: the link reaches the copy in another user (dual apps, work profile) the host already opens for its own tasks. */
     private val userParam = ParamSpec(ParamType.INTEGER,
-        "Only to open another copy of the app (a dual-apps clone or work-profile copy): the user value of that copy's phone.list_apps entry. Leave out for the main app.")
+        "Only to open the copy of an app installed twice (dual apps, work profile): the user of that copy's phone.list_apps entry (the one with agentUses true). Leave out for the normal version.")
     private val stayParam = ParamSpec(ParamType.BOOLEAN,
         "With target main: keep the app in front of the owner when you finish (they want to use it); default false.")
 
@@ -123,6 +132,7 @@ internal object GadgetPhoneActions {
             val media = stub.name == "phone.media"
             val description = when (stub.name) {
                 "phone.open_app" -> openAppDescription
+                "phone.list_apps" -> listAppsDescription
                 "phone.status" -> statusDescription
                 "phone.media" -> mediaDescription
                 else -> stub.description.removePrefix(CommandSpec.STUB_PREFIX)
@@ -281,6 +291,9 @@ internal object GadgetPhoneActions {
             // The wait ended on a resource that never freed (task_running, host_busy, slot_budget_exhausted): still a
             // timeout, but one that says what held it. Nothing was executed, so the detail is safe to name.
             reason == "wait_timeout" -> CommandResult.Err(ErrorCode.TIMEOUT, cause?.takeIf { SAFE_CODE.matches(it) })
+            // Build 68: a copy (or the agent's window) is missing something the phone can get back by itself or with the
+            // helper (the helper, the list of copies, the copy's user): nothing ran, so unavailable, explained, and never cached.
+            reason in MISSING_SOMETHING -> CommandResult.Err(ErrorCode.UNAVAILABLE, explained(reason!!))
             // No app-only route for this key and no helper running.
             reason == "helper_required" -> CommandResult.Err(ErrorCode.UNAVAILABLE, "helper_required")
             // An opening that did not reach the virtual screen (cold start: no display, no owner, cold service). The
@@ -290,6 +303,8 @@ internal object GadgetPhoneActions {
             // The host names why it is unavailable (accessibility_off, gadget_link_down, ...) when it knows.
             reason in setOf("phone_unavailable", "launch_in_flight", "cancelled", "intent_queue_full", "session_not_found") ->
                 CommandResult.Err(ErrorCode.UNAVAILABLE, cause?.takeIf { SAFE_CODE.matches(it) })
+            // Build 68 (owner, 06/12): the owner set which version of this app the agent uses; say which one to open.
+            reason in VERSION_REFUSALS -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR, versionDetail(reason!!, (raw["useUser"] as? JsonPrimitive)?.intOrNull))
             // Never mute: an internal code without a mapping (invalid_commands, request_id_required, ...) still
             // reaches the caller as the detail, as long as it is a plain fixed code and not screen content.
             else -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR, reason?.takeIf { SAFE_CODE.matches(it) }?.let(::explained))
@@ -304,6 +319,20 @@ internal object GadgetPhoneActions {
      */
     internal fun explained(code: String): String = EXPLANATIONS[code]?.let { "$code: $it" } ?: code
 
+    /**
+     * Build 68 (coordinator, 06/12): codes that mean "something is missing right now", not "it went wrong": they leave as
+     * unavailable (with their explanation) instead of executor_error.
+     */
+    internal val VERSION_REFUSALS = setOf("main_copy_reserved", "normal_version_chosen")
+
+    /** A version refusal, naming the copy's user when the host knows it (one copy): "...; use user 999". */
+    internal fun versionDetail(code: String, useUser: Int?): String =
+        explained(code) + if (code == "main_copy_reserved" && useUser != null && useUser in 0..USER_MAX) "; use user $useUser" else ""
+
+    private const val USER_MAX = 100_000
+
+    internal val MISSING_SOMETHING = setOf("copy_needs_helper", "copy_list_unreadable", "copy_unavailable", "app_closed_helper_lost")
+
     /** Fixed, ASCII, short: detail is cut at 200 characters by the dispatcher. */
     internal val EXPLANATIONS: Map<String, String> = mapOf(
         "app_not_found" to "the phone found no screen to open for this app in that copy (user); check phone.list_apps",
@@ -315,7 +344,9 @@ internal object GadgetPhoneActions {
         "copy_needs_helper" to "opening another copy of an app needs the Mika helper running",
         "copy_unavailable" to "that copy is listed no more (its user stopped); ask the owner",
         "copy_choice_required" to "the app has more than one copy; pass user from phone.list_apps",
-        "main_copy_reserved" to "the owner's own copy is kept for the owner; open the other copy (user from phone.list_apps)",
+        "app_closed_helper_lost" to "the Mika helper restarted and the app in your window closed with it; open the app again",
+        "main_copy_reserved" to "the owner set this app to its copy for you; the owner's normal version is kept for the owner; open the copy (user from phone.list_apps)",
+        "normal_version_chosen" to "the owner set this app to its normal version (user 0) for you; open it without user",
     )
 
     private const val SESSION_PENDING = "phone_session_pending"

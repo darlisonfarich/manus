@@ -178,7 +178,8 @@ class GadgetPhoneActionsTest {
         fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
         for (code in GadgetPhoneActions.EXPLANATIONS.keys) {
             val e = err("""{"ok":false,"error":"$code","executed":false,"message":"Private Label 42"}""")
-            assertEquals(code, ErrorCode.EXECUTOR_ERROR, e.code)
+            val expected = if (code in GadgetPhoneActions.MISSING_SOMETHING) ErrorCode.UNAVAILABLE else ErrorCode.EXECUTOR_ERROR
+            assertEquals(code, expected, e.code)
             val detail = e.detail!!
             assertTrue(detail, detail.startsWith("$code: "))
             assertTrue(detail, detail.length <= 200)
@@ -186,6 +187,10 @@ class GadgetPhoneActionsTest {
             // The explanation is fixed text: the host's hint never rides along.
             assertFalse(detail, "Private" in detail)
         }
+        // "Something is missing" is unavailable, not an execution error (coordinator, 06/12).
+        for (code in listOf("copy_needs_helper", "copy_list_unreadable", "copy_unavailable", "app_closed_helper_lost"))
+            assertEquals(code, ErrorCode.UNAVAILABLE, err("""{"ok":false,"error":"$code","executed":false}""").code)
+        assertEquals(ErrorCode.EXECUTOR_ERROR, err("""{"ok":false,"error":"copy_not_opened","executed":false}""").code)
         // A code without an explanation still leaves bare, and free text still leaves nothing.
         assertEquals("invalid_commands", err("""{"ok":false,"error":"invalid_commands","executed":false}""").detail)
         assertNull(err("""{"ok":false,"error":"Some Private Text","executed":false}""").detail)
@@ -194,6 +199,19 @@ class GadgetPhoneActionsTest {
         val line = GadgetPhoneActions.failureLine("phone.open_app", e, json("""{"ok":false,"error":"copy_not_opened"}"""))
         assertTrue(line, " detail=copy_not_opened " in "$line ")
         assertFalse(line, "window" in line)
+    }
+
+    @Test fun aVersionRefusalTellsTheMuseWhichVersionToOpen() {
+        // Build 68 (owner, 06/12): the owner chooses per app which version the agent uses.
+        fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
+        val copy = err("""{"ok":false,"error":"main_copy_reserved","executed":false,"useUser":999}""")
+        assertEquals(ErrorCode.EXECUTOR_ERROR, copy.code)
+        assertTrue(copy.detail!!, copy.detail!!.endsWith("; use user 999"))
+        assertTrue(copy.detail!!, copy.detail!!.length <= 200)
+        val normal = err("""{"ok":false,"error":"normal_version_chosen","executed":false,"useUser":999}""")
+        assertTrue(normal.detail!!, normal.detail!!.startsWith("normal_version_chosen: ") && "without user" in normal.detail!! && "999" !in normal.detail!!)
+        // A user that is not a plain number is never written out.
+        assertFalse(err("""{"ok":false,"error":"main_copy_reserved","executed":false,"useUser":"x"}""").detail!!.contains("use user"))
     }
 
     @Test fun screenActionsDeclareTheScreenArgument() {

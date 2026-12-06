@@ -726,7 +726,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                             val before = refusal(s)
                             if (before != null) GerIntentAttempt.Done(refused(before))
                             else {
-                                val observed = s.tools.executeRead(Part.ToolCall(UUID.randomUUID().toString(), name, "{}")).content
+                                val read = s.tools.executeRead(Part.ToolCall(UUID.randomUUID().toString(), name, "{}")).content
+                                // Build 68 (owner, 06/12): over the link, both versions of an app say which is which and
+                                // which one the owner set the agent to use.
+                                val observed = if (name == "phone_list_apps" && s.link != null)
+                                    runCatching { LinkAppList.annotate(read, android.os.Process.myUid() / 100_000) { GadgetPhoneAccess.agentVersion(context, it) } }.getOrDefault(read)
+                                else read
                                 // Review B, item 8: copies the list showed are remembered, so a copy listed no more reads as unavailable.
                                 if (name == "phone_list_apps" && s.link != null)
                                     s.androidScreen()?.copiedSoFar?.takeIf { it.isNotEmpty() }?.let { GadgetPhoneAccess.rememberCopyPackages(context, it.toList()) }
@@ -743,11 +748,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                         else -> {
                             // Build 68: which copy of the app this opening uses, before anything checks "in use" on it.
                             val (routed, copyRefusal) = routeCopy(s, name, args)
-                            if (copyRefusal != null || routed == null) return@attempt GerIntentAttempt.Done(fail(copyRefusal ?: "copy_not_found"))
+                            if (copyRefusal != null || routed == null) return@attempt GerIntentAttempt.Done(copyRefusal ?: fail("copy_not_found"))
                             val reason = launchBlocker(s, name, routed)
                             if (reason != null) GerIntentAttempt.Blocked(reason)
                             else if (busy()) GerIntentAttempt.Blocked("task_running")
-                            else action(s, name, routed, routed = true).also { noteStart(s, name, routed) }
+                            else action(s, name, routed, routed = true).also { noteStart(s, name, routed, it) }
                         }
                     }
                 } catch (e: CancellationException) { throw e }
@@ -890,27 +895,35 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * [DirectPhoneCopyRouting] (the owner's switch "o agente usa só a cópia"), never left to the Muse remembering `user`.
      * Returns the arguments to run with, or a refusal code. Only the link's openings in the agent's window are routed.
      */
-    private suspend fun routeCopy(s: Session, name: String, args: JsonObject): Pair<JsonObject?, String?> {
+    private suspend fun routeCopy(s: Session, name: String, args: JsonObject): Pair<JsonObject?, JsonObject?> {
         if (name != "phone_launch_app" || s.link == null || s.main) return args to null
         if (DirectPhoneMainLaunch.target(args) != DirectPhoneMainLaunch.Target.Virtual) return args to null
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return args to null
         val user = (args["user"] as? JsonPrimitive)?.intOrNull
-        val copyOnly = GadgetPhoneAccess.agentUsesCopy(context)
-        if (!copyOnly && user == null) return args to null
+        val ownUser = android.os.Process.myUid() / 100_000
+        // Build 68 (owner, 06/12): the owner chooses per app which version the agent uses.
+        val version = GadgetPhoneAccess.agentVersion(context, pkg)
+        if (version == AgentAppVersion.Normal && (user == null || user == ownUser)) return JsonObject(args - "user") to null
         // Without the helper the app cannot see other users: unknown, not "no copy". A reading that fails is unknown too
         // (review A, item 1): never an empty list.
         val helperUp = s.shell.helperUp()
         val copies = if (!helperUp) null
             else runCatching { readCopies(s) }.getOrNull()?.filter { it.packageName == pkg }?.map { it.userId }
         if (!copies.isNullOrEmpty()) GadgetPhoneAccess.rememberCopyPackages(context, listOf(pkg))
-        val route = DirectPhoneCopyRouting.route(copyOnly, pkg, user, android.os.Process.myUid() / 100_000, copies,
-            GadgetPhoneAccess.knownCopyPackages(context), helperUp)
+        val route = DirectPhoneCopyRouting.route(version, pkg, user, ownUser, copies, GadgetPhoneAccess.knownCopyPackages(context), helperUp)
         if (route is DirectPhoneCopyRouting.Route.Refuse) {
-            runCatching { GadgetLink.log("link: open_app $pkg copy_refused=${route.code} copy_only=$copyOnly") }
-            return null to route.code
+            val hint = DirectPhoneCopyRouting.hintUser(route.code, copies)
+            runCatching {
+                GadgetLink.log("link: open_app $pkg@u${user ?: ownUser} copy_refused=${route.code} version=${version.key} " +
+                    "copies=${copies?.joinToString(",")?.ifEmpty { "none" } ?: "unknown"} helper=${if (helperUp) "up" else "down"}")
+            }
+            return null to buildJsonObject {
+                put("ok", false); put("error", route.code); put("executed", false)
+                if (hint != null) put("useUser", hint)
+            }
         }
         val chosen = (route as DirectPhoneCopyRouting.Route.Open).user
-        if (chosen != user) runCatching { GadgetLink.log("link: open_app $pkg routed_to_user=${chosen ?: "own"} copy_only=$copyOnly") }
+        if (chosen != user) runCatching { GadgetLink.log("link: open_app $pkg routed_to=$pkg@u${chosen ?: ownUser} version=${version.key}") }
         return (if (chosen == null) JsonObject(args - "user") else JsonObject(args + ("user" to JsonPrimitive(chosen)))) to null
     }
 
@@ -931,12 +944,25 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * Build 68 (review A, item 5): what the helper did for this opening (background tasks closed or moved on the owner's
      * screen, which way a copy opened), in the link's log, where the owner can read it without a computer.
      */
-    private fun noteStart(s: Session, name: String, args: JsonObject) {
+    private fun noteStart(s: Session, name: String, args: JsonObject, outcome: GerIntentAttempt<JsonObject>? = null) {
         if (name != "phone_launch_app" || s.main || s.link == null) return
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull ?: return
-        val note = runCatching { s.shell.lastStartNote() }.getOrNull()?.takeIf { it.startsWith("$pkg ") } ?: return
+        val note = runCatching { s.shell.lastStartNote() }.getOrNull()?.takeIf { it.startsWith("$pkg ") }
         // Build 68 (diagnosis of 06/12): the note now carries every stage and exception of a copy's opening, so it is longer.
-        runCatching { GadgetLink.log("link: open_app helper: ${note.take(NOTE_LOG_MAX)}") }
+        if (note != null) runCatching { GadgetLink.log("link: open_app helper: ${note.take(NOTE_LOG_MAX)}") }
+        // Build 68 (owner, 06/12): every opening in one line, with which version (package@user), on which screen, how that
+        // screen was made, who answers on it and how it ended. Fixed words only: never screen content.
+        runCatching {
+            val user = (args["user"] as? JsonPrimitive)?.intOrNull ?: (android.os.Process.myUid() / 100_000)
+            val display = s.display.current?.displayId
+            val result = (outcome as? GerIntentAttempt.Done<*>)?.result as? JsonObject
+            val ok = result?.get("ok") == JsonPrimitive(true)
+            val error = (result?.get("error") as? JsonPrimitive)?.contentOrNull?.takeIf { Regex("[a-z_]{1,40}").matches(it) }
+            GadgetLink.log("link: open_app done $pkg@u$user display=${display ?: "none"} " +
+                "mode=${display?.let { s.shell.displayMode(it) } ?: "unknown"} " +
+                "shell=${display?.let { if (s.shell.ownerOf(it) == ShellOwner.Helper) "helper" else "in_app" } ?: "unknown"} " +
+                "ok=${if (result == null) "unknown" else ok}" + (error?.let { " error=$it" } ?: ""))
+        }
     }
 
     /**
@@ -1509,7 +1535,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // Build 68: a batch step opening an app reaches here without the single call's routing; a single call was routed
         // already and is not read twice (review A, item 8).
         val (routedArgs, copyRefusal) = if (routed) rawArgs to null else routeCopy(s, external, rawArgs)
-        if (copyRefusal != null || routedArgs == null) return GerIntentAttempt.Done(fail(copyRefusal ?: "copy_not_found"))
+        if (copyRefusal != null || routedArgs == null) return GerIntentAttempt.Done(copyRefusal ?: fail("copy_not_found"))
         val args = routedArgs
         // A batch step of volume or media (build 61): the phone's, like the single call, never a key on a screen.
         if (external in AUDIO_TOOLS) {
@@ -1570,7 +1596,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 // A package nothing can open (a wrong name) is refused before any window moves or is made.
                 if ("user" !in args && runCatching { context.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull() == null)
                     return GerIntentAttempt.Done(fail("app_not_found"))
-                (s.display as? AgentWindows<*>)?.prepareOpen(pkg)
+                (s.display as? AgentWindows<*>)?.prepareOpen(pkg, (args["user"] as? JsonPrimitive)?.intOrNull ?: (android.os.Process.myUid() / 100_000))
             }
             // No helper: refuse now and by name, before anything is built or journaled (see [openRefusal]).
             if (s.display.current == null) openRefusal(s)?.let { return GerIntentAttempt.Done(it) }
@@ -1714,8 +1740,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     private val devicePortrait by lazy { AndroidDevicePortrait(context) }
 
     /** The apps held in the agent's windows for [owner]'s session, principal first. */
-    private fun agentApps(owner: String): List<String> =
-        (sessions[owner]?.display as? AgentWindows<*>)?.apps?.filterNotNull().orEmpty()
+    private fun agentApps(owner: String): List<Pair<String, Int?>> =
+        (sessions[owner]?.display as? AgentWindows<*>)?.held.orEmpty()
 
     /**
      * Build 61: volume and media through the AudioManager (see [PhoneAudio]). Same request_id contract as the actions: the

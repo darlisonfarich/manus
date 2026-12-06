@@ -92,6 +92,18 @@ class AppCopiesTest {
         assertEquals(emptyList<Int>(), AppCopies.usable(0, listOf(owner, guest, other)))
     }
 
+    @Test fun aStoppedCloneMayBeStartedButAPausedOrPrivateUserNever() {
+        // Build 68 (owner, 06/12): Xiaomi's dual apps user stopped when idle is started before an app opens in it.
+        val stoppedClone = appClones.copy(id = 999, running = false, unlocked = false)
+        val pausedWork = User(11, 0x1030, AppCopies.TYPE_MANAGED, profileGroupId = 0, running = false, quiet = true)
+        val users = listOf(owner, privateSpace, stoppedClone, pausedWork)
+        assertEquals(listOf(999), AppCopies.startable(0, users))
+        assertEquals(emptyList<Int>(), AppCopies.startable(0, listOf(owner, appClones)))
+        assertEquals("stopped", AppCopies.reason(0, users, 999))
+        assertEquals("private", AppCopies.reason(0, users, 10))
+        assertEquals("absent", AppCopies.reason(0, users, 42))
+    }
+
     @Test fun summaryHasIdsFlagNamesAndVerdictsButNoNames() {
         val s = AppCopies.summary(0, listOf(owner, privateSpace, appClones))
         assertEquals(
