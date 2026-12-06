@@ -648,7 +648,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // A rejected/missing ID must not occupy a queue slot. Read tools have no
         // request_id in the unchanged MCP schema and get a synthetic queue key.
         val request = if (name in READS) UUID.randomUUID().toString() else requestId(args)
-            ?: return fail("request_id_required")
+            ?: run {
+                // Build 69 (diagnosis of 06/12): a refused request_id is in the link's log, so it never hides behind another error.
+                if (link != null && name == "phone_launch_app") runCatching { GadgetLink.log("link: open_app refused=request_id_required ${requestTag(args)}") }
+                return fail("request_id_required")
+            }
         val progress = BatchProgress()
         // A gadget caller gives up after seconds: waiting for a resource past that only turns a clear refusal into a
         // silent timeout, so the wait is cut short and the last blocker is reported as the reason.
@@ -914,7 +918,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (route is DirectPhoneCopyRouting.Route.Refuse) {
             val hint = DirectPhoneCopyRouting.hintUser(route.code, copies)
             runCatching {
-                GadgetLink.log("link: open_app $pkg@u${user ?: ownUser} copy_refused=${route.code} version=${version.key} " +
+                GadgetLink.log("link: open_app $pkg@u${user ?: ownUser} copy_refused=${route.code} version=${version.key} ${requestTag(args)} " +
                     "copies=${copies?.joinToString(",")?.ifEmpty { "none" } ?: "unknown"} helper=${if (helperUp) "up" else "down"}")
             }
             return null to buildJsonObject {
@@ -923,7 +927,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             }
         }
         val chosen = (route as DirectPhoneCopyRouting.Route.Open).user
-        if (chosen != user) runCatching { GadgetLink.log("link: open_app $pkg routed_to=$pkg@u${chosen ?: ownUser} version=${version.key}") }
+        if (chosen != user) runCatching { GadgetLink.log("link: open_app $pkg routed_to=$pkg@u${chosen ?: ownUser} version=${version.key} ${requestTag(args)}") }
         return (if (chosen == null) JsonObject(args - "user") else JsonObject(args + ("user" to JsonPrimitive(chosen)))) to null
     }
 
@@ -961,7 +965,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             GadgetLink.log("link: open_app done $pkg@u$user display=${display ?: "none"} " +
                 "mode=${display?.let { s.shell.displayMode(it) } ?: "unknown"} " +
                 "shell=${display?.let { if (s.shell.ownerOf(it) == ShellOwner.Helper) "helper" else "in_app" } ?: "unknown"} " +
-                "ok=${if (result == null) "unknown" else ok}" + (error?.let { " error=$it" } ?: ""))
+                "ok=${if (result == null) "unknown" else ok}" + (error?.let { " error=$it" } ?: "") + " ${requestTag(args)}")
         }
     }
 
@@ -1725,6 +1729,17 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         }
         audit(key, "completed", completion)
         return GerIntentAttempt.Done(result)
+    }
+
+    /**
+     * Build 69 (diagnosis of 06/12): the request_id of an opening, for the link's log. A valid one is written as it is (it is
+     * the caller's own key: 8 to 64 of [A-Za-z0-9_-], never screen content); an invalid one only by its length and why, since
+     * it may hold anything.
+     */
+    private fun requestTag(args: JsonObject): String {
+        val raw = (args["request_id"] as? JsonPrimitive)?.contentOrNull ?: return "request_id=missing"
+        requestId(args)?.let { return "request_id=$it" }
+        return "request_id=invalid len=${raw.length}" + if (raw.matches(Regex("[A-Za-z0-9_-]*"))) "" else " chars=bad"
     }
 
     private fun requestId(args: JsonObject): String? =
