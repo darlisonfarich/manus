@@ -1159,6 +1159,17 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             var physical: AndroidScreen? = null
             val lazy = LazyPhoneScreen(metrics.widthPixels, metrics.heightPixels,
                 listApps = { withContext(Dispatchers.IO) { launchableApps(context.packageManager, context.packageName) } },
+                // Build 69 (field, 06/12 08:42): before the session's first opening builds the screen, the copies are asked
+                // of the helper directly. Without this the list was empty then, so the first opening of a copy in a session
+                // failed as copy_not_found before any screen was made (display=none), and the first phone.list_apps showed
+                // no copy; a later opening, once the screen existed, worked.
+                appCopies = {
+                    if (main) emptyList() else withContext(Dispatchers.IO) {
+                        runCatching {
+                            com.wangzan101.mika.cap.phone.a11y.AppCopyReader.read(shell, launchableApps(context.packageManager, context.packageName))
+                        }.getOrNull().orEmpty()
+                    }
+                },
             ) {
                 AndroidScreen(a11y, if (main) inApp else shell, display,
                     checkOtherTasks = true,
