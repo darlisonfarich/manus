@@ -173,6 +173,29 @@ class GadgetPhoneActionsTest {
         assertNull(code("""{"ok":false,"error":"private user content"}""").detail)
     }
 
+    @Test fun aCopyFailureReachesTheMuseWithItsCodeAndAShortExplanation() {
+        // Build 68 (diagnosis of 06/12): every dual-apps copy failed as a bare executor_error.
+        fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
+        for (code in GadgetPhoneActions.EXPLANATIONS.keys) {
+            val e = err("""{"ok":false,"error":"$code","executed":false,"message":"Private Label 42"}""")
+            assertEquals(code, ErrorCode.EXECUTOR_ERROR, e.code)
+            val detail = e.detail!!
+            assertTrue(detail, detail.startsWith("$code: "))
+            assertTrue(detail, detail.length <= 200)
+            assertTrue(detail, detail.all { it.code in 0x20..0x7E && it != '|' })
+            // The explanation is fixed text: the host's hint never rides along.
+            assertFalse(detail, "Private" in detail)
+        }
+        // A code without an explanation still leaves bare, and free text still leaves nothing.
+        assertEquals("invalid_commands", err("""{"ok":false,"error":"invalid_commands","executed":false}""").detail)
+        assertNull(err("""{"ok":false,"error":"Some Private Text","executed":false}""").detail)
+        // The link's log keeps only the code of an explained detail.
+        val e = err("""{"ok":false,"error":"copy_not_opened","executed":false}""")
+        val line = GadgetPhoneActions.failureLine("phone.open_app", e, json("""{"ok":false,"error":"copy_not_opened"}"""))
+        assertTrue(line, " detail=copy_not_opened " in "$line ")
+        assertFalse(line, "window" in line)
+    }
+
     @Test fun screenActionsDeclareTheScreenArgument() {
         val specs = GadgetPhoneActions.specs({ "scope" }) { _, _ -> JsonObject(emptyMap()) }.associateBy { it.name }
         for (name in listOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",

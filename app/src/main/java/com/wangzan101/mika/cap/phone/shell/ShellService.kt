@@ -306,6 +306,7 @@ class ShellService(
         } catch (t: Throwable) {
             // 看不清主屏状态时宁可不启动,也不冒险打扰用户
             Log.e(TAG, "cannot inspect main-screen tasks", t)
+            startNote = "$packageName user $userId: cannot inspect main-screen tasks: ${brief(t)}"
             return START_ERROR
         }
         // 上次任务留下的那个任务还在主屏后面:整个挪回来,接着那一页做,不另开一个从头来
@@ -329,12 +330,17 @@ class ShellService(
                     return START_MAIN_TASK_STUCK
                 }
             }
-            val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
+            val intent = launchIntent(packageName, userId, note) ?: return START_NOT_FOUND
             intent.addFlags(AGENT_TASK_FLAGS)
             val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
             val component = intent.component
             if (userId != myUser && component != null) return startCopy(displayId, packageName, userId, intent, component, options, note)
-            if (startDirect(displayId, packageName, userId, intent, options)) START_OK else startFailure(displayId)
+            if (startDirect(displayId, packageName, userId, intent, options, note)) START_OK else startFailure(displayId)
+        } catch (t: Throwable) {
+            // Build 68 (diagnosis of 06/12): an exception here used to cross the binder as a bare type, or none at all.
+            note.append("; threw ${brief(t)}")
+            Log.e(TAG, "start of $packageName in user $userId failed", t)
+            return START_ERROR
         } finally {
             startNote = note.toString()
         }
@@ -372,15 +378,15 @@ class ShellService(
             if (strayMoved && copyArrived(displayId, packageName, userId)) { note.append("; copy_start path=$path+moved"); return true }
             return false
         }
-        val direct = startDirect(displayId, packageName, userId, intent, options)
+        val direct = startDirect(displayId, packageName, userId, intent, options, note)
         if (direct && arrivedOrRecovered("direct")) return logCopy(START_OK, note)
         if (!direct) {
             moveStrayCopy(displayId, packageName, userId, note)
             clearNewOthers(displayId, before, packageName, userId, note)
             clearNewChoosersOnMain(mainBefore, note)
         }
-        if (startAsLauncher(component, userId, options) && arrivedOrRecovered("launcher")) return logCopy(START_OK, note)
-        note.append("; copy_start path=none")
+        if (startAsLauncher(component, userId, options, note) && arrivedOrRecovered("launcher")) return logCopy(START_OK, note)
+        note.append("; copy_start path=none; agent window tasks=[${tasksSeen(displayId)}]")
         return logCopy(START_COPY_NOT_ARRIVED, note)
     }
 
@@ -442,7 +448,9 @@ class ShellService(
     }
 
     /** IActivityTaskManager.startActivityAsUser as shell, with [options] (the agent's screen); `am start` when it is missing. */
-    private fun startDirect(displayId: Int, packageName: String, userId: Int, intent: Intent, options: Bundle): Boolean {
+    private fun startDirect(
+        displayId: Int, packageName: String, userId: Int, intent: Intent, options: Bundle, note: StringBuilder? = null,
+    ): Boolean {
         return try {
             val start = taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
             // (caller, callingPackage, callingFeatureId, intent, resolvedType, resultTo, resultWho,
@@ -452,14 +460,29 @@ class ShellService(
                 0, 0, null, options, if (userId == myUser) USER_CURRENT else userId,
             ) as Int
             if (!startedOk(result)) Log.w(TAG, "startActivityAsUser($packageName, user $userId) -> $result")
+            note?.append("; direct start result=$result")
             startedOk(result)
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
+            note?.append("; direct start threw ${brief(t)}")
             val component = intent.component?.flattenToShortString() ?: return false
             val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
-            exec("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component) == 0
+            val (code, out) = sh("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component)
+            note?.append("; am start exit=$code ${out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(200)}")
+            code == 0
         }
     }
+
+    /** Build 68 (diagnosis of 06/12): see [ExceptionLine]. */
+    private fun brief(t: Throwable): String = ExceptionLine.of(t)
+
+    /** The tasks on [displayId] as package@user, for the link's log when a copy did not arrive. */
+    private fun tasksSeen(displayId: Int): String = runCatching {
+        val userField = runCatching { TASK_INFO.getField("userId") }.getOrNull()
+        tasksOn(displayId).joinToString(",") { t ->
+            "${packagesOf(t).firstOrNull() ?: "?"}@${userField?.let { f -> runCatching { f.getInt(t) }.getOrNull() } ?: "?"}"
+        }
+    }.getOrElse { "unreadable: ${it.javaClass.simpleName}" }
 
     /**
      * 一次启动失败该报哪个码:只有目标屏是被领养的(App 自己的、非可信的)屏时,失败才算「这块屏拒绝
@@ -481,7 +504,7 @@ class ShellService(
      * 背后的接口),带同样的 [options](启动到 Mika 的屏)。系统那边按调用方查能不能碰那份用户:shell 有跨用户的权限,
      * 包名也对得上自己的 uid。接口不在、或被拒(抛错)返回 false,调用方改走 startActivityAsUser。
      */
-    private fun startAsLauncher(component: ComponentName, userId: Int, options: Bundle): Boolean = try {
+    private fun startAsLauncher(component: ComponentName, userId: Int, options: Bundle, note: StringBuilder? = null): Boolean = try {
         val la = launcherApps ?: throw IllegalStateException("no launcherapps service")
         val user = UserHandle.getUserHandleForUid(userId * PER_USER_RANGE)
         // 安卓 11 起:(caller, callingPackage, callingFeatureId, component, sourceBounds, opts, user);更早没有 callingFeatureId
@@ -489,9 +512,11 @@ class ShellService(
         val args: Array<Any?> = if (m.parameterTypes.size == 7) arrayOf(null, ShellContext.SHELL_PACKAGE, null, component, null, options, user)
         else arrayOf(null, ShellContext.SHELL_PACKAGE, component, null, options, user)
         m.invoke(la, *args)
+        note?.append("; launcher start called")
         true
     } catch (t: Throwable) {
         Log.w(TAG, "launcher-style start of ${component.flattenToShortString()} in user $userId failed", t)
+        note?.append("; launcher start threw ${brief(t)}")
         false
     }
 
@@ -500,8 +525,9 @@ class ShellService(
      * (隐藏接口 queryIntentActivitiesAsUser,不行改问 `cmd package query-activities --user`)。查不到为 null。
      */
     @SuppressLint("PrivateApi")
-    private fun launchIntent(packageName: String, userId: Int): Intent? {
+    private fun launchIntent(packageName: String, userId: Int, note: StringBuilder? = null): Intent? {
         if (userId == myUser) return context.packageManager.getLaunchIntentForPackage(packageName)
+            .also { if (it == null) note?.append("; no launch activity for the package") }
         val query = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(packageName)
         val found = try {
             val pm = context.packageManager
@@ -509,10 +535,16 @@ class ShellService(
             (m.invoke(pm, query, 0, userId) as List<*>).filterIsInstance<ResolveInfo>().map { it.activityInfo.packageName to it.activityInfo.name }
         } catch (t: Throwable) {
             Log.w(TAG, "queryIntentActivitiesAsUser failed, asking the package service", t)
+            note?.append("; launch activity query threw ${brief(t)}")
             val args = ActivityQuery.args(Intent.ACTION_MAIN, category = Intent.CATEGORY_LAUNCHER, packageName = packageName, user = "$userId")
-            sh(*args.toTypedArray()).takeIf { it.first == 0 }?.second?.let(ActivityQuery::parse)
+            val (code, out) = sh(*args.toTypedArray())
+            if (code != 0) note?.append("; package service query exit=$code ${out.take(160).replace('\n', ' ')}")
+            if (code == 0) out.let(ActivityQuery::parse) else null
         }
-        val (pkg, cls) = found?.firstOrNull { it.first == packageName } ?: return null
+        val (pkg, cls) = found?.firstOrNull { it.first == packageName } ?: run {
+            note?.append("; no launch activity in user $userId (found ${found?.size ?: 0})")
+            return null
+        }
         return Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setComponent(ComponentName(pkg, cls))
     }
 
@@ -567,14 +599,20 @@ class ShellService(
     override fun startAppInUser(displayId: Int, packageName: String, userId: Int, cold: Boolean): Int {
         if (userId == myUser) return if (cold) restartApp(displayId, packageName) else startApp(displayId, packageName)
         if (!ownDisplay(displayId)) return START_ERROR
+        startNote = null
         val usable = try {
             users()?.let { AppCopies.usable(myUser, it) }
         } catch (t: Throwable) {
             Log.e(TAG, "cannot read users", t)
+            startNote = "$packageName user $userId: cannot read users: ${brief(t)}"
             null
-        } ?: return START_ERROR
+        } ?: run {
+            if (startNote == null) startNote = "$packageName user $userId: users list unreadable"
+            return START_ERROR
+        }
         if (userId !in usable) {
             Log.w(TAG, "refused to start $packageName in user $userId")
+            startNote = "$packageName user $userId: user not usable for copies (usable=${usable.joinToString(",")})"
             return START_USER_NOT_ALLOWED
         }
         return if (cold) restart(displayId, packageName, userId) else start(displayId, packageName, userId)

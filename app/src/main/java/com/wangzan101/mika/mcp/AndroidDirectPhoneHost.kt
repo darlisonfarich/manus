@@ -25,6 +25,7 @@ import com.wangzan101.mika.cap.phone.shell.ShellService
 import com.wangzan101.mika.cap.phone.shell.VirtualWindowProtection
 import com.wangzan101.mika.core.action.ActionExecutor
 import com.wangzan101.mika.cap.phone.setup.DeveloperSettings
+import com.wangzan101.mika.cap.phone.shell.ExceptionLine
 import com.wangzan101.mika.core.shell.DebuggingWarning
 import com.wangzan101.mika.core.shell.DisplayHealth
 import com.wangzan101.mika.core.shell.DisplayMode
@@ -695,8 +696,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 } catch (e: CancellationException) {
                     if (!sessions.containsKey(owner)) scheduler.ger.releaseSlot(sessionOwner)
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     if (!sessions.containsKey(owner)) scheduler.ger.releaseSlot(sessionOwner)
+                    // Build 68 (diagnosis of 06/12): the exception goes to the link's log instead of vanishing.
+                    if (link != null) runCatching { GadgetLink.log("link: $name session_create_failed threw ${ExceptionLine.of(e)}") }
                     return@attempt GerIntentAttempt.Done(fail("phone_unavailable", "session_create_failed"))
                 }
                 if (!scheduler.ger.canUseSlot(sessionOwner))
@@ -749,7 +752,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (e: CommandException) { throw e }
-                catch (_: Exception) { GerIntentAttempt.Done(fail("phone_unavailable", "action_exception")) }
+                catch (e: Exception) {
+                    // Build 68 (diagnosis of 06/12): the exception that escaped the action, in the link's log.
+                    if (link != null) runCatching { GadgetLink.log("link: $name action_exception threw ${ExceptionLine.of(e)}") }
+                    GerIntentAttempt.Done(fail("phone_unavailable", "action_exception"))
+                }
             } finally { lock.unlock() }
         }
         return when (outcome) {
@@ -928,7 +935,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (name != "phone_launch_app" || s.main || s.link == null) return
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull ?: return
         val note = runCatching { s.shell.lastStartNote() }.getOrNull()?.takeIf { it.startsWith("$pkg ") } ?: return
-        runCatching { GadgetLink.log("link: open_app helper: ${note.take(300)}") }
+        // Build 68 (diagnosis of 06/12): the note now carries every stage and exception of a copy's opening, so it is longer.
+        runCatching { GadgetLink.log("link: open_app helper: ${note.take(NOTE_LOG_MAX)}") }
     }
 
     /**
@@ -1981,6 +1989,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         const val ALWAYS_TRUSTED_SCREEN = true
         /** Review B, item 3: how long an app handed to the owner's screen stays theirs for the agent's own window. */
         const val HANDED_HOLD_MS = 5 * 60_000L
+        /** Build 68: the helper's note of one opening, in the link's log (stages and exceptions of a copy's start). */
+        const val NOTE_LOG_MAX = 1_200
         private const val MOVE_APPS_MAX = 8
         /** Review B, item 5: the app closed because the agent's window died with its helper; open it again. */
         const val APP_CLOSED_HELPER_LOST = "app_closed_helper_lost"

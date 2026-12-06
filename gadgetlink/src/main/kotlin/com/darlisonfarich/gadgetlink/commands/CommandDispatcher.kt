@@ -103,11 +103,18 @@ class CommandDispatcher(
     auditQueue: Int = AUDIT_QUEUE,
     /** Período da varredura (cache vencido + revalidação do portão de quem está na fila); <= 0 desliga. */
     sweepMs: Long = SWEEP_MS,
+    /**
+     * Build 68: a exceção que escapou do handler (comando, exceção), para o registro local do app. O fio continua só com o
+     * tipo; o texto da exceção pode trazer parâmetros, então quem recebe decide o que guardar. Falha aqui nunca derruba a resposta.
+     */
+    private val onHandlerException: (String, Throwable) -> Unit = { _, _ -> },
 ) : InvokeHandler {
     companion object {
         private const val LEGACY_SESSION = "direct-dispatcher-call"
         /** Detail of a write whose result was withheld after it ran: reconcile by the same id. */
         const val RECONCILE_DETAIL = "reconcile_request_id"
+        /** Build 68: what follows the exception type in the detail of a handler that threw. */
+        const val UNEXPECTED_EXPLANATION = "unexpected failure on the phone; the app's link log has the details"
         const val MAX_CONCURRENT = 4
         const val CACHE_SIZE = 128
         const val CACHE_TTL_MS = 10 * 60 * 1000L
@@ -471,8 +478,10 @@ class CommandDispatcher(
             } catch (e: InterruptedException) {
                 error(ErrorCode.TIMEOUT)
             } catch (e: Throwable) {
-                // Só o tipo da exceção: o texto dela pode trazer parâmetros (como o SDK).
-                error(ErrorCode.EXECUTOR_ERROR, e.javaClass.simpleName)
+                runCatching { onHandlerException(spec.name, e) }
+                // Só o tipo da exceção no fio: o texto dela pode trazer parâmetros (como o SDK). Build 68: mais uma
+                // explicação fixa, para quem lê o erro saber que é uma falha inesperada e onde está o resto.
+                error(ErrorCode.EXECUTOR_ERROR, "${e.javaClass.simpleName}: $UNEXPECTED_EXPLANATION")
             }
             synchronized(lock) { invocation.thread = null }
             // O interrupt só acontece sob o lock com a thread registrada: limpar aqui impede que ele vaze

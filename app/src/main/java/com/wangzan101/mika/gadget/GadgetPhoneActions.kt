@@ -6,6 +6,7 @@ import com.darlisonfarich.gadgetlink.commands.ErrorCode
 import com.darlisonfarich.gadgetlink.commands.ParamSpec
 import com.darlisonfarich.gadgetlink.commands.ParamType
 import com.darlisonfarich.gadgetlink.commands.PhoneCatalog
+import com.wangzan101.mika.cap.phone.shell.ExceptionLine
 import com.wangzan101.mika.core.shell.BackgroundSurvival
 import com.wangzan101.mika.core.shell.PhoneState
 import com.wangzan101.mika.core.shell.RefusalWord
@@ -145,8 +146,10 @@ internal object GadgetPhoneActions {
                     // The host itself blew up before answering: the dispatcher still names the exception
                     // on the wire, and the link log keeps the stage too, like every other failure line.
                     // An interrupt or a cancellation is the dispatcher's own timeout, not a host failure.
+                    // Build 68 (diagnosis of 06/12): the exception itself (type, message, first frames) too, in the local log only.
                     if (t !is InterruptedException && t !is CancellationException) runCatching {
-                        note("phone: ${stub.name} executor_error stage=host kind=${RefusalWord.of("host_failed", t.javaClass.simpleName)}")
+                        note("phone: ${stub.name} executor_error stage=host kind=${RefusalWord.of("host_failed", t.javaClass.simpleName)} " +
+                            "threw ${ExceptionLine.of(t)}")
                     }
                     throw t
                 }
@@ -205,7 +208,8 @@ internal object GadgetPhoneActions {
         }
         return buildString {
             append("phone: ").append(name).append(' ').append(err.code.wire)
-            err.detail?.takeIf { SAFE_CODE.matches(it) }?.let { append(" detail=").append(it) }
+            // Build 68: an explained detail ("code: explanation") logs its code; the explanation is fixed text the log does not need.
+            err.detail?.substringBefore(':')?.takeIf { SAFE_CODE.matches(it) }?.let { append(" detail=").append(it) }
             reason?.let { append(" raw=").append(it) }
             cause?.let { append(" cause=").append(it) }
             // The start was sent and silently never arrived while Mika had no visible window: the probable
@@ -288,9 +292,31 @@ internal object GadgetPhoneActions {
                 CommandResult.Err(ErrorCode.UNAVAILABLE, cause?.takeIf { SAFE_CODE.matches(it) })
             // Never mute: an internal code without a mapping (invalid_commands, request_id_required, ...) still
             // reaches the caller as the detail, as long as it is a plain fixed code and not screen content.
-            else -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR, reason?.takeIf { SAFE_CODE.matches(it) })
+            else -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR, reason?.takeIf { SAFE_CODE.matches(it) }?.let(::explained))
         }
     }
+
+    /**
+     * Build 68 (diagnosis of 06/12): every dual-apps copy failed as a bare "executor_error" and the Muse could only say
+     * "erro de execução". A code that falls through to executor_error now leaves as "code: short explanation", the
+     * explanation being fixed text from [EXPLANATIONS] (never the host's hint, which may carry an app's label or screen
+     * text). A code without an explanation leaves as the bare code, as before.
+     */
+    internal fun explained(code: String): String = EXPLANATIONS[code]?.let { "$code: $it" } ?: code
+
+    /** Fixed, ASCII, short: detail is cut at 200 characters by the dispatcher. */
+    internal val EXPLANATIONS: Map<String, String> = mapOf(
+        "app_not_found" to "the phone found no screen to open for this app in that copy (user); check phone.list_apps",
+        "copy_not_found" to "that copy of the app is not in a user the agent may open; check phone.list_apps",
+        "copy_not_opened" to "the copy was asked to open but did not reach your window; nothing was left on the owner's screen",
+        "copy_chooser_shown" to "the phone asked which copy to open and nothing was picked; only the owner may choose",
+        "app_stuck_on_main_screen" to "a background task of the app on the owner's screen could not be closed or moved, so it was not opened",
+        "copy_list_unreadable" to "the list of the app's copies could not be read right now; try again",
+        "copy_needs_helper" to "opening another copy of an app needs the Mika helper running",
+        "copy_unavailable" to "that copy is listed no more (its user stopped); ask the owner",
+        "copy_choice_required" to "the app has more than one copy; pass user from phone.list_apps",
+        "main_copy_reserved" to "the owner's own copy is kept for the owner; open the other copy (user from phone.list_apps)",
+    )
 
     private const val SESSION_PENDING = "phone_session_pending"
 
