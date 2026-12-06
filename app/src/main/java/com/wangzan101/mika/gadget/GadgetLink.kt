@@ -288,6 +288,11 @@ object GadgetLink {
         // Os interruptores do link, separados dos do MCP: é esta linha que mostra de qual sistema é uma negação.
         lines += "link phone control" to ((if (GadgetPhoneAccess.controlEnabled(context)) "on" else "off") +
             " · link phone writes: " + (if (GadgetPhoneAccess.writesEnabled(context)) "on" else "off"))
+        // Build 70: a rota do phone.now_playing (sessões de mídia do ajudante), só o estado — nunca
+        // pacote, título ou artista na Diagnostics.
+        lines += "link now playing" to GadgetNowPlaying.helperRouteLine(
+            runCatching { com.wangzan101.mika.cap.phone.PhoneServices.of(context).hub.shell.value != null }.getOrDefault(false),
+        )
         AdapterName.pendingRestore(context)?.let { lines += "link bt name" to "renamed for setup (will restore \"$it\")" }
         events.lines().forEach { lines += "link event" to it }
         return lines

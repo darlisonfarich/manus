@@ -1422,6 +1422,13 @@ class ShellService(
                 m.metadata?.let { it.getString(MediaMetadata.METADATA_KEY_ARTIST) ?: it.getString(MediaMetadata.METADATA_KEY_ALBUM_ARTIST) }
             }.toTypedArray())
             putStringArray("errors", sessions.map { it.playbackState?.errorMessage?.toString() }.toTypedArray())
+            // Build 70 (phone.now_playing): position/duration and when the position was last true, so the app can
+            // extrapolate a playing session without another call. Parallel arrays like the rest; an older helper
+            // simply does not send them and the app reads position/duration as unknown. -1/0 = unknown.
+            putLongArray("positions", sessions.map { it.playbackState?.position ?: -1L }.toLongArray())
+            putLongArray("durations", sessions.map { it.metadata?.getLong(MediaMetadata.METADATA_KEY_DURATION) ?: -1L }.toLongArray())
+            putLongArray("positionUpdatedAts", sessions.map { it.playbackState?.lastPositionUpdateTime ?: 0L }.toLongArray())
+            putFloatArray("speeds", sessions.map { it.playbackState?.playbackSpeed ?: 0f }.toFloatArray())
         }
     } catch (t: Throwable) {
         Log.e(TAG, "mediaSessions failed", t)

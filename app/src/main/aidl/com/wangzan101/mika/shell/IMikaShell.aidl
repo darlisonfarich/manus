@@ -137,7 +137,9 @@ interface IMikaShell {
 
     // Build 64: every media session of the phone, in the system's order (the first gets the media keys), read as shell
     // (MEDIA_CONTENT_CONTROL). Parallel arrays: "packages" String[], "states" int[] (PlaybackState.STATE_*), "actions"
-    // long[], "titles"/"artists"/"errors" String[] (null entries allowed). null when they cannot be read.
+    // long[], "titles"/"artists"/"errors" String[] (null entries allowed). Build 70 adds "positions"/"durations"/
+    // "positionUpdatedAts" long[] (ms; -1/0 = unknown; positionUpdatedAts is elapsedRealtime) and "speeds" float[] —
+    // an older helper omits them and the app must read them defensively. null when they cannot be read.
     Bundle mediaSessions() = 55;
     // Build 64: asks packageName's media session to play what query finds (MediaController playFromSearch), with no
     // screen. 0=sent, 1=that app has no session, 2=no helper (the app alone cannot reach other apps' sessions), 3=error.

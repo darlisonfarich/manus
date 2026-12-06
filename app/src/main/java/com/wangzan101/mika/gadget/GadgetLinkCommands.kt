@@ -7,12 +7,14 @@ import com.darlisonfarich.gadgetlink.commands.CommandDispatcher
 import com.darlisonfarich.gadgetlink.commands.CommandSpec
 import com.darlisonfarich.gadgetlink.commands.InvokeAuditLog
 import com.darlisonfarich.gadgetlink.commands.LocalGate
+import com.darlisonfarich.gadgetlink.commands.NowPlaying
 import com.darlisonfarich.gadgetlink.commands.PhoneMacro
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.shell.ExceptionLine
 import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.core.device.toJson
 import java.io.File
+import kotlinx.coroutines.runBlocking
 
 /**
  * Os comandos do Gadget Link no app (especificação "Gadget Link sem Tailscale", Etapas 0 e 1): o catálogo
@@ -79,6 +81,14 @@ object GadgetLinkCommands {
                 PhoneMacro.spec(
                     device = { GadgetPhoneMacroDevice(note = { GadgetLink.log(it) }, read = { host.readForGadget(lease, false, false) }) { name, args -> host.callGadget(lease, name, args) } },
                     replayScope = lease::scope,
+                    note = { GadgetLink.log(it) },
+                ),
+                // Build 70: o que está tocando, pela rota de sessões de mídia do ajudante (sem permissão
+                // nova), com fallback de acessibilidade na janela do agente. Leitura leve, sem
+                // parâmetros nem request_id; o escopo amarra lease + AppAccess, sem exigir sessão virtual.
+                NowPlaying.spec(
+                    reader = { runBlocking { host.nowPlayingForGadget(lease) } },
+                    replayScope = { host.nowPlayingScope(lease) },
                     note = { GadgetLink.log(it) },
                 ),
             ),
