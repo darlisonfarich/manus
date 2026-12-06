@@ -45,6 +45,7 @@ class GadgetNowPlayingTest {
 
     @Test fun catalogAnnouncesNowPlayingAsLightRead() {
         val catalog = CommandCatalog.museManus(
+            emptyList(),
             extraCommands = listOf(NowPlaying.spec(reader = { NowPlaying.Reading.none("no_media_session") }, replayScope = { "scope" })),
         )
         val spec = catalog.find("phone.now_playing")!!
