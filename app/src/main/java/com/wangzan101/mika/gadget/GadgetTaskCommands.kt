@@ -3,6 +3,7 @@ package com.wangzan101.mika.gadget
 import com.darlisonfarich.gadgetlink.commands.CommandResult
 import com.darlisonfarich.gadgetlink.commands.CommandSpec
 import com.darlisonfarich.gadgetlink.commands.ErrorCode
+import com.darlisonfarich.gadgetlink.commands.ParamSpec
 import com.darlisonfarich.gadgetlink.commands.PhoneCatalog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
@@ -58,8 +59,7 @@ internal object GadgetTaskCommands {
             val description = if (stub.name == "phone.run_task") runDescription
                 else linkWords(stub.description.removePrefix(CommandSpec.STUB_PREFIX))
             CommandSpec(
-                stub.name, description, stub.required,
-                stub.optional.mapValues { (_, p) -> com.darlisonfarich.gadgetlink.commands.ParamSpec(p.type, linkWords(p.description)) },
+                stub.name, description, linkParams(stub.required), linkParams(stub.optional),
                 stub.timeoutMs, stub.writes, implemented = true,
                 immediate = stub.name in immediate,
             ) { args ->
@@ -73,6 +73,9 @@ internal object GadgetTaskCommands {
                 }
             }
         }
+
+    private fun linkParams(params: Map<String, ParamSpec>): Map<String, ParamSpec> =
+        params.mapValues { (_, p) -> ParamSpec(p.type, linkWords(p.description)) }
 
     /** The bridge's answer, with its notes in the link's words. The task's own fields (goal, answer, question) stay as they are. */
     internal fun payload(raw: JsonObject): JsonObject = JsonObject(raw.mapValues { (k, v) -> noteInLinkWords(k, v) })
