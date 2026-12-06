@@ -68,7 +68,11 @@ object GadgetLinkCommands {
                         else -> error("unknown device command")
                     }
                 },
-            ) { name, args -> host.callGadget(lease, name, args) },
+            ) { name, args -> host.callGadget(lease, name, args) } +
+                // Build 69: whole tasks for Mika's own agent (memory, profile, app know-how), as over the old bridge.
+                GadgetTaskCommands.specs(note = { GadgetLink.log(it) }) { name, args ->
+                    (context.applicationContext as MikaApp).mcp.gadgetTasks.call(name, args)
+                },
             // phone.macro: a tarefa inteira numa viagem. Cada passo passa pelas MESMAS portas dos comandos
             // avulsos (leitura passiva checada + ação com request_id próprio): nenhum portão a menos.
             extraCommands = listOf(

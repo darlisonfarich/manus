@@ -58,6 +58,15 @@ class McpRuntime(
     private val records: RunExportSource? = (tasks as? RemoteTaskHub)?.let { hub -> RemoteRunExport(hub) { RunStore(context) } }
     internal val directHost = AndroidDirectPhoneHost(context, settings)
     val voiceHub = com.wangzan101.mika.core.remote.VoiceA2Hub()
+    /**
+     * Build 69: the Gadget Link's tasks (phone.run_task and the rest, see GadgetTaskCommands). The same task service and
+     * the same rules as mika_run_task over the bridge, in a task namespace of the link's own.
+     */
+    internal val gadgetTasks: com.wangzan101.mika.core.mcp.McpTaskTools by lazy {
+        com.wangzan101.mika.core.mcp.McpTaskTools(
+            com.wangzan101.mika.core.remote.RemoteTaskService(tasks.scope(GADGET_TASK_OWNER), records = records?.scope(GADGET_TASK_OWNER)),
+        )
+    }
     private val endpoints = RemoteEndpoints(tasks, BuildConfig.VERSION_NAME, device = device.access, history = history, records = records, directPhone = directHost)
     private val relayAccess = RemoteAccess(token = { if (relaySettings.config.value.enabled) settings.token() else null })
     private val relayScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -228,6 +237,8 @@ class McpRuntime(
 
     companion object {
         private const val TAG = "MikaMcp"
+        /** The task namespace of the Gadget Link's tasks (build 69): apart from the bridge's and the computer's. */
+        internal const val GADGET_TASK_OWNER = "gadget-link"
 
         /** 主用户的外部存储在 shell 里也叫 /sdcard;给人看的命令用短写法(和「用电脑启动」的脚本一样)。 */
         private fun shortPath(path: String) = HelperHandoff.usbCommand(path).removePrefix("adb shell sh ")

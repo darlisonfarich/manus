@@ -44,6 +44,16 @@ O repositório passou de `muse-manus` para `manus`. A checagem de atualização
 anterior a esta só aceita APK do caminho `muse-manus/releases/download/`, então a
 primeira build com o nome novo é instalada à mão uma vez.
 
+## Build 69 — tarefas pelo link e memória do Mika que sobrevive à reinstalação (branch `feat/build-69-muse-passa-tarefas`)
+
+- **`app/src/main/java/com/wangzan101/mika/gadget/GadgetTaskCommands.kt`** (novo): os comandos de tarefa do link, que chamam as ferramentas de tarefa da ponte antiga.
+- **`app/src/main/java/com/wangzan101/mika/gadget/GadgetLinkCommands.kt`**: o catálogo do link inclui esses comandos.
+- **`app/src/main/java/com/wangzan101/mika/mcp/McpRuntime.kt`**: as tarefas do link têm dono próprio (`gadget-link`).
+- **`app/src/main/java/com/wangzan101/mika/memory/MemoryRescue.kt`** e **`BlockStoreKeyedVault.kt`** (novos): a cópia de resgate da memória e do perfil na Block Store.
+- **`app/src/main/java/com/wangzan101/mika/memory/MemoryRuntime.kt`**: memória e perfil passam pela cópia; "Limpar tudo" apaga a cópia.
+- **`app/build.gradle.kts`**: versionCode 69, versionName 0.1.68.
+- Testes novos em `app/src/test/.../gadget/GadgetTaskCommandsTest.kt` e `app/src/test/.../memory/MemoryRescueTest.kt`. Detalhes em `docs/gadget-link.md`.
+
 ## Modificações da branch `feat/muse-manus-identity`
 
 1. **`app/build.gradle.kts`** — apenas `applicationId` alterado de
