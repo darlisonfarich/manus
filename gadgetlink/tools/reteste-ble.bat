@@ -22,7 +22,7 @@ $ErrorActionPreference = 'Continue'
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
-$Repo   = 'darlisonfarich/muse-manus'
+$Repo   = 'darlisonfarich/manus'
 $Branch = 'spike/gadget-link-phone'
 $Build  = 'ble-transport-ca0bef2'
 $Files  = @(
