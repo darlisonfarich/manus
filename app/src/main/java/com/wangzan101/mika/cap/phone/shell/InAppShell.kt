@@ -191,7 +191,9 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
         launch(displayId, packageName, cold = true).let { if (it == ShellService.START_OK) ShellService.START_OK_COLD_IGNORED else it }
 
     override fun startAppInUser(displayId: Int, packageName: String, userId: Int, cold: Boolean): Int = when {
-        userId != myUser -> ShellService.START_USER_NOT_ALLOWED
+        // Build 68 (diagnosis of 06/12): the app alone never opens another user; that is a missing helper screen, not a
+        // missing copy (it used to read as copy_not_found while the copy was listed as usable).
+        userId != myUser -> ShellService.START_COPY_NEEDS_HELPER
         cold -> restartApp(displayId, packageName)
         else -> startApp(displayId, packageName)
     }

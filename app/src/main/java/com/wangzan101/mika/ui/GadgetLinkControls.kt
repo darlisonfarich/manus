@@ -33,7 +33,10 @@ import com.wangzan101.mika.gadget.GadgetBackgroundState
 import com.wangzan101.mika.gadget.GadgetLink
 import com.wangzan101.mika.gadget.GadgetLinkCommands
 import com.wangzan101.mika.gadget.GadgetPhoneAccess
+import com.wangzan101.mika.mcp.AgentAppVersion
+import com.wangzan101.mika.mcp.AgentAppVersions
 import com.wangzan101.mika.ui.components.ButtonKind
+import com.wangzan101.mika.ui.components.ButtonSize
 import com.wangzan101.mika.ui.components.MikaButton
 import com.wangzan101.mika.ui.components.MikaSwitch
 import com.wangzan101.mika.ui.theme.MikaTheme
@@ -201,32 +204,64 @@ fun GadgetLinkControls(reload: () -> Unit, onOpenHelperSetup: () -> Unit = {}) {
                 enabled = phoneControl,
             )
         }
-        // Build 68: o agente trabalha só na outra cópia do app (Apps duplos), nunca na do dono (pedido do dono, 05/12).
-        var agentCopy by remember { mutableStateOf(GadgetPhoneAccess.agentUsesCopy(context)) }
+        // Build 68 (dono, 06/12): qual versão de cada app com cópia (Apps duplos, perfil de trabalho) o agente usa, app
+        // por app. Substitui o interruptor único "o agente usa só a cópia". WhatsApp começa na cópia; o resto na normal.
+        var versionsOpen by remember { mutableStateOf(false) }
+        var versions by remember { mutableStateOf(GadgetPhoneAccess.agentVersionChoices(context)) }
+        val copyApps = remember(versionsOpen) { if (versionsOpen) appsWithCopy(context) else emptyList() }
         Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Agente usa só a cópia de Apps duplos", style = MikaType.Label, color = c.ink)
+                Text("Qual versão o agente usa", style = MikaType.Label, color = c.ink)
                 Text(
-                    "Num app com outra cópia (Apps duplos, perfil de trabalho), o agente abre a cópia na janela dele. O seu app nunca abre lá; na sua tela, só quando você pedir.",
+                    "Para apps que existem duas vezes no celular (Apps duplos, perfil de trabalho): escolha, app por app, se o agente usa a versão normal (a sua) ou a cópia. Quando ele usa a cópia, a sua versão nunca abre na janela dele.",
                     style = MikaType.Caption, color = c.ink3, modifier = Modifier.padding(top = 2.dp),
                 )
             }
-            MikaSwitch(
-                agentCopy,
-                { on ->
-                    val saved = GadgetPhoneAccess.setAgentUsesCopy(context, on)
-                    agentCopy = GadgetPhoneAccess.agentUsesCopy(context)
-                    if (!saved) {
-                        Toast.makeText(
-                            context,
-                            "Não consegui salvar a alteração neste aparelho; ela pode se perder ao fechar o app.",
-                            Toast.LENGTH_LONG,
-                        ).show()
-                    }
-                },
-                Modifier.testTag("gadget-link-agent-copy"),
+            MikaButton(
+                if (versionsOpen) "Fechar" else "Escolher",
+                { versionsOpen = !versionsOpen; versions = GadgetPhoneAccess.agentVersionChoices(context) },
+                Modifier.testTag("gadget-link-agent-versions"),
+                kind = ButtonKind.Tonal,
+                size = ButtonSize.Small,
                 enabled = phoneControl,
             )
+        }
+        if (versionsOpen) {
+            if (copyApps.isEmpty()) Text(
+                "Nenhum app com cópia visto ainda. A lista aparece depois que o agente ler a lista de apps com o ajudante ligado.",
+                style = MikaType.Caption, color = c.ink3, modifier = Modifier.padding(top = 6.dp),
+            )
+            copyApps.forEach { app ->
+                // Lê [versions] para a linha mudar no toque; sem escolha salva vale o padrão (e o interruptor antigo).
+                val current = versions[app.pkg] ?: GadgetPhoneAccess.agentVersion(context, app.pkg)
+                Row(Modifier.fillMaxWidth().padding(top = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(app.label, style = MikaType.Label, color = c.ink)
+                        Text(
+                            if (current == AgentAppVersion.Copy) "O agente usa a cópia" else "O agente usa a versão normal (a sua)",
+                            style = MikaType.Caption, color = c.ink3,
+                        )
+                    }
+                    for (option in AgentAppVersion.entries) {
+                        MikaButton(
+                            if (option == AgentAppVersion.Copy) "Cópia" else "Normal",
+                            {
+                                val saved = GadgetPhoneAccess.setAgentVersion(context, app.pkg, option)
+                                versions = GadgetPhoneAccess.agentVersionChoices(context)
+                                if (!saved) Toast.makeText(
+                                    context,
+                                    "Não consegui salvar a alteração neste aparelho; ela pode se perder ao fechar o app.",
+                                    Toast.LENGTH_LONG,
+                                ).show()
+                            },
+                            Modifier.padding(start = 6.dp).testTag("gadget-link-agent-version-${app.pkg}-${option.key}"),
+                            kind = if (option == current) ButtonKind.Primary else ButtonKind.Tonal,
+                            size = ButtonSize.Small,
+                            enabled = phoneControl,
+                        )
+                    }
+                }
+            }
         }
         // O ajudante é OUTRO sistema (o controle que o próprio app usa nas tarefas dele): linha separada,
         // abrindo a configuração DELE — nunca mais sequestra o Ativar do cartão Telefone.
@@ -349,4 +384,19 @@ private fun pasteSdkToken(context: Context) {
         "Copie o token do gadgets.muse.ai (começa com mgst_) e toque de novo."
     }
     Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+}
+
+/** Build 68: um app com cópia, como a tela "Qual versão o agente usa" mostra. */
+private data class CopyApp(val pkg: String, val label: String)
+
+/**
+ * Os apps já vistos com outra cópia (lembrados quando o agente lê a lista de apps com o ajudante ligado), mais os que
+ * começam na cópia (WhatsApp) se estiverem instalados, para o padrão aparecer desde a primeira vez.
+ */
+private fun appsWithCopy(context: Context): List<CopyApp> {
+    val pm = context.packageManager
+    fun label(pkg: String): String? = runCatching { pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString() }.getOrNull()
+    val known = GadgetPhoneAccess.knownCopyPackages(context)
+    val defaults = AgentAppVersions.DEFAULT_COPY.filter { label(it) != null }
+    return (known + defaults).distinct().map { CopyApp(it, label(it) ?: it) }.sortedBy { it.label.lowercase() }
 }

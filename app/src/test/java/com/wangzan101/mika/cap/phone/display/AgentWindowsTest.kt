@@ -131,4 +131,19 @@ class AgentWindowsTest {
         w.prepareOpen("d"); runBlocking { w.get() }; w.settleOpen(opened = true)
         w.onlyPrincipalOn() // after a rotation too
     }
+
+    @Test fun theNormalVersionAndACopyOfAnAppAreTwoWindowsNamedByUser() {
+        // Build 68 (owner, 06/12): both are "WhatsApp" on the phone; the log and the status say which is which.
+        val w = windows(max = 3)
+        runBlocking { w.get() }
+        assertEquals(AgentWindows.Placement.FirstInWindow, w.prepareOpen("com.whatsapp", 0))
+        runBlocking { w.get() }; w.settleOpen(opened = true)
+        assertEquals(AgentWindows.Placement.NewWindow, w.prepareOpen("com.whatsapp", 999))
+        runBlocking { w.get() }; w.settleOpen(opened = true)
+        assertEquals(listOf("com.whatsapp" to 999, "com.whatsapp" to 0), w.held)
+        assertTrue(logs.last(), logs.last().startsWith("link: windows principal=com.whatsapp@u999 fundo=com.whatsapp@u0 (2/3)"))
+        assertEquals(AgentWindows.Placement.BroughtToFront, w.prepareOpen("com.whatsapp", 0))
+        w.forget("com.whatsapp")
+        assertEquals(emptyList<Pair<String, Int?>>(), w.held)
+    }
 }

@@ -1150,7 +1150,9 @@ class AndroidScreen(
         // (named in the diagnostics as display_mode=helper_owned), one more try there. A generic START_ERROR never
         // triggers the switch: it can be a transient or a failure on the helper's own screen, where switching would
         // only destroy the app's screen and its apps for nothing.
-        if (code == ShellService.START_DISPLAY_REFUSED && launchRefused()) {
+        // Build 68 (diagnosis of 06/12): a copy asked of the app's own route (the screen is not the helper's) gets the same
+        // one retry, on the helper's trusted screen, when a helper is up; never "copy not found".
+        if ((code == ShellService.START_DISPLAY_REFUSED || (user != null && code == ShellService.START_COPY_NEEDS_HELPER)) && launchRefused()) {
             display.check()
             id = display.get().displayId
             code = launch()
@@ -1167,6 +1169,7 @@ class AndroidScreen(
             ShellService.START_IN_USE_BY_OTHER -> return@withContext IN_USE_BY_OTHER
             ShellService.START_NOT_FOUND -> return@withContext ActionResult.Failed("app_not_found")
             ShellService.START_USER_NOT_ALLOWED -> return@withContext ActionResult.Failed(COPY_NOT_FOUND)
+            ShellService.START_COPY_NEEDS_HELPER -> return@withContext ActionResult.Failed(COPY_NEEDS_HELPER)
             ShellService.START_USED_ON_MAIN -> return@withContext ActionResult.Failed("app_in_use_by_user", HINT_USED_ON_MAIN)
             ShellService.START_MAIN_TASK_STUCK -> return@withContext ActionResult.Failed(MAIN_TASK_STUCK, HINT_MAIN_TASK_STUCK)
             ShellService.START_COPY_NOT_ARRIVED -> return@withContext ActionResult.Failed(COPY_NOT_OPENED, HINT_COPY_NOT_ARRIVED)
@@ -2609,6 +2612,7 @@ class AndroidScreen(
         /** Mika 所在的用户:本来那份 App 在这里。 */
         val myUser: Int get() = AppCopyReader.myUser
         const val COPY_NOT_FOUND = "copy_not_found"
+        const val COPY_NEEDS_HELPER = "copy_needs_helper"
         const val COPY_NOT_OPENED = "copy_not_opened"
         /** Build 68 (review A, item 2): a background task of the app on the owner's screen would neither close nor move. */
         const val MAIN_TASK_STUCK = "app_stuck_on_main_screen"
