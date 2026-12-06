@@ -47,6 +47,8 @@ class MemoryRescueTest {
     }
 
     private val inline = Executor { it.run() }
+
+    private fun gen(vault: FakeVault) = vault.entries.getValue(MemoryRescue.META).toString(Charsets.UTF_8).split(';')[3].toInt()
     private val logs = mutableListOf<String>()
 
     private inner class Install(val vault: FakeVault, dir: File = tmp.newFolder()) {
@@ -158,7 +160,7 @@ class MemoryRescueTest {
         val old = Install(vault)
         old.memory.save(items)
         old.profile.write(rows)
-        val key = MemoryRescue.chunkKey(0)
+        val key = MemoryRescue.chunkKey(gen(vault), 0)
         vault.entries[key] = vault.entries.getValue(key).also { it[it.size - 1] = (it[it.size - 1] + 1).toByte() }
 
         val fresh = Install(vault)
@@ -172,10 +174,10 @@ class MemoryRescueTest {
         val old = Install(vault)
         old.memory.save(items)
         old.profile.write(rows)
-        vault.entries.remove(MemoryRescue.chunkKey(1))
+        vault.entries.remove(MemoryRescue.chunkKey(gen(vault), 1))
         assertNull(Install(vault).rescue.fetch())
 
-        vault.entries[MemoryRescue.META] = "9;1;abc".toByteArray()
+        vault.entries[MemoryRescue.META] = "9;1;abc;0".toByteArray()
         assertNull(Install(vault).rescue.fetch())
         assertTrue(logs.any { it.contains("incomplete copy ignored") })
         assertTrue(logs.any { it.contains("unknown copy ignored") })
@@ -221,7 +223,7 @@ class MemoryRescueTest {
         val left = vault.inner.entries.keys.filter { it.startsWith(MemoryRescue.META + "_") }
         val meta = vault.inner.entries.getValue(MemoryRescue.META).toString(Charsets.UTF_8).split(';')
         assertEquals(meta[1].toInt(), left.size)
-        assertFalse(left.contains(MemoryRescue.chunkKey(meta[1].toInt())))
+        assertFalse(left.contains(MemoryRescue.chunkKey(meta[3].toInt(), meta[1].toInt())))
     }
 
     @Test fun aFirstReadFromTheMainThreadStillFindsTheCopy() {
@@ -240,5 +242,31 @@ class MemoryRescueTest {
         val rescue = MemoryRescue({ watched }, { null }, { null }, onMainThread = { true }, executor = inline)
         assertEquals(items, rescue.fetch()?.memory)
         assertTrue(readers.isNotEmpty() && readers.none { it == caller })
+    }
+
+    @Test fun aWriteThatFailsHalfwayLeavesTheOldCopyWhole() {
+        val vault = FakeVault()
+        val inst = Install(vault)
+        inst.memory.save(items)
+        inst.profile.write(rows)
+
+        var writes = 0
+        val flaky = object : KeyedVault by vault {
+            override fun write(key: String, bytes: ByteArray) {
+                if (++writes == 2) throw IllegalStateException("store failed")
+                vault.write(key, bytes)
+            }
+        }
+        val dir = tmp.newFolder()
+        val memFile = File(dir, "memory/memory.bin")
+        val profFile = File(dir, "memory/profile.bin")
+        val memInner = PlainMemory(memFile)
+        val profInner = PlainProfile(profFile)
+        val rescue = MemoryRescue({ flaky }, { memInner.load() }, { profInner.read() }, { memFile.exists() }, { profFile.exists() }, { logs += it }, executor = inline)
+        assertEquals(items, RescuedMemoryPersistence(memInner, memFile, rescue).load())
+        RescuedMemoryPersistence(memInner, memFile, rescue).save(items.take(3))
+        assertTrue(logs.any { it.contains("write unavailable") })
+
+        assertEquals(items, Install(vault).memory.load())
     }
 }

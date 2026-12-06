@@ -65,6 +65,8 @@ internal class MemoryRescue(
     private var fetchFailed = false
     private var saved: MemorySnapshot? = null
     @Volatile private var lastDigest: String? = null
+    /** The generation of the copy in the vault (0 or 1); the next copy goes under the other one. */
+    @Volatile private var lastGen: Int? = null
     private val pending = AtomicBoolean(false)
 
     /** The copy in the vault, read once per process; null when there is none or it cannot be read. */
@@ -121,7 +123,8 @@ internal class MemoryRescue(
         fetchFailed = false
         saved = null
         lastDigest = null
-        try { vault()?.delete(listOf(META) + chunkKeys(MAX_CHUNKS)) }
+        lastGen = null
+        try { vault()?.delete(listOf(META) + allChunkKeys()) }
         catch (e: Exception) { log("memory rescue: clear unavailable ${e.javaClass.simpleName}") }
     }
 
@@ -135,10 +138,14 @@ internal class MemoryRescue(
             log("memory rescue: too_large bytes=${gz.size} items=${snapshot.memory.size}+${snapshot.profile.size}")
             return
         }
-        chunks.forEachIndexed { i, bytes -> v.write(chunkKey(i), bytes) }
-        v.write(META, "$VERSION;${chunks.size};$digest".toByteArray(Charsets.UTF_8))
-        val stale = (chunks.size until MAX_CHUNKS).map(::chunkKey)
-        if (stale.isNotEmpty()) runCatching { v.delete(stale) }
+        // The new copy goes under the other generation's keys and the meta switches to it only once every chunk is in:
+        // a write that fails halfway leaves the meta on the old copy, whole.
+        val gen = if (lastGen == 0) 1 else 0
+        chunks.forEachIndexed { i, bytes -> v.write(chunkKey(gen, i), bytes) }
+        v.write(META, "$VERSION;${chunks.size};$digest;$gen".toByteArray(Charsets.UTF_8))
+        lastGen = gen
+        val stale = (chunks.size until MAX_CHUNKS).map { chunkKey(gen, it) } + (0 until MAX_CHUNKS).map { chunkKey(1 - gen, it) }
+        runCatching { v.delete(stale) }
         lastDigest = digest
         saved = snapshot
         log("memory rescue: mirrored items=${snapshot.memory.size}+${snapshot.profile.size} bytes=${gz.size} chunks=${chunks.size}")
@@ -146,32 +153,37 @@ internal class MemoryRescue(
 
     private fun read(): MemorySnapshot? {
         val v = vault() ?: return null
-        val got = v.read(listOf(META) + chunkKeys(MAX_CHUNKS), READ_TIMEOUT_MS)
+        val got = v.read(listOf(META) + allChunkKeys(), READ_TIMEOUT_MS)
         val meta = got[META]?.toString(Charsets.UTF_8) ?: return null
         val parts = meta.split(';')
         val count = parts.getOrNull(1)?.toIntOrNull()
-        if (parts.size != 3 || parts[0] != VERSION || count == null || count !in 1..MAX_CHUNKS) {
+        val gen = parts.getOrNull(3)?.toIntOrNull()
+        if (parts.size != 4 || parts[0] != VERSION || count == null || count !in 1..MAX_CHUNKS || gen == null || gen !in 0..1) {
             log("memory rescue: unknown copy ignored"); return null
         }
         val out = ByteArrayOutputStream()
-        for (i in 0 until count) out.write(got[chunkKey(i)] ?: run { log("memory rescue: incomplete copy ignored"); return null })
+        for (i in 0 until count) out.write(got[chunkKey(gen, i)] ?: run { log("memory rescue: incomplete copy ignored"); return null })
         val gz = out.toByteArray()
         if (sha256(gz) != parts[2]) { log("memory rescue: damaged copy ignored"); return null }
         lastDigest = parts[2]
+        lastGen = gen
         return json.decodeFromString(MemorySnapshot.serializer(), gunzip(gz).toString(Charsets.UTF_8))
     }
 
     companion object {
         const val META = "manus_mika_memory_v1"
-        const val VERSION = "1"
-        /** 1 meta + 8 chunks of 4 KiB (gzipped: far more than Mika's own full-memory budget) + the link's one entry, under Block Store's 16. */
-        const val MAX_CHUNKS = 8
+        const val VERSION = "2"
+        /**
+         * Chunks of 4 KiB per generation (gzipped: far more than Mika's own full-memory budget). Two generations plus
+         * the meta plus the link's one entry stay within Block Store's 16 entries.
+         */
+        const val MAX_CHUNKS = 7
         const val READ_TIMEOUT_MS = 5_000L
 
         private val json = Json { ignoreUnknownKeys = true; encodeDefaults = true }
 
-        fun chunkKey(i: Int) = "${META}_$i"
-        private fun chunkKeys(n: Int) = (0 until n).map(::chunkKey)
+        fun chunkKey(gen: Int, i: Int) = "${META}_${gen}_$i"
+        private fun allChunkKeys() = (0..1).flatMap { g -> (0 until MAX_CHUNKS).map { chunkKey(g, it) } }
 
         private fun gzip(bytes: ByteArray): ByteArray =
             ByteArrayOutputStream().also { o -> GZIPOutputStream(o).use { it.write(bytes) } }.toByteArray()
