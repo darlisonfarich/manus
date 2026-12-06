@@ -86,6 +86,24 @@ object AppCopies {
         return users.filter { verdict(it, current, group) == Verdict.Copy }.map { it.id }
     }
 
+    /**
+     * Build 68 (owner, 06/12): the users that are a copy in every way but are stopped right now (Xiaomi stops the dual-apps
+     * user 999 when nothing of it ran for a while). The helper may start one before opening an app in it: it would read
+     * [Verdict.Copy] once running and unlocked. A private, hidden, guest, paused (quiet) or unlinked user never is.
+     */
+    fun startable(current: Int, users: List<User>): List<Int> {
+        val group = groupOf(current, users)
+        return users.filter {
+            verdict(it, current, group) == Verdict.Stopped && verdict(it.copy(running = true, unlocked = true), current, group) == Verdict.Copy
+        }.map { it.id }
+    }
+
+    /** Why [userId] is or is not a usable copy, as the verdict's lower-case name ("copy", "stopped", ...); "absent" when not listed. */
+    fun reason(current: Int, users: List<User>, userId: Int): String {
+        val group = groupOf(current, users)
+        return users.firstOrNull { it.id == userId }?.let { verdict(it, current, group).name.lowercase() } ?: "absent"
+    }
+
     /** 给诊断信息的一行:每份别的用户的编号、标记(和系统给的标记名)、类型、资料组、上级、判定;不含名字和装了什么。 */
     fun summary(current: Int, users: List<User>): String {
         val group = groupOf(current, users)

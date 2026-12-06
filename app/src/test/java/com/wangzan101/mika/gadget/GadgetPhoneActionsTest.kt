@@ -201,6 +201,19 @@ class GadgetPhoneActionsTest {
         assertFalse(line, "window" in line)
     }
 
+    @Test fun aVersionRefusalTellsTheMuseWhichVersionToOpen() {
+        // Build 68 (owner, 06/12): the owner chooses per app which version the agent uses.
+        fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
+        val copy = err("""{"ok":false,"error":"main_copy_reserved","executed":false,"useUser":999}""")
+        assertEquals(ErrorCode.EXECUTOR_ERROR, copy.code)
+        assertTrue(copy.detail!!, copy.detail!!.endsWith("; use user 999"))
+        assertTrue(copy.detail!!, copy.detail!!.length <= 200)
+        val normal = err("""{"ok":false,"error":"normal_version_chosen","executed":false,"useUser":999}""")
+        assertTrue(normal.detail!!, normal.detail!!.startsWith("normal_version_chosen: ") && "without user" in normal.detail!! && "999" !in normal.detail!!)
+        // A user that is not a plain number is never written out.
+        assertFalse(err("""{"ok":false,"error":"main_copy_reserved","executed":false,"useUser":"x"}""").detail!!.contains("use user"))
+    }
+
     @Test fun screenActionsDeclareTheScreenArgument() {
         val specs = GadgetPhoneActions.specs({ "scope" }) { _, _ -> JsonObject(emptyMap()) }.associateBy { it.name }
         for (name in listOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",

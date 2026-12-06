@@ -279,8 +279,19 @@ class RoutedShell(
 
     override fun startApp(displayId: Int, packageName: String): Int = on(displayId).startApp(displayId, packageName)
     override fun restartApp(displayId: Int, packageName: String): Int = on(displayId).restartApp(displayId, packageName)
-    override fun startAppInUser(displayId: Int, packageName: String, userId: Int, cold: Boolean): Int =
-        on(displayId).startAppInUser(displayId, packageName, userId, cold)
+    /**
+     * Build 68 (diagnosis of 06/12): a copy that does not open says, in the link log, who answered (the helper or the
+     * app's own route), on which screen (and how it was made) and with which code, instead of a bare copy_not_found.
+     */
+    override fun startAppInUser(displayId: Int, packageName: String, userId: Int, cold: Boolean): Int {
+        val shell = on(displayId)
+        val code = shell.startAppInUser(displayId, packageName, userId, cold)
+        if (code != ShellService.START_OK && code != ShellService.START_OK_COLD_IGNORED) runCatching {
+            note("shell: start_in_user $packageName@u$userId display=$displayId mode=${displayMode(displayId) ?: "unknown"} " +
+                "shell=${if (shell === inApp) "in_app" else "helper"} helper=${if (helperUp()) "up" else "down"} code=$code")
+        }
+        return code
+    }
     override fun startView(displayId: Int, action: String?, uri: String?, packageName: String?): Int =
         on(displayId).startView(displayId, action, uri, packageName)
     override fun startShare(displayId: Int, packageName: String, text: String): Int = on(displayId).startShare(displayId, packageName, text)
