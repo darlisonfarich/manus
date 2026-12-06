@@ -377,7 +377,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val agentPackages = agentApps(link.owner).map { it.first }.toSet()
         val session = sessions[link.owner]?.takeIf { it.link === link && !it.main && it.sourcesCurrent() }
         val reading = try {
-            GadgetNowPlaying.resolve(raw, agentPackages, access, labelFor = { GadgetNowPlaying.label(context, it) }) {
+            // Build 71: helper up but its media-session read failed is its own named refusal —
+            // helper_required would blame a missing helper that is standing right there.
+            GadgetNowPlaying.resolve(
+                raw, agentPackages, access,
+                labelFor = { GadgetNowPlaying.label(context, it) },
+                unavailableReason = if (helper != null && raw == null) "helper_media_sessions_failed" else "helper_required",
+            ) {
                 // One checked peek, extracted on the phone; no session, no fallback (and no invented none).
                 session?.let { s -> reader(s).peekOnce { snapshot -> GadgetNowPlaying.fromSnapshot(snapshot, access) { GadgetNowPlaying.label(context, it) } } }
             }

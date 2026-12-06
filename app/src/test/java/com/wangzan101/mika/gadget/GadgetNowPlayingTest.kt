@@ -189,6 +189,29 @@ class GadgetNowPlayingTest {
         assertEquals("Da Tela", fromScreen.title)
     }
 
+    @Test fun helperUpButSessionsFailedRefusesWithNamedReason() = runBlocking {
+        // Build 71: ajudante de pé, leitura das sessões falhou (raw null) e nenhum player visível:
+        // a recusa nomeia a falha, não culpa um ajudante ausente. E o fallback ainda responde
+        // quando há player visível — o motivo só aparece sem fonte nenhuma.
+        try {
+            GadgetNowPlaying.resolve(
+                null, emptySet(), AppAccessState(), labelFor = { null }, nowElapsedMs = 0,
+                unavailableReason = "helper_media_sessions_failed",
+            ) { null }
+            fail("failed session read must refuse")
+        } catch (e: CommandException) {
+            assertEquals(ErrorCode.UNAVAILABLE, e.code)
+            assertEquals("helper_media_sessions_failed", e.detail)
+        }
+        val fromScreen = GadgetNowPlaying.resolve(
+            null, emptySet(), AppAccessState(), labelFor = { null }, nowElapsedMs = 0,
+            unavailableReason = "helper_media_sessions_failed",
+        ) {
+            NowPlaying.Reading(true, NowPlaying.State.PLAYING, title = "Da Tela", source = NowPlaying.Source.ACCESSIBILITY)
+        }
+        assertEquals("Da Tela", fromScreen.title)
+    }
+
     @Test fun fallbackExtractsWithOneCheckedPeekAndSameGates() = runBlocking {
         val peeks = AtomicInteger()
         val snapshot = ScreenSnapshot(

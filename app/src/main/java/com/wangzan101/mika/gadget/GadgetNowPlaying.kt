@@ -20,7 +20,10 @@ import com.wangzan101.mika.core.uistate.ScreenSnapshot
  * AppAccess antes de título/artista/nome do app serem lidos — bloqueado recusa sem vazar nada e sem
  * reportar outro player permitido no lugar. Sem fonte nenhuma (sem ajudante e sem player visível) a
  * resposta é unavailable helper_required, nunca um state=none inventado; none só com evidência
- * (ajudante leu e não há sessão, e o fallback não achou player).
+ * (ajudante leu e não há sessão, e o fallback não achou player). Build 71: ajudante de pé mas a
+ * leitura das sessões falhou (neste aparelho o shell não tem MEDIA_CONTENT_CONTROL e a rota Binder
+ * lançava SecurityException; o ajudante agora cai para o `dumpsys media_session`) é
+ * unavailable helper_media_sessions_failed — falha nomeada, não "sem ajudante".
  */
 internal object GadgetNowPlaying {
 
@@ -36,27 +39,37 @@ internal object GadgetNowPlaying {
         val speeds: List<Float>?,
     )
 
-    /** O Bundle da transação 55 em arrays; null quando não dá para ler (sem ajudante ou leitura falhou). */
+    /**
+     * O Bundle da transação 55 em arrays; null quando não dá para ler (sem ajudante ou leitura
+     * falhou). Build 71, alinhamento: `states` é obrigatório (o ajudante sempre manda) — ausente ou
+     * com tamanho diferente de `packages` é falha (null), nunca evidência de "nenhuma sessão" nem
+     * estado inventado por índice. Array opcional com tamanho divergente é descartado inteiro
+     * (null): título/tempo de outro índice não pode colar na sessão selecionada.
+     */
     fun fromBundle(bundle: Bundle?): RawSessions? {
         val b = bundle ?: return null
         val packages = runCatching { b.getStringArray("packages") }.getOrNull() ?: return null
+        val states = runCatching { b.getIntArray("states") }.getOrNull() ?: return null
+        if (states.size != packages.size) return null
+        fun <T> aligned(values: List<T>?): List<T>? = values?.takeIf { it.size == packages.size }
         return RawSessions(
             packages = packages.toList(),
-            states = runCatching { b.getIntArray("states") }.getOrNull()?.toList() ?: emptyList(),
-            titles = runCatching { b.getStringArray("titles") }.getOrNull()?.toList(),
-            artists = runCatching { b.getStringArray("artists") }.getOrNull()?.toList(),
-            positions = runCatching { b.getLongArray("positions") }.getOrNull()?.toList(),
-            durations = runCatching { b.getLongArray("durations") }.getOrNull()?.toList(),
-            positionUpdatedAts = runCatching { b.getLongArray("positionUpdatedAts") }.getOrNull()?.toList(),
-            speeds = runCatching { b.getFloatArray("speeds") }.getOrNull()?.toList(),
+            states = states.toList(),
+            titles = aligned(runCatching { b.getStringArray("titles") }.getOrNull()?.toList()),
+            artists = aligned(runCatching { b.getStringArray("artists") }.getOrNull()?.toList()),
+            positions = aligned(runCatching { b.getLongArray("positions") }.getOrNull()?.toList()),
+            durations = aligned(runCatching { b.getLongArray("durations") }.getOrNull()?.toList()),
+            positionUpdatedAts = aligned(runCatching { b.getLongArray("positionUpdatedAts") }.getOrNull()?.toList()),
+            speeds = aligned(runCatching { b.getFloatArray("speeds") }.getOrNull()?.toList()),
         )
     }
 
     /**
      * Resolve a resposta: sessão selecionada (janela do agente > tocando > mais recente; sessão
      * STATE_NONE nunca é selecionada), senão o [fallback] de acessibilidade (só evidência
-     * positiva), senão none com evidência ou a recusa helper_required sem fonte. [labelFor] só é
-     * chamado depois do AppAccess aprovar o pacote.
+     * positiva), senão none com evidência ou a recusa [unavailableReason] sem fonte (build 71: o
+     * host passa helper_media_sessions_failed quando o ajudante está de pé mas a leitura das
+     * sessões falhou). [labelFor] só é chamado depois do AppAccess aprovar o pacote.
      */
     suspend fun resolve(
         raw: RawSessions?,
@@ -64,6 +77,7 @@ internal object GadgetNowPlaying {
         access: AppAccessState,
         labelFor: (String) -> String?,
         nowElapsedMs: Long = SystemClock.elapsedRealtime(),
+        unavailableReason: String = "helper_required",
         fallback: suspend () -> NowPlaying.Reading?,
     ): NowPlaying.Reading {
         val candidates = raw?.packages?.mapIndexed { i, pkg ->
@@ -97,7 +111,7 @@ internal object GadgetNowPlaying {
         }
         if (fromScreen != null) return fromScreen
         if (raw != null) return NowPlaying.Reading.none("no_media_session")
-        throw CommandException(ErrorCode.UNAVAILABLE, "helper_required")
+        throw CommandException(ErrorCode.UNAVAILABLE, unavailableReason)
     }
 
     /**
