@@ -1535,7 +1535,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // Build 68: a batch step opening an app reaches here without the single call's routing; a single call was routed
         // already and is not read twice (review A, item 8).
         val (routedArgs, copyRefusal) = if (routed) rawArgs to null else routeCopy(s, external, rawArgs)
-        if (copyRefusal != null || routedArgs == null) return GerIntentAttempt.Done(fail(copyRefusal ?: "copy_not_found"))
+        if (copyRefusal != null || routedArgs == null) return GerIntentAttempt.Done(copyRefusal ?: fail("copy_not_found"))
         val args = routedArgs
         // A batch step of volume or media (build 61): the phone's, like the single call, never a key on a screen.
         if (external in AUDIO_TOOLS) {
