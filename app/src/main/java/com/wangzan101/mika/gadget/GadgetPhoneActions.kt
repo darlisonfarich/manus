@@ -281,6 +281,9 @@ internal object GadgetPhoneActions {
             // The wait ended on a resource that never freed (task_running, host_busy, slot_budget_exhausted): still a
             // timeout, but one that says what held it. Nothing was executed, so the detail is safe to name.
             reason == "wait_timeout" -> CommandResult.Err(ErrorCode.TIMEOUT, cause?.takeIf { SAFE_CODE.matches(it) })
+            // Build 68: a copy (or the agent's window) is missing something the phone can get back by itself or with the
+            // helper (the helper, the list of copies, the copy's user): nothing ran, so unavailable, explained, and never cached.
+            reason in MISSING_SOMETHING -> CommandResult.Err(ErrorCode.UNAVAILABLE, explained(reason!!))
             // No app-only route for this key and no helper running.
             reason == "helper_required" -> CommandResult.Err(ErrorCode.UNAVAILABLE, "helper_required")
             // An opening that did not reach the virtual screen (cold start: no display, no owner, cold service). The
@@ -304,6 +307,12 @@ internal object GadgetPhoneActions {
      */
     internal fun explained(code: String): String = EXPLANATIONS[code]?.let { "$code: $it" } ?: code
 
+    /**
+     * Build 68 (coordinator, 06/12): codes that mean "something is missing right now", not "it went wrong": they leave as
+     * unavailable (with their explanation) instead of executor_error.
+     */
+    internal val MISSING_SOMETHING = setOf("copy_needs_helper", "copy_list_unreadable", "copy_unavailable", "app_closed_helper_lost")
+
     /** Fixed, ASCII, short: detail is cut at 200 characters by the dispatcher. */
     internal val EXPLANATIONS: Map<String, String> = mapOf(
         "app_not_found" to "the phone found no screen to open for this app in that copy (user); check phone.list_apps",
@@ -315,6 +324,7 @@ internal object GadgetPhoneActions {
         "copy_needs_helper" to "opening another copy of an app needs the Mika helper running",
         "copy_unavailable" to "that copy is listed no more (its user stopped); ask the owner",
         "copy_choice_required" to "the app has more than one copy; pass user from phone.list_apps",
+        "app_closed_helper_lost" to "the Mika helper restarted and the app in your window closed with it; open the app again",
         "main_copy_reserved" to "the owner's own copy is kept for the owner; open the other copy (user from phone.list_apps)",
     )
 
