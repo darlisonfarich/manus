@@ -489,7 +489,7 @@ private fun MikaRoot(
             ManusHomeScreen(
                 status = status,
                 taskBusy = taskBusy,
-                onStopTask = { app.taskState.runs.value.forEach { TaskService.cancel(app, it.key) } },
+                onStopTask = { app.followUpQueue.changes.value.forEach { app.followUpQueue.cancel(it.id) }; app.taskState.runs.value.forEach { TaskService.cancel(app, it.key) } },
                 onOpenPhoneSetup = { setupRepair = false; nav.push(Route.PhoneSetup) },
                 diagnostics = { Diagnostics.render(DiagnosticsCollector.collect(context, status)) },
                 onBack = back,
