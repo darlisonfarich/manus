@@ -246,15 +246,17 @@ class AdbConnectPortTest {
     }
 
     @Test
-    fun manualPortIsTriedLastWithoutScanningAndCachedOnSuccess() = runTest {
+    fun manualPortIsTriedFirstWithoutMdnsOrScanningAndCachedOnSuccess() = runTest {
         val scanner = FakeScanner(mapOf("127.0.0.1" to listOf(41235)), setOf(AdbEndpoint("127.0.0.1", 41235)))
-        val cache = Cache()
+        val cache = Cache(3000)
         val seen = mutableListOf<ConnectCandidates>()
         val port = AdbConnectPort(
-            { null }, { _, _ -> emptyList() }, cache, report = { seen += it },
+            { 4000 }, { _, _ -> mdnsAsked++; listOf(5000) }, cache, report = { seen += it },
             scan = LocalPortScan(scanner, { listOf("127.0.0.1") }), manual = { 43000 },
         )
         assertEquals("conn@43000", port.connect(opener(43000)))
+        assertEquals(listOf(43000), attempts)
+        assertEquals(0, mdnsAsked)
         assertTrue(scanner.swept.isEmpty())
         assertEquals(43000, cache.port)
         assertEquals(ConnectCandidates(0, 0, 0, connected = true, manual = true), seen.single())

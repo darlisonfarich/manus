@@ -78,6 +78,10 @@ class PhoneSetupCopyTest {
         assertEquals(1, ConnectPortInput.parse("1"))
         assertEquals(65535, ConnectPortInput.parse("65535"))
         for (bad in listOf("", " ", "0", "65536", "70000", "abc", "41a35", "-1", "192.0.2.10:")) assertNull(bad, ConnectPortInput.parse(bad))
+        assertEquals("41235", ConnectPortInput.format("41235"))
+        assertEquals("192.0.2.10:41235", ConnectPortInput.format("192 0 2 10 41235"))
+        assertEquals("192.0.2.10:41235", ConnectPortInput.format("192.0.2.10:41235"))
+        assertEquals("192.0.2.10:41235", ConnectPortInput.format("１９２ ０ ２ １０ ４１２３５"))
     }
 
     @Test

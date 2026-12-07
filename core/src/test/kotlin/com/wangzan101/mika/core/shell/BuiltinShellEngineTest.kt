@@ -436,7 +436,7 @@ class BuiltinShellEngineTest {
     }
 
     @Test
-    fun afterTheBackoffAPairedMikaOnWifiKeepsRetryingSlowly() = runTest {
+    fun afterTheBackoffAutomaticRetriesStop() = runTest {
         platform.pairedFlag = true
         platform.launchResults += List(10) { AdbConnectionException.Reason.CONNECT_FAILED }
         val e = engine()
@@ -445,20 +445,14 @@ class BuiltinShellEngineTest {
         advanceTimeBy(6_001)
         assertEquals(3, launches())
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
-        // Backoff used up: one try a minute, without limit (adbd can take long to settle after a reboot)
-        advanceTimeBy(59_998)
+        // Backoff used up: automatic attempts stop in Failed (manual port remains usable).
+        advanceTimeBy(10 * 60_000L)
         assertEquals(3, launches())
-        advanceTimeBy(2)
-        assertEquals(4, launches())
-        advanceTimeBy(6 * 60_000L)
-        assertEquals(10, launches())
-        advanceUntilIdle()
-        assertEquals(11, launches())
-        assertEquals(BuiltinShellStatus.Running, e.status.value)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
     }
 
     @Test
-    fun theUserCanRetryDuringTheSlowRetries() = runTest {
+    fun theUserCanRetryAfterAutomaticRetriesStop() = runTest {
         platform.pairedFlag = true
         platform.launchResults += List(3) { AdbConnectionException.Reason.CONNECT_FAILED }
         val e = engine()
@@ -471,7 +465,26 @@ class BuiltinShellEngineTest {
     }
 
     @Test
-    fun aNeedDoesNotWaitForTheSlowRetry() = runTest {
+    fun cancelAutoConnectStopsRetriesUntilExplicitRetry() = runTest {
+        platform.pairedFlag = true
+        platform.launchResults += List(3) { AdbConnectionException.Reason.CONNECT_FAILED }
+        val e = engine()
+        e.start()
+        advanceTimeBy(3_001)
+        assertEquals(1, launches())
+        e.cancelAutoConnect()
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
+        advanceTimeBy(10 * 60_000L)
+        e.need()
+        e.wifiAvailable()
+        runCurrent()
+        assertEquals(1, launches())
+        e.retry()
+        assertEquals(2, launches())
+    }
+
+    @Test
+    fun aNeedCanRestartAfterAutomaticRetriesStop() = runTest {
         platform.pairedFlag = true
         platform.launchResults += List(4) { AdbConnectionException.Reason.CONNECT_FAILED }
         val e = engine()
@@ -482,12 +495,10 @@ class BuiltinShellEngineTest {
         e.need()
         runCurrent()
         assertEquals(4, launches())
-        // Failed again: still slow (the backoff does not start over on a need)
-        advanceTimeBy(59_000)
+        // Failed again: no automatic loop resumes.
+        advanceTimeBy(10 * 60_000L)
         assertEquals(4, launches())
-        advanceTimeBy(1_001)
-        assertEquals(5, launches())
-        assertEquals(BuiltinShellStatus.Running, e.status.value)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
     }
 
     @Test
@@ -1237,7 +1248,7 @@ class BuiltinShellEngineTest {
     }
 
     @Test
-    fun theSwitchStaysOnThroughSlowRetries() = runTest {
+    fun theSwitchStaysOnWhenAutomaticRetriesStop() = runTest {
         platform.pairedFlag = true
         platform.wireless = false
         platform.launchResults += List(4) { AdbConnectionException.Reason.CONNECT_FAILED }
@@ -1251,7 +1262,7 @@ class BuiltinShellEngineTest {
         assertEquals(true, platform.wireless)
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
         advanceTimeBy(60_000)
-        assertEquals(4, launches())
+        assertEquals(3, launches())
         assertEquals(1, switchWrites)
     }
 }

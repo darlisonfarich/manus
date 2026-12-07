@@ -52,6 +52,7 @@ class PhoneSetupScreenTest {
             onDiagnostics = if (diagnostics) ({ calls += "diagnostics" }) else null,
             scanning = scanning,
             onConnectPort = { calls += "port $it" },
+            onCancelAutoConnect = { calls += "cancelAuto" },
         )
     }
 
@@ -87,9 +88,10 @@ class PhoneSetupScreenTest {
     fun workingOffersLaterAndShowsPortSearch() {
         show(SetupInputs(true, true, BuiltinShellStatus.Connecting), scanning = true)
         compose.onNodeWithText(PhoneSetupCopy.SCANNING_PORTS).assertIsDisplayed()
-        compose.onNodeWithTag("setup-connect-port").assertDoesNotExist()
+        compose.onNodeWithTag("setup-connect-port").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("setup-connect-cancel-auto").performScrollTo().performClick()
         compose.onNodeWithTag("setup-later").assertIsDisplayed().performClick()
-        assertEquals(listOf("close"), calls)
+        assertEquals(listOf("cancelAuto", "close"), calls)
     }
 
     /** 失败在配对一步(码不对)时不给填连接端口,「稍后再说」照样在。 */
