@@ -237,7 +237,7 @@ fun ManusHomeScreen(
         run {
             val canStop = taskBusy || (link != null && link != SupervisorState.STOPPED) ||
                 (phase != GadgetLink.Phase.OFF && phase != GadgetLink.Phase.PAIRED && phase != GadgetLink.Phase.ERROR)
-            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                 MikaButton(
                     "PARAR",
                     {
@@ -262,15 +262,15 @@ fun ManusHomeScreen(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ManusTab.entries.forEach { t ->
-                val selected = t == tab
+                val isSelected = t == tab
                 Column(
                     Modifier.weight(1f).heightIn(min = 56.dp)
-                        .background(if (selected) c.accentSoft else c.surface, RoundedCornerShape(14.dp))
-                        .border(1.dp, if (selected) c.accent else c.edge, RoundedCornerShape(14.dp))
+                        .background(if (isSelected) c.accentSoft else c.surface, RoundedCornerShape(14.dp))
+                        .border(1.dp, if (isSelected) c.accent else c.edge, RoundedCornerShape(14.dp))
                         .clickable { tab = t }
                         .padding(vertical = 8.dp)
                         .testTag("manus-tab-${t.name}")
-                        .semantics(mergeDescendants = true) { contentDescription = "Aba ${t.label}"; role = Role.Tab; selected = selected },
+                        .semantics(mergeDescendants = true) { contentDescription = "Aba ${t.label}"; role = Role.Tab; selected = isSelected },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
@@ -282,12 +282,12 @@ fun ManusHomeScreen(
                             ManusTab.Diagnostico -> "≡"
                         },
                         style = MikaType.BodyStrong,
-                        color = if (selected) c.accent else c.ink2,
+                        color = if (isSelected) c.accent else c.ink2,
                     )
                     Text(
                         t.label,
-                        style = if (selected) MikaType.BodyStrong else MikaType.Body,
-                        color = if (selected) c.ink else c.ink2,
+                        style = if (isSelected) MikaType.BodyStrong else MikaType.Body,
+                        color = if (isSelected) c.ink else c.ink2,
                     )
                 }
             }
@@ -366,8 +366,10 @@ private fun InicioTab(
         modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("manus-search"),
     )
     val results = ManusSearch.search(query)
-    if (results.isEmpty()) {
-        Text("Não achei. Tente: parear, som, zap, erro.", style = MikaType.Body, color = c.ink2)
+    if (query.isBlank()) {
+        Text("Digite: parear, zap, bateria, erro…", style = MikaType.Body, color = c.ink2)
+    } else if (results.isEmpty()) {
+        Text("Não achei. Tente: parear, zap, erro.", style = MikaType.Body, color = c.ink2)
         MikaButton("Ver diagnóstico", { onOpenFunction(ManusTab.Diagnostico) }, Modifier.fillMaxWidth().heightIn(min = 56.dp), kind = ButtonKind.Tonal)
     } else {
         results.forEach { f ->
