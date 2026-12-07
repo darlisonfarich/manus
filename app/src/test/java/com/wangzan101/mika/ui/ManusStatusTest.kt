@@ -74,11 +74,29 @@ class ManusStatusTest {
     }
 
     @Test fun buscaIgnoraAcentoEAchaSinonimo() {
-        assertTrue(ManusSearch.search("musica").any { it.nome.contains("Som") })
+        assertTrue(ManusSearch.search("").isEmpty())
         assertTrue(ManusSearch.search("zap").any { it.nome.contains("Controle") })
-        assertTrue(ManusSearch.search("print").any { it.nome.contains("Captura") })
+        assertTrue(ManusSearch.search("controle celular").any { it.nome.contains("Controle") })
         assertTrue(ManusSearch.search("diagnóstico").any { it.nome == "Diagnóstico" })
         assertTrue(ManusSearch.search("xyzzy").isEmpty())
+    }
+
+    @Test fun snapshotIncompletoNuncaPronto() {
+        assertEquals("NÃO VERIFICADO", ManusStatus.verdict(ManusSnapshot(emptyList(), true)).titulo)
+        assertEquals("NÃO VERIFICADO", ManusStatus.verdict(ManusSnapshot(allOk().drop(1), true)).titulo)
+    }
+
+    @Test fun degradanteSoBateria() {
+        val legs = allOk().map {
+            if (it.leg == ManusLeg.Ajudante) leg(it.leg, LegState.Falhou, degradante = true) else it
+        }
+        assertEquals("AJUDANTE PARADO", ManusStatus.verdict(ManusSnapshot(legs, true)).titulo)
+    }
+
+    @Test fun tarefaRodandoNaoEhPronto() {
+        val v = ManusStatus.verdict(ManusSnapshot(allOk(), true, tarefaRodando = true))
+        assertEquals("TRABALHANDO", v.titulo)
+        assertFalse(v.pronto)
     }
 
     @Test fun instalacaoGuiadaMarcaConcluidos() {

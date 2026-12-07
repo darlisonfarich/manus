@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -29,12 +30,16 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -42,6 +47,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.darlisonfarich.gadgetlink.GadgetStateSnapshot
 import com.darlisonfarich.gadgetlink.noise.SupervisorState
+import com.wangzan101.mika.core.shell.BackgroundSurvival
 import com.wangzan101.mika.core.shell.BuiltinShellStatus
 import com.wangzan101.mika.gadget.GadgetBackgroundState
 import com.wangzan101.mika.gadget.GadgetLink
@@ -77,7 +83,7 @@ fun ManusHomeScreen(
 ) {
     val c = MikaTheme.colors
     val context = LocalContext.current
-    var tab by remember { mutableStateOf(ManusTab.Inicio) }
+    var tab by rememberSaveable { mutableStateOf(ManusTab.Inicio) }
     var generation by remember { mutableIntStateOf(0) }
     var showDiagnostics by remember { mutableStateOf(false) }
     val phase by GadgetLink.phase.collectAsState()
@@ -85,16 +91,28 @@ fun ManusHomeScreen(
 
     // Leitura real das pernas; até terminar, o título é NÃO VERIFICADO.
     val snapshot by produceState<ManusSnapshot?>(null, generation, phase, link, status, taskBusy) {
+        value = null
         value = withContext(Dispatchers.IO) {
-            val paired = runCatching { GadgetStateSnapshot.isPaired(GadgetLink.state(context)) }.getOrDefault(false)
-            val control = runCatching { GadgetPhoneAccess.controlEnabled(context) }.getOrDefault(false)
+            val paired = runCatching { GadgetStateSnapshot.isPaired(GadgetLink.state(context)) }.getOrNull()
+            val control = runCatching { GadgetPhoneAccess.controlEnabled(context) }.getOrNull()
+            val writes = runCatching { GadgetPhoneAccess.writesEnabled(context) }.getOrNull()
             val battery = GadgetBackgroundState.batteryUnrestricted(context)
             ManusSnapshot(
                 legs = listOf(
                     ManusLegStatus(
                         ManusLeg.Pareamento,
-                        if (paired || phase == GadgetLink.Phase.PAIRED) LegState.Ok else LegState.Falhou,
-                        if (paired) "Pareamento salvo neste celular." else "Este celular ainda não pareou com o Muse.",
+                        when {
+                            link == SupervisorState.INVALID_PAIRING || link == SupervisorState.NOT_PAIRED -> LegState.Falhou
+                            paired == null && phase != GadgetLink.Phase.PAIRED -> LegState.NaoTestado
+                            paired == true || phase == GadgetLink.Phase.PAIRED -> LegState.Ok
+                            else -> LegState.Falhou
+                        },
+                        when {
+                            link == SupervisorState.INVALID_PAIRING -> "O pareamento salvo não serve mais. Pareie de novo."
+                            paired == true || phase == GadgetLink.Phase.PAIRED -> "Pareamento salvo neste celular."
+                            paired == null -> "Não consegui conferir o pareamento."
+                            else -> "Este celular ainda não pareou com o Muse."
+                        },
                     ),
                     ManusLegStatus(
                         ManusLeg.Conexao,
@@ -111,8 +129,17 @@ fun ManusHomeScreen(
                     ),
                     ManusLegStatus(
                         ManusLeg.Controle,
-                        if (control) LegState.Ok else LegState.Falhou,
-                        if (control) "O agente pode ver e usar este celular." else "O agente não pode usar este celular.",
+                        when {
+                            control == null || writes == null -> LegState.NaoTestado
+                            control && writes -> LegState.Ok
+                            else -> LegState.Falhou
+                        },
+                        when {
+                            control == null || writes == null -> "Não consegui conferir o controle."
+                            control && writes -> "O agente pode ver e usar este celular."
+                            control -> "Só observação: a escrita está desligada."
+                            else -> "O agente não pode usar este celular."
+                        },
                     ),
                     ManusLegStatus(
                         ManusLeg.Ajudante,
@@ -121,22 +148,31 @@ fun ManusHomeScreen(
                     ),
                     ManusLegStatus(
                         ManusLeg.Acessibilidade,
-                        if (status.accessibility == AccessibilityState.On) LegState.Ok else LegState.Falhou,
-                        if (status.accessibility == AccessibilityState.On) "Acessibilidade ligada." else "Falta permitir a acessibilidade.",
+                        if (status.accessibility == AccessibilityState.On && status.sdkInt >= 31) LegState.Ok else LegState.Falhou,
+                        when {
+                            status.sdkInt < 31 -> "Este Android é antigo demais para o controle."
+                            status.accessibility == AccessibilityState.On -> "Acessibilidade ligada."
+                            status.accessibility == AccessibilityState.EnabledNotRunning -> "Ligada nas configurações, mas parada. Desligue e ligue de novo."
+                            else -> "Falta permitir a acessibilidade."
+                        },
                     ),
                     ManusLegStatus(
                         ManusLeg.Notificacoes,
-                        if (status.notificationsAllowed) LegState.Ok else LegState.Falhou,
-                        if (status.notificationsAllowed) "Notificações permitidas." else "Notificações desligadas.",
+                        if (status.notificationsAllowed && !status.attentionLowered && !status.resultLowered) LegState.Ok else LegState.Falhou,
+                        when {
+                            !status.notificationsAllowed -> "Notificações desligadas."
+                            status.attentionLowered || status.resultLowered -> "Canal de aviso rebaixado: pode não aparecer."
+                            else -> "Notificações permitidas."
+                        },
                     ),
                     ManusLegStatus(
                         ManusLeg.Bateria,
+                        if (battery == "yes") LegState.Ok else LegState.Falhou,
                         when (battery) {
-                            "yes" -> LegState.Ok
-                            "no" -> LegState.Falhou
-                            else -> LegState.NaoTestado
+                            "yes" -> "Bateria sem restrição."
+                            "no" -> "O sistema pode matar o Manus em segundo plano."
+                            else -> "Não consegui conferir a bateria."
                         },
-                        if (battery == "yes") "Bateria sem restrição." else "O sistema pode matar o Manus em segundo plano.",
                         degradante = true,
                     ),
                 ),
@@ -157,16 +193,16 @@ fun ManusHomeScreen(
     val snap = snapshot ?: ManusSnapshot(emptyList(), verificado = false, tarefaRodando = taskBusy)
     val verdict = ManusStatus.verdict(snap)
 
-    Column(Modifier.fillMaxSize().background(c.bg).statusBarsPadding()) {
+    Column(Modifier.fillMaxSize().background(c.bg).statusBarsPadding().imePadding()) {
         Row(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            MikaButton("Voltar", onBack, Modifier.testTag("manus-back"), kind = ButtonKind.Tonal)
+            MikaButton("Voltar", onBack, Modifier.heightIn(min = 56.dp).testTag("manus-back"), kind = ButtonKind.Tonal)
             Spacer(Modifier.weight(1f))
             Text("Manus", style = MikaType.Title, color = c.ink)
             Spacer(Modifier.weight(1f))
-            MikaButton("Verificar", { generation++ }, Modifier.testTag("manus-verify"), kind = ButtonKind.Tonal)
+            MikaButton("Verificar", { generation++ }, Modifier.heightIn(min = 56.dp).testTag("manus-verify"), kind = ButtonKind.Tonal)
         }
 
         Column(
@@ -177,7 +213,7 @@ fun ManusHomeScreen(
                 ManusTab.Inicio -> InicioTab(
                     verdict = verdict,
                     snapshot = snap,
-                    onNext = { tab = verdict.proximaAba },
+                    onNext = { if (verdict.proximoPasso == "Verificar agora") generation++ else tab = verdict.proximaAba },
                     onOpenFunction = { tab = it },
                 )
                 ManusTab.Conectar -> {
@@ -197,8 +233,10 @@ fun ManusHomeScreen(
             Spacer(Modifier.height(8.dp))
         }
 
-        // PARAR sempre visível quando algo está rodando ou conectado.
-        if (taskBusy || link != null) {
+        // PARAR sempre visível e achável.
+        run {
+            val canStop = taskBusy || (link != null && link != SupervisorState.STOPPED) ||
+                (phase != GadgetLink.Phase.OFF && phase != GadgetLink.Phase.PAIRED && phase != GadgetLink.Phase.ERROR)
             Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
                 MikaButton(
                     "PARAR",
@@ -211,7 +249,9 @@ fun ManusHomeScreen(
                     },
                     Modifier.fillMaxWidth().heightIn(min = 56.dp).testTag("manus-stop")
                         .semantics { contentDescription = "Parar a tarefa e o link" },
+                    enabled = canStop,
                 )
+                if (!canStop) Text("Nada rodando agora.", style = MikaType.Body, color = c.ink2)
             }
         }
 
@@ -230,7 +270,7 @@ fun ManusHomeScreen(
                         .clickable { tab = t }
                         .padding(vertical = 8.dp)
                         .testTag("manus-tab-${t.name}")
-                        .semantics { contentDescription = "Aba ${t.label}" },
+                        .semantics(mergeDescendants = true) { contentDescription = "Aba ${t.label}"; role = Role.Tab; selected = selected },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.Center,
                 ) {
@@ -317,7 +357,7 @@ private fun InicioTab(
     }
 
     // Busca de função por sinônimo.
-    var query by remember { mutableStateOf("") }
+    var query by rememberSaveable { mutableStateOf("") }
     OutlinedTextField(
         value = query,
         onValueChange = { query = it },
@@ -341,12 +381,19 @@ private fun PermissoesTab(snapshot: ManusSnapshot, onOpenPhoneSetup: () -> Unit)
     val c = MikaTheme.colors
     Text("Permissões", style = MikaType.LargeTitle, color = c.ink)
     Text("Uma de cada vez. Volte aqui que eu confiro sozinho.", style = MikaType.Body, color = c.ink2)
+    val context = LocalContext.current
     snapshot.legs.filter { it.leg.tab == ManusTab.Permissoes }.forEach { leg ->
         BigCard(
             title = "${stateMark(leg.state)} ${leg.leg.label}",
             detail = leg.detail,
             highlighted = leg.state == LegState.Falhou,
-            onClick = onOpenPhoneSetup,
+            onClick = {
+                when (leg.leg) {
+                    ManusLeg.Bateria -> GadgetBackgroundState.open(context, BackgroundSurvival.SurvivalSetting.BatteryUnrestricted)
+                    ManusLeg.Notificacoes -> GadgetBackgroundState.open(context, BackgroundSurvival.SurvivalSetting.AppDetails)
+                    else -> onOpenPhoneSetup()
+                }
+            },
         )
     }
     MikaButton(
@@ -396,7 +443,7 @@ private fun BigCard(title: String, detail: String, highlighted: Boolean, onClick
             .border(if (highlighted) 2.dp else 1.dp, if (highlighted) c.accent else c.edge, RoundedCornerShape(16.dp))
             .clickable { onClick() }
             .padding(horizontal = 16.dp, vertical = 12.dp)
-            .semantics { contentDescription = "$title. $detail" },
+            .semantics(mergeDescendants = true) { contentDescription = "$title. $detail" },
         verticalArrangement = Arrangement.Center,
     ) {
         Text(title, style = MikaType.BodyStrong, color = c.ink)

@@ -60,7 +60,9 @@ data class ManusVerdict(
 
 object ManusStatus {
     fun verdict(s: ManusSnapshot): ManusVerdict {
-        if (!s.verificado) {
+        val complete = s.legs.map { it.leg }.toSet() == ManusLeg.entries.toSet() &&
+            s.legs.size == ManusLeg.entries.size
+        if (!s.verificado || !complete) {
             return ManusVerdict(
                 titulo = "NÃO VERIFICADO",
                 motivo = "Ainda não conferi de verdade.",
@@ -71,7 +73,7 @@ object ManusStatus {
             )
         }
         val falhas = s.legs.filter { it.state == LegState.Falhou }
-        val bloqueantes = falhas.filter { !it.degradante }
+        val bloqueantes = falhas.filter { !(it.degradante && it.leg == ManusLeg.Bateria) }
         val naoTestadas = s.legs.filter { it.state == LegState.NaoTestado }
         val quando = s.verificadoAs?.let { " Conferido às $it." } ?: ""
         return when {
@@ -91,7 +93,7 @@ object ManusStatus {
                 motivo = "Falta conferir: ${naoTestadas.first().leg.label.lowercase()}.$quando",
                 proximoPasso = "Verificar agora",
                 proximaAba = ManusTab.Diagnostico,
-                problemas = naoTestadas.size,
+                problemas = falhas.size + naoTestadas.size,
                 pronto = false,
             )
             falhas.isNotEmpty() -> ManusVerdict(
@@ -100,6 +102,14 @@ object ManusStatus {
                 proximoPasso = passoDaCausa(falhas.first().leg),
                 proximaAba = falhas.first().leg.tab,
                 problemas = falhas.size,
+                pronto = false,
+            )
+            s.tarefaRodando -> ManusVerdict(
+                titulo = "TRABALHANDO",
+                motivo = "Tarefa rodando agora.$quando",
+                proximoPasso = null,
+                proximaAba = ManusTab.Inicio,
+                problemas = 0,
                 pronto = false,
             )
             else -> ManusVerdict(
@@ -140,8 +150,8 @@ object ManusStatus {
             "Parear com o Muse" to ok(ManusLeg.Pareamento),
             "Conectar" to ok(ManusLeg.Conexao),
             "Ligar o controle do celular" to ok(ManusLeg.Controle),
-            "Permitir acessibilidade e notificações" to (ok(ManusLeg.Acessibilidade) && ok(ManusLeg.Notificacoes)),
             "Ligar o ajudante" to ok(ManusLeg.Ajudante),
+            "Permitir acessibilidade e notificações" to (ok(ManusLeg.Acessibilidade) && ok(ManusLeg.Notificacoes)),
         )
     }
 }
@@ -159,8 +169,6 @@ object ManusSearch {
         ManusFunction("Parear", "Ligar este celular ao Muse", ManusTab.Conectar, listOf("pareamento", "bluetooth", "codigo")),
         ManusFunction("Conectar", "Entrar no Muse agora", ManusTab.Conectar, listOf("conexao", "ligar", "online")),
         ManusFunction("Controle do celular", "O agente ver e usar o celular", ManusTab.Conectar, listOf("controle", "telefone", "zap", "whatsapp")),
-        ManusFunction("Som e volume", "Música e volume pelo agente", ManusTab.Conectar, listOf("som", "musica", "volume", "tocar")),
-        ManusFunction("Captura de tela", "Ver a tela pelo agente", ManusTab.Diagnostico, listOf("captura", "print", "tela", "foto")),
         ManusFunction("Acessibilidade", "Permissão para tocar na tela", ManusTab.Permissoes, listOf("acessibilidade", "permissao", "tocar")),
         ManusFunction("Notificações", "Avisos do Manus", ManusTab.Permissoes, listOf("notificacao", "aviso", "alerta")),
         ManusFunction("Bateria", "Não deixar o sistema matar o Manus", ManusTab.Permissoes, listOf("bateria", "segundo plano", "autostart")),
@@ -176,11 +184,11 @@ object ManusSearch {
 
     fun search(query: String): List<ManusFunction> {
         val q = normalize(query)
-        if (q.isEmpty()) return functions
+        if (q.isEmpty()) return emptyList()
+        val terms = q.split(Regex("\\s+")).filter { it.isNotEmpty() }
         return functions.filter { f ->
-            normalize(f.nome).contains(q) ||
-                normalize(f.detalhe).contains(q) ||
-                f.sinonimos.any { normalize(it).contains(q) || q.contains(normalize(it)) }
+            val hay = normalize(f.nome + " " + f.detalhe + " " + f.sinonimos.joinToString(" "))
+            terms.all { hay.contains(it) }
         }
     }
 }

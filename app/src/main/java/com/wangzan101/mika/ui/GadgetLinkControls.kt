@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -36,7 +37,6 @@ import com.wangzan101.mika.gadget.GadgetPhoneAccess
 import com.wangzan101.mika.mcp.AgentAppVersion
 import com.wangzan101.mika.mcp.AgentAppVersions
 import com.wangzan101.mika.ui.components.ButtonKind
-import com.wangzan101.mika.ui.components.ButtonSize
 import com.wangzan101.mika.ui.components.MikaButton
 import com.wangzan101.mika.ui.components.MikaSwitch
 import com.wangzan101.mika.ui.theme.MikaTheme
@@ -96,7 +96,7 @@ fun GadgetLinkControls(reload: () -> Unit, onOpenHelperSetup: () -> Unit = {}) {
     }
 
     Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
-        Text("Gadget link (spike) — ${phase.label}", style = MikaType.Caption, color = c.ink3)
+        Text("Pareamento — ${phase.label}", style = MikaType.Caption, color = c.ink3)
         Text("Muse — ${GadgetLink.linkLabel(linkState, GadgetLink.linkDetail)}", style = MikaType.Caption, color = c.ink3)
         Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             MikaButton(
@@ -220,9 +220,8 @@ fun GadgetLinkControls(reload: () -> Unit, onOpenHelperSetup: () -> Unit = {}) {
             MikaButton(
                 if (versionsOpen) "Fechar" else "Escolher",
                 { versionsOpen = !versionsOpen; versions = GadgetPhoneAccess.agentVersionChoices(context) },
-                Modifier.testTag("gadget-link-agent-versions"),
+                Modifier.heightIn(min = 56.dp).testTag("gadget-link-agent-versions"),
                 kind = ButtonKind.Tonal,
-                size = ButtonSize.Small,
                 enabled = phoneControl,
             )
         }
@@ -254,9 +253,8 @@ fun GadgetLinkControls(reload: () -> Unit, onOpenHelperSetup: () -> Unit = {}) {
                                     Toast.LENGTH_LONG,
                                 ).show()
                             },
-                            Modifier.padding(start = 6.dp).testTag("gadget-link-agent-version-${app.pkg}-${option.key}"),
+                            Modifier.padding(start = 6.dp).heightIn(min = 56.dp).testTag("gadget-link-agent-version-${app.pkg}-${option.key}"),
                             kind = if (option == current) ButtonKind.Primary else ButtonKind.Tonal,
-                            size = ButtonSize.Small,
                             enabled = phoneControl,
                         )
                     }
@@ -309,7 +307,7 @@ fun GadgetLinkControls(reload: () -> Unit, onOpenHelperSetup: () -> Unit = {}) {
         // Segundo plano: o que o sistema precisa deixar ligado para o link seguir vivo com o Manus fechado. O usuário faz
         // isto UMA vez; os botões só abrem a tela certa (HyperOS primeiro, Android puro depois).
         Text(
-            "Segundo plano — bateria sem otimização: ${GadgetBackgroundState.batteryUnrestricted(context)} · notificações: ${GadgetBackgroundState.notificationsAllowed(context)}",
+            "Segundo plano — bateria sem restrição: ${if (GadgetBackgroundState.batteryUnrestricted(context) == "yes") "sim" else "não"} · notificações: ${if (GadgetBackgroundState.notificationsAllowed(context) == "yes") "sim" else "não"}",
             style = MikaType.Caption, color = c.ink3, modifier = Modifier.padding(top = 10.dp),
         )
         Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
