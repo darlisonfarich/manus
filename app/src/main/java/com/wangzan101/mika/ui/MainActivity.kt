@@ -435,6 +435,7 @@ private fun MikaRoot(
                 onBrowser = { nav.pushFromDrawer(Route.Browser) },
                 onScreens = { nav.pushFromDrawer(Route.Screens) },
                 onAbout = { nav.pushFromDrawer(Route.About) },
+                onManus = { nav.pushFromDrawer(Route.Manus) },
                 updateAvailable = AboutCopy.drawerDot(updateState),
                 reopen = nav.reopenDrawer,
                 onReopened = nav::drawerReopened,
@@ -483,6 +484,17 @@ private fun MikaRoot(
         Route.SpeechModel -> SpeechModelScreen(store, onBack = back)
         Route.VoiceMode -> VoiceModeScreen(onBack = back)
         Route.SamWake -> SamWakeScreen(onBack = back)
+        Route.Manus -> {
+            val taskBusy by app.taskState.busy.collectAsState()
+            ManusHomeScreen(
+                status = status,
+                taskBusy = taskBusy,
+                onStopTask = { TaskService.cancel(app) },
+                onOpenPhoneSetup = { setupRepair = false; nav.push(Route.PhoneSetup) },
+                diagnostics = { Diagnostics.render(DiagnosticsCollector.collect(context, status)) },
+                onBack = back,
+            )
+        }
         Route.About -> AboutScreen(
             versionName = BuildConfig.VERSION_NAME, build = BuildConfig.GIT_HASH, beta = BuildConfig.BETA,
             update = updateState,
