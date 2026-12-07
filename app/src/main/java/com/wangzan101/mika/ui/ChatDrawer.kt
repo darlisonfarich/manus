@@ -213,6 +213,7 @@ fun ChatDrawer(
     onSettings: () -> Unit,
     onOpen: (DrawerConversation) -> Unit,
     onAbout: () -> Unit = {},
+    onManus: () -> Unit = {},
     /** 完全退出 Mika(先问一句)。 */
     onQuit: () -> Unit = {},
     /** 有新版本:「关于 Mika」带小红点。 */
@@ -243,6 +244,7 @@ fun ChatDrawer(
             }
         }
         Column(Modifier.padding(horizontal = 12.dp, vertical = 6.dp)) {
+            NavEntry(MikaIcons.Info, "Manus", onClick = onManus)
             NavEntry(MikaIcons.New, stringResource(R.string.chat_new), enabled = canSwitch, onClick = onNew)
             NavEntry(MikaIcons.Clock, stringResource(R.string.drawer_plans), onClick = onPlans)
             NavEntry(MikaIcons.Heart, stringResource(R.string.memory_and_skills), onClick = onMemory)
@@ -496,6 +498,7 @@ fun ChatWithDrawer(
     onScreens: () -> Unit = {},
     onSettings: () -> Unit,
     onAbout: () -> Unit = {},
+    onManus: () -> Unit = {},
     /** 有新版本:侧栏「关于 Mika」带小红点。 */
     updateAvailable: Boolean = false,
     /** 从侧栏进去的页面刚退回来:当场打开侧栏,回到进去之前的样子。 */
@@ -598,6 +601,7 @@ fun ChatWithDrawer(
                     onBrowser = { leave(onBrowser) },
                     onScreens = { leave(onScreens) },
                     onAbout = { leave(onAbout) },
+                    onManus = { leave(onManus) },
                     onQuit = { leave { confirmingQuit = true } },
                     aboutDot = updateAvailable,
                     onActions = { item, bounds -> if (item.id != null) acting = item to bounds },
