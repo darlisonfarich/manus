@@ -225,6 +225,7 @@ fun PhoneSetupScreen(status: SystemStatus, repair: Boolean, onFix: (Fix) -> Unit
                 phone.shellManager.connectWithPort(port)
             }
         },
+        onCancelAutoConnect = { phone.shellControl.cancelAutoConnect() },
         usbCommand = usbCommand,
         onAskUsb = { usbAsked = true },
         onCopyUsbCommand = copyUsbCommand,
@@ -266,6 +267,7 @@ fun PhoneSetupContent(
     onDiagnostics: (() -> Unit)? = null,
     scanning: Boolean = false,
     onConnectPort: ((Int) -> Unit)? = null,
+    onCancelAutoConnect: (() -> Unit)? = null,
     usbCommand: String? = null,
     onAskUsb: () -> Unit = {},
     onCopyUsbCommand: () -> Unit = {},
@@ -313,6 +315,12 @@ fun PhoneSetupContent(
                                 )
                                 val working = step == SetupStep.Connect && view.phase == SetupPhase.Working
                                 if (working) WorkingLine(scanning)
+                                val manualAvailable = step == SetupStep.Connect &&
+                                    (view.phase == SetupPhase.Working ||
+                                        view.failure?.reason == BuiltinShellFailure.ConnectFailed)
+                                if (manualAvailable) onConnectPort?.let {
+                                    ConnectPort(it, onCancelAutoConnect = if (working) onCancelAutoConnect else null)
+                                }
                                 if (usbCommand != null && (step == view.current || working)) {
                                     if (view.usbFallback) UsbStartCard(view.restart, usbCommand, onCopyUsbCommand)
                                     else if (step == SetupStep.WirelessDebugging) LinkText(PhoneSetupCopy.USB_ASK, "setup-usb-ask", onAskUsb)
@@ -449,8 +457,6 @@ private fun CurrentStepBody(
         if (f.fix != BuiltinShellFix.RunUsbCommand || !view.usbFallback) {
             PillButton(PhoneSetupCopy.fixLabel(f.fix), primary = true, tag = "setup-fix") { onFailureFix(f.fix) }
         }
-        // 自动找不到端口:让用户照着「无线调试」页面填
-        if (step == SetupStep.Connect && f.reason == BuiltinShellFailure.ConnectFailed) onConnectPort?.let { ConnectPort(it) }
         if (view.phase == SetupPhase.Failed) onDiagnostics?.let { LinkText(PhoneSetupCopy.DIAGNOSTICS, "setup-diagnostics-failed", it) }
     }
     // 没成功时最可能的原因在前面哪一步:说清楚,给回去的按钮
@@ -598,31 +604,48 @@ private fun ManualCode(askPort: Boolean, onSubmit: (String, Int?) -> Unit) {
     }
 }
 
-/** 用户填的无线调试端口:可能整段粘了「IP 地址和端口」(取最后一个冒号后面)、带空格或全角数字;不在 1–65535 为 null。 */
+/** Manual port input: port only, or pasted/typed IP:port with dots/colon formatted automatically. */
 internal object ConnectPortInput {
+    private fun normalized(text: String): String =
+        text.map { c -> if (c in '０'..'９') '0' + (c - '０') else if (c == '：') ':' else c }.joinToString("")
+
+    fun format(text: String): String {
+        val clean = normalized(text).filter { it.isDigit() || it == '.' || it == ':' || it.isWhitespace() }
+        val groups = clean.split(Regex("[^0-9]+")).filter { it.isNotEmpty() }
+        return when {
+            groups.isEmpty() -> ""
+            groups.size == 1 && '.' !in clean && ':' !in clean -> groups[0].take(5)
+            groups.size <= 4 -> groups.joinToString(".") { it.take(3) }
+            else -> groups.take(4).joinToString(".") { it.take(3) } + ":" + groups.drop(4).joinToString("").take(5)
+        }
+    }
+
     fun parse(text: String): Int? {
-        val tail = text.substringAfterLast(':').substringAfterLast('：')
-        val digits = tail.filterNot { it.isWhitespace() }.map { c -> if (c in '０'..'９') '0' + (c - '０') else c }.joinToString("")
+        val tail = normalized(text).substringAfterLast(':')
+        val digits = tail.filterNot { it.isWhitespace() }
         return PairingCode.port(digits)
     }
 }
 
 /** 连不上时的兜底:填「无线调试」页面上的端口,点「连接」。 */
 @Composable
-private fun ConnectPort(onConnect: (Int) -> Unit) {
+private fun ConnectPort(onConnect: (Int) -> Unit, onCancelAutoConnect: (() -> Unit)? = null) {
     var port by rememberSaveable { mutableStateOf("") }
     var invalid by remember { mutableStateOf(false) }
     OutlinedTextField(
-        port, { port = it; invalid = false }, Modifier.fillMaxWidth().padding(top = 10.dp).keepsKeyboard().testTag("setup-connect-port"),
+        port, { port = ConnectPortInput.format(it); invalid = false }, Modifier.fillMaxWidth().padding(top = 10.dp).keepsKeyboard().testTag("setup-connect-port"),
         label = { Text(PhoneSetupCopy.CONNECT_PORT_LABEL) },
         supportingText = { Text(if (invalid) PhoneSetupCopy.PORT_INVALID else PhoneSetupCopy.CONNECT_PORT_HINT, color = if (invalid) MikaTheme.colors.bad else MikaTheme.colors.ink3) },
         singleLine = true, isError = invalid,
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
     )
-    PillButton(PhoneSetupCopy.CONNECT_PORT_SUBMIT, primary = false, tag = "setup-connect-port-submit") {
+    PillButton(PhoneSetupCopy.CONNECT_PORT_SUBMIT, primary = true, tag = "setup-connect-port-submit") {
         val p = ConnectPortInput.parse(port)
         invalid = p == null
         if (p != null) onConnect(p)
+    }
+    onCancelAutoConnect?.let {
+        PillButton(PhoneSetupCopy.CONNECT_CANCEL_AUTO, primary = false, tag = "setup-connect-cancel-auto", onClick = it)
     }
 }
 

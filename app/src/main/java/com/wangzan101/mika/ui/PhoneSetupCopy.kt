@@ -119,6 +119,7 @@ object PhoneSetupCopy {
     val CONNECT_PORT_LABEL: String get() = tr(R.string.phone_connect_port_label)
     val CONNECT_PORT_HINT: String get() = tr(R.string.phone_connect_port_hint)
     val CONNECT_PORT_SUBMIT: String get() = tr(R.string.phone_connect_port_submit)
+    val CONNECT_CANCEL_AUTO: String get() = tr(R.string.phone_connect_cancel_auto)
     val SUCCESS_LINE: String get() = tr(R.string.phone_success)
     /** 成功页底部的提醒:手机重启后怎么让助手回来,看它上次是怎么起的。 */
     fun successNote(restart: HelperRestart): String =

@@ -126,6 +126,7 @@
     <string name="phone_scanning_ports">Looking for the Wireless debugging port on this phone…</string>
     <string name="phone_connect_port_label">Enter the Wireless debugging port</string>
     <string name="phone_connect_port_hint">On the “Wireless debugging” page, the number after the colon in “IP address &amp; port”, e.g. 41235</string>
+    <string name="phone_connect_cancel_auto">Cancel automatic attempt</string>
     <string name="phone_connect_port_submit">Connect</string>
     <string name="fail_usb_stopped">Phone helper stopped</string>
     <string name="fail_usb_stopped_body">It was started with the USB start command, so it doesn’t come back by itself (for example after the phone restarts). Run the command below again and phone control is back.</string>
