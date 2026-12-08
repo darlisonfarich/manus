@@ -127,6 +127,9 @@ interface BuiltinShellControl {
     /** Para a tentativa automática em curso e as próximas, até um [retry] explícito (ex.: porta manual). */
     fun cancelAutoConnect() {}
 
+    /** Modo Banco: cancela tentativas e para o helper, sem apagar pareamento. */
+    fun pauseForBank() { cancelAutoConnect() }
+
     /** 删除配对钥匙、停掉助手、撤销助手给 Mika 的授权;之后状态是 [BuiltinShellStatus.NotPaired]。 */
     suspend fun unpair()
 }

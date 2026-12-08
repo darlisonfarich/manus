@@ -41,6 +41,11 @@ class FakeBuiltinShellControl(
         }
     }
 
+    override fun pauseForBank() {
+        calls += "pauseForBank"
+        cancelAutoConnect()
+    }
+
     override suspend fun unpair() {
         calls += "unpair"
         status.value = BuiltinShellStatus.NotPaired

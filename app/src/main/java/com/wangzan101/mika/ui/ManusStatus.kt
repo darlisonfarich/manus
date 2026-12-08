@@ -174,6 +174,7 @@ object ManusSearch {
         ManusFunction("Bateria", "Não deixar o sistema matar o Manus", ManusTab.Permissoes, listOf("bateria", "segundo plano", "autostart")),
         ManusFunction("Ajudante", "Controle interno do app", ManusTab.Permissoes, listOf("ajudante", "helper", "instalar", "configurar")),
         ManusFunction("Diagnóstico", "O que está de pé e o que caiu", ManusTab.Diagnostico, listOf("diagnostico", "erro", "problema", "registro", "log")),
+        ManusFunction("Modo Banco", "Pausar acessibilidade, overlay e helper", ManusTab.Inicio, listOf("banco", "nubank", "pausar", "seguranca")),
         ManusFunction("Parar", "Parar a tarefa e o link", ManusTab.Inicio, listOf("parar", "cancelar", "pausar", "stop")),
     )
 

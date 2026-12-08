@@ -101,15 +101,15 @@ class BuiltinShellEngineTest {
 
     private val platform = FakePlatform()
 
+    private var bank = false
     private fun TestScope.engine(
         backoff: Backoff = Backoff(baseMs = 1_000, maxMs = 8_000, maxAttempts = 3),
         autoOn: WirelessDebuggingAutoOn? = null,
     ) =
         BuiltinShellEngine(
-            // 不用 backgroundScope:advanceUntilIdle 不等后台任务,看门狗的重试会被跳过
             platform, helper, CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
             StandardTestDispatcher(testScheduler), backoff,
-            graceMs = 3_000, handoffTimeoutMs = 10_000, autoOn = autoOn,
+            graceMs = 3_000, handoffTimeoutMs = 10_000, autoOn = autoOn, bankMode = { bank },
         )
 
     /** 替用户打开无线调试:写的是假平台的开关;[revert] 为 true 时像不允许的 Wi-Fi 那样,写完马上被系统拨回。 */
@@ -481,6 +481,27 @@ class BuiltinShellEngineTest {
         assertEquals(1, launches())
         e.retry()
         assertEquals(2, launches())
+    }
+
+    @Test
+    fun bankModeStopsHelperAndBlocksRetryUntilExit() = runTest {
+        platform.pairedFlag = true
+        val e = engine()
+        e.start()
+        advanceUntilIdle()
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+        bank = true
+        helper.value = null
+        e.pauseForBank()
+        assertTrue("stop" in platform.calls)
+        e.retry()
+        e.need()
+        advanceTimeBy(10 * 60_000L)
+        assertEquals(1, launches())
+        bank = false
+        e.retry()
+        assertEquals(2, launches())
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
     }
 
     @Test

@@ -136,6 +136,7 @@ class BuiltinShellEngine(
     private val localPortFastPolls: Int = 12,
     /** Kept for constructor compatibility; automatic retries now stop when [backoff] is used up. */
     @Suppress("unused") private val slowRetryMs: Long = 60_000,
+    private val bankMode: () -> Boolean = { false },
 ) : BuiltinShellControl {
     private val _status = MutableStateFlow(initialStatus())
     override val status: StateFlow<BuiltinShellStatus> = _status.asStateFlow()
@@ -240,7 +241,7 @@ class BuiltinShellEngine(
 
     /** 有人要用助手却没有:没在起、也没排着重试就马上起一次(排着的是 [slowRetryMs] 那种慢的,就提前到现在)。 */
     fun need() {
-        if (helper.value != null || !selfStart() || autoConnectCancelled) return
+        if (helper.value != null || !selfStart() || autoConnectCancelled || bankMode()) return
         synchronized(this) { if (retryJob?.isActive == true) return }
         if (launchLock.isLocked) return
         schedule(0)
@@ -366,7 +367,7 @@ class BuiltinShellEngine(
 
     /** Next [launchOnce] in [ms]. Safe from inside a running [launchOnce] (does not cancel the current job). */
     private fun retryIn(ms: Long) = synchronized(this) {
-        if (autoConnectCancelled) return@synchronized
+        if (autoConnectCancelled || bankMode()) return@synchronized
         retryJob = scope.launch {
             delay(ms)
             launchOnce()
@@ -375,11 +376,19 @@ class BuiltinShellEngine(
 
     @Synchronized
     private fun schedule(delayMs: Long) {
-        if (autoConnectCancelled) return
+        if (autoConnectCancelled || bankMode()) return
         retryJob?.cancel()
         retryJob = scope.launch {
             delay(delayMs)
             launchOnce()
+        }
+    }
+
+    override fun pauseForBank() {
+        cancelAutoConnect()
+        runCatching { platform.stopHelper() }
+        if (helper.value == null && platform.paired()) {
+            _status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed)
         }
     }
 
@@ -398,7 +407,7 @@ class BuiltinShellEngine(
         val thisJob = currentCoroutineContext()[Job]
         synchronized(this@BuiltinShellEngine) { launchJob = thisJob }
         try {
-        if (helper.value != null || autoConnectCancelled) return@withLock
+        if (helper.value != null || autoConnectCancelled || bankMode()) return@withLock
         // A stale helper upgrading itself needs neither su nor adbd: give its successor time to hand off.
         platform.selfUpgradeWaitMs().takeIf { it > 0 }?.let { wait ->
             _status.value = BuiltinShellStatus.Connecting
@@ -476,7 +485,7 @@ class BuiltinShellEngine(
     /** Failure: retry only within the bounded [backoff]; then stop in Failed so manual port stays usable. */
     private fun failed(failure: BuiltinShellFailure) {
         _status.value = BuiltinShellStatus.Failed(failure)
-        if (autoConnectCancelled) return
+        if (autoConnectCancelled || bankMode()) return
         val next = synchronized(this) { ++failures }
         val delayMs = if (BuiltinShellFailures.retryable(failure)) backoff.delayAfter(next) else null
         if (delayMs == null) {
@@ -599,6 +608,10 @@ class BuiltinShellEngine(
     }
 
     override suspend fun retry() {
+        if (bankMode()) {
+            cancelAutoConnect()
+            return
+        }
         synchronized(this) {
             failures = 0
             autoConnectCancelled = false
