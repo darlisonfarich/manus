@@ -358,7 +358,8 @@ class BuiltinShellEngine(
         val left = auto.notAllowedLeftMs() ?: return
         if (!platform.paired() || !platform.wifiConnected()) return
         synchronized(this) {
-            if (lapseRetried || autoConnectCancelled) return
+            if (lapseRetried || autoConnectCancelled || bankMode() || autoStopped) return
+            retryJob?.cancel()
             retryJob = scope.launch {
                 // Past the lapse: the block is timed on the wall clock, delay() on another clock, and a wake-up a
                 // moment early would find the block still on and spend the one retry for nothing.
@@ -372,6 +373,7 @@ class BuiltinShellEngine(
     /** Next [launchOnce] in [ms]. Safe from inside a running [launchOnce] (does not cancel the current job). */
     private fun retryIn(ms: Long) = synchronized(this) {
         if (autoConnectCancelled || bankMode() || autoStopped) return@synchronized
+        retryJob?.cancel()
         retryJob = scope.launch {
             delay(ms)
             launchOnce()

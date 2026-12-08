@@ -237,7 +237,19 @@ fun ManusHomeScreen(
                         }
                         generation++
                     },
-                    onNext = { if (verdict.proximoPasso == "Verificar agora") generation++ else tab = verdict.proximaAba },
+                    onNext = {
+                        when {
+                            bankState.active -> {
+                                bankState = phone.shellManager.exitBankMode()
+                                if (com.wangzan101.mika.settings.FeatureFlags.get(context).bankLinkWasOn()) {
+                                    runCatching { GadgetLink.connect(context) }
+                                }
+                                generation++
+                            }
+                            verdict.proximoPasso == "Verificar agora" -> generation++
+                            else -> tab = verdict.proximaAba
+                        }
+                    },
                     onOpenFunction = { tab = it },
                 )
                 ManusTab.Conectar -> {

@@ -73,6 +73,7 @@ class BuiltinShellRecovery(
         RecoveryPermissions(
             { runner.takeIf { control.status.value == BuiltinShellStatus.Running || control.paired } }, settings, app.packageName,
             holdsWriteSecureSettings = ::canWriteSecure,
+            allowed = { !FeatureFlags.get(app).bankMode() },
         )
     }
 
