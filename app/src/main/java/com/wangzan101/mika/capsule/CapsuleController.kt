@@ -242,7 +242,7 @@ class CapsuleController(
     fun start() {
         val screen = DeviceStateWatcher(context) { -1 }
         // 用户点了「完全退出」:按开关关着算,直到用户重新打开 Mika([resume] 清掉标记后再亮出来)
-        val mode = combine(flags.capsuleModeChanges(), flags.quitChanges()) { m, quit -> if (quit) CapsuleMode.Off else m }
+        val mode = combine(flags.capsuleModeChanges(), flags.quitChanges(), flags.bankModeChanges()) { m, quit, bank -> if (quit || bank) CapsuleMode.Off else m }
         scope.launch {
             combine(
                 combine(runs(), combine(mode, flags.capsuleIdleOpacityChanges()) { m, o -> m to o }, foreground.visible, screen.locked, ScreenAccessibility.instance) { r, settings, f, l, a ->

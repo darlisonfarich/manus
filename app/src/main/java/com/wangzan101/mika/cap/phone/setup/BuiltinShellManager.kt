@@ -36,7 +36,11 @@ import com.wangzan101.mika.core.shell.WirelessDebuggingAutoOn
 import com.wangzan101.mika.core.shell.ShellCommandRunner
 import com.wangzan101.mika.core.shell.SuAnswer
 import com.wangzan101.mika.core.shell.SuProbe
+import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.shell.HelperHub
+import com.wangzan101.mika.core.shell.AccessibilityList
+import com.wangzan101.mika.core.shell.BuiltinShellStatus
+import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.cap.phone.shell.adb.AndroidAdb
 import com.wangzan101.mika.cap.phone.shell.adb.NsdAdbServiceFinder
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +51,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -114,7 +119,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
     val wirelessAutoOn: WirelessDebuggingAutoOn by lazy {
         WirelessDebuggingAutoOn(
             wants = {
-                BootRestore.autoOnWanted(
+                !FeatureFlags.get(app).bankMode() && BootRestore.autoOnWanted(
                     consent().wants(RecoveryCapability.AutoWirelessDebugging), bootRestoreUntil, SystemClock.elapsedRealtime(),
                 )
             },
@@ -128,6 +133,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
     val engine: BuiltinShellEngine by lazy {
         BuiltinShellEngine(
             platform, hub.shell, scope, Dispatchers.IO, autoOn = wirelessAutoOn,
+            bankMode = { FeatureFlags.get(app).bankMode() },
         )
     }
 
@@ -168,6 +174,59 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
     suspend fun connectWithPort(port: Int) {
         platform.manualPort.set(port)
         engine.retry()
+    }
+
+    data class BankModeState(
+        val active: Boolean,
+        val accessibilityOn: Boolean,
+        val helperRunning: Boolean,
+        val wirelessDebuggingOn: Boolean,
+        val usbDebuggingOn: Boolean,
+        val canWriteSecureSettings: Boolean,
+    ) {
+        val fullyPaused: Boolean get() = active && !accessibilityOn && !helperRunning && !wirelessDebuggingOn && !usbDebuggingOn
+    }
+
+    fun bankModeState(): BankModeState {
+        val flags = FeatureFlags.get(app)
+        val me = PermissionCommands.accessibilityService(app.packageName)
+        val listed = AccessibilityList.contains(
+            Settings.Secure.getString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), me,
+        )
+        return BankModeState(
+            active = flags.bankMode(),
+            accessibilityOn = listed || ScreenAccessibility.instance.value != null,
+            helperRunning = engine.status.value == BuiltinShellStatus.Running || hub.shell.value != null,
+            wirelessDebuggingOn = DeveloperSettings.wirelessDebugging(app.contentResolver),
+            usbDebuggingOn = DeveloperSettings.usbDebugging(app.contentResolver),
+            canWriteSecureSettings = app.checkSelfPermission(PermissionCommands.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED,
+        )
+    }
+
+    /** Um toque: flag primeiro (nada religa), para helper/link local, fecha overlay, desliga acessibilidade e wireless se puder. */
+    fun enterBankMode(): BankModeState {
+        val flags = FeatureFlags.get(app)
+        val wirelessWasOn = DeveloperSettings.wirelessDebugging(app.contentResolver)
+        flags.setBankMode(true, wirelessWasOn)
+        engine.pauseForBank()
+        runCatching { ScreenAccessibility.instance.value?.overlays()?.closeAll() }
+        runCatching { ScreenAccessibility.instance.value?.disableSelf() }
+        if (bankModeState().canWriteSecureSettings) {
+            DeveloperSettings.turnOffWirelessDebugging(app.contentResolver)
+        }
+        return bankModeState()
+    }
+
+    /** Retorno fácil: limpa flag, religa wireless se estava ligado e houver permissão, e pede helper de novo. */
+    fun exitBankMode(): BankModeState {
+        val flags = FeatureFlags.get(app)
+        val wirelessWasOn = flags.bankWirelessWasOn()
+        flags.setBankMode(false, wirelessWasOn)
+        if (wirelessWasOn && bankModeState().canWriteSecureSettings) {
+            DeveloperSettings.turnOnWirelessDebugging(app.contentResolver)
+        }
+        scope.launch { engine.retry() }
+        return bankModeState()
     }
 
     @Synchronized

@@ -84,7 +84,7 @@ class BuiltinShellRecovery(
         restart = { gap -> if (canWriteSecure()) restartDirectly(gap) else permissions.restartAccessibility(gap) },
         consent = { settings.consent.value },
         direct = ::canWriteSecure,
-        allowed = { !FeatureFlags.get(app).quitRequested() },
+        allowed = { !FeatureFlags.get(app).quitRequested() && !FeatureFlags.get(app).bankMode() },
     )
 
     private fun canWriteSecure() =
@@ -133,7 +133,8 @@ class BuiltinShellRecovery(
     fun start() {
         if (started) return
         started = true
-        val active = FeatureFlags.get(app).quitChanges().map { !it }
+        val flags = FeatureFlags.get(app)
+        val active = combine(flags.quitChanges(), flags.bankModeChanges()) { quit, bank -> !quit && !bank }
         scope.launch { permissions.applyWhenRunning(control.status, active) }
         val service = accessibility
         // 启动时看一眼:被强行停止后系统会把服务从列表里拿掉,或者在列表里却迟迟不绑定;记下来给诊断信息
