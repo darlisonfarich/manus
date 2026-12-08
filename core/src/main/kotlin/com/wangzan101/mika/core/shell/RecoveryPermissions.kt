@@ -181,6 +181,7 @@ class RecoveryPermissions(
             else RecoveryCapability.entries.filter { it.writesSecureSettings }.toSet()
         val current = store.consent.value
         for (c in current.copy(applied = current.applied - lost).pending) {
+            if (!allowed() && c == RecoveryCapability.Accessibility) continue
             val r = run(shell, listOf(c), on = true)
             if (r == PermissionResult.Done) store.save(store.consent.value.withApplied(c, true))
             else if (failure == null) failure = r
@@ -222,7 +223,10 @@ class RecoveryPermissions(
         try {
             val current = shell.exec(PermissionCommands.READ_ACCESSIBILITY)
             // 不在列表里(被强行停止时系统会拿掉):直接加上;在列表里却没绑定:去掉再加回,系统才会重新绑定
-            if (!AccessibilityList.contains(current, me)) return@withLock runAll(shell, PermissionCommands.writeAccessibility(AccessibilityList.with(current, me)))
+            if (!AccessibilityList.contains(current, me)) {
+                if (!allowed()) return@withLock PermissionResult.Done
+                return@withLock runAll(shell, PermissionCommands.writeAccessibility(AccessibilityList.with(current, me)))
+            }
             val removed = runAll(shell, PermissionCommands.writeAccessibility(AccessibilityList.without(current, me)))
             if (removed != PermissionResult.Done) return@withLock removed
             withContext(NonCancellable) {
