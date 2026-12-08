@@ -316,10 +316,9 @@ fun PhoneSetupContent(
                                 val working = step == SetupStep.Connect && view.phase == SetupPhase.Working
                                 if (working) WorkingLine(scanning)
                                 val manualAvailable = step == SetupStep.Connect &&
-                                    (view.phase == SetupPhase.Working ||
-                                        view.failure?.reason == BuiltinShellFailure.ConnectFailed)
+                                    (view.phase == SetupPhase.Working || view.failure != null)
                                 if (manualAvailable) onConnectPort?.let {
-                                    ConnectPort(it, onCancelAutoConnect = if (working) onCancelAutoConnect else null)
+                                    ConnectPort(it, onCancelAutoConnect = onCancelAutoConnect)
                                 }
                                 if (usbCommand != null && (step == view.current || working)) {
                                     if (view.usbFallback) UsbStartCard(view.restart, usbCommand, onCopyUsbCommand)
@@ -610,20 +609,33 @@ internal object ConnectPortInput {
         text.map { c -> if (c in '０'..'９') '0' + (c - '０') else if (c == '：') ':' else c }.joinToString("")
 
     fun format(text: String): String {
-        val clean = normalized(text).filter { it.isDigit() || it == '.' || it == ':' || it.isWhitespace() }
+        // Keep a trailing separator while typing (192. -> 192.) and never truncate:
+        // an invalid entry must stay visibly invalid instead of becoming another port.
+        val clean = normalized(text).replace(',', '.')
+            .filter { it.isDigit() || it == '.' || it == ':' || it.isWhitespace() }
+        val trailing = clean.isNotEmpty() && !clean.last().isDigit()
         val groups = clean.split(Regex("[^0-9]+")).filter { it.isNotEmpty() }
-        return when {
-            groups.isEmpty() -> ""
-            groups.size == 1 && '.' !in clean && ':' !in clean -> groups[0].take(5)
-            groups.size <= 4 -> groups.joinToString(".") { it.take(3) }
-            else -> groups.take(4).joinToString(".") { it.take(3) } + ":" + groups.drop(4).joinToString("").take(5)
+        if (groups.isEmpty()) return ""
+        val body = when {
+            groups.size == 1 && '.' !in clean && ':' !in clean && !clean.any { it.isWhitespace() } -> groups[0]
+            groups.size <= 4 -> groups.joinToString(".")
+            else -> groups.take(4).joinToString(".") + ":" + groups.drop(4).joinToString("")
         }
+        return if (trailing) body + (if (groups.size >= 4) ":" else ".") else body
     }
 
     fun parse(text: String): Int? {
-        val tail = normalized(text).substringAfterLast(':')
-        val digits = tail.filterNot { it.isWhitespace() }
-        return PairingCode.port(digits)
+        val clean = normalized(text).replace(',', '.').trim()
+        if (clean.isEmpty() || clean.any { !(it.isDigit() || it == '.' || it == ':' || it.isWhitespace()) }) return null
+        val groups = clean.split(Regex("[^0-9]+")).filter { it.isNotEmpty() }
+        if (groups.isEmpty() || clean.last().isDigit().not()) return null
+        val port = when {
+            groups.size == 1 -> groups[0]
+            groups.size == 5 -> groups[4]
+            else -> return null
+        }
+        if (port.length > 5) return null
+        return PairingCode.port(port)
     }
 }
 

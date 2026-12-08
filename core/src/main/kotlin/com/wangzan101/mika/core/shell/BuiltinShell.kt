@@ -130,6 +130,9 @@ interface BuiltinShellControl {
     /** Modo Banco: cancela tentativas e para o helper, sem apagar pareamento. */
     fun pauseForBank() { cancelAutoConnect() }
 
+    /** One explicit attempt (manual port); failure does not re-arm automatic retries. */
+    suspend fun retryOnce() { retry() }
+
     /** 删除配对钥匙、停掉助手、撤销助手给 Mika 的授权;之后状态是 [BuiltinShellStatus.NotPaired]。 */
     suspend fun unpair()
 }

@@ -192,9 +192,13 @@ fun ManusHomeScreen(
     }
 
     val snap = snapshot ?: ManusSnapshot(emptyList(), verificado = false, tarefaRodando = taskBusy)
-    val verdict = ManusStatus.verdict(snap)
+    val baseVerdict = ManusStatus.verdict(snap)
     val phone = remember { PhoneServices.of(context) }
     var bankState by remember(generation) { mutableStateOf(phone.shellManager.bankModeState()) }
+    val verdict = if (bankState.active) ManusVerdict(
+        "MODO BANCO", "Manus pausado de propósito. Isso não garante que o banco aceite.",
+        "Sair do Modo Banco", ManusTab.Inicio, 0, false,
+    ) else baseVerdict
 
     Column(Modifier.fillMaxSize().background(c.bg).statusBarsPadding().imePadding()) {
         Row(
@@ -225,6 +229,7 @@ fun ManusHomeScreen(
                             bankState = phone.shellManager.enterBankMode()
                         } else {
                             bankState = phone.shellManager.exitBankMode()
+                            runCatching { GadgetLink.connect(context) }
                         }
                         generation++
                     },
@@ -326,7 +331,7 @@ private fun InicioTab(
     val c = MikaTheme.colors
     val (bg, fg) = when {
         verdict.pronto -> c.okSoft to c.ink
-        verdict.titulo == "DEGRADADO" || verdict.titulo == "NÃO VERIFICADO" -> c.warnSoft to c.ink
+        verdict.titulo == "DEGRADADO" || verdict.titulo == "NÃO VERIFICADO" || verdict.titulo == "MODO BANCO" -> c.warnSoft to c.ink
         else -> c.badSoft to c.ink
     }
     Column(

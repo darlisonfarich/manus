@@ -155,6 +155,7 @@ class BuiltinShellEngine(
     private var launchJob: Job? = null
     /** User pressed cancel: no automatic relaunch until an explicit [retry] (manual port included). */
     @Volatile private var autoConnectCancelled = false
+    @Volatile private var autoStopped = false
     /** The one retry at the lapse of [AutoOnBlock.NotAllowedHere] ran on this Wi-Fi (see [retryAtLapse]). */
     private var lapseRetried = false
     private var discoveryJob: Job? = null
@@ -212,8 +213,11 @@ class BuiltinShellEngine(
         scope.launch {
             helper.collect { h ->
                 if (h == null && !first) autoOn?.helperStopped()
-                if (h != null) {
-                    synchronized(this@BuiltinShellEngine) { failures = 0; localPolls = 0; lapseRetried = false; autoConnectCancelled = false; retryJob?.cancel() }
+                if (h != null && (bankMode() || autoConnectCancelled)) {
+                    runCatching { platform.stopHelper() }
+                    _status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed)
+                } else if (h != null) {
+                    synchronized(this@BuiltinShellEngine) { failures = 0; localPolls = 0; lapseRetried = false; autoConnectCancelled = false; autoStopped = false; retryJob?.cancel() }
                     autoOn?.reset()
                     // Leave the user's debugging setting as it was when only this launch needed it. Runs
                     // here, on its own job: the handoff cancels the launch job that opened the switch.
@@ -241,7 +245,7 @@ class BuiltinShellEngine(
 
     /** 有人要用助手却没有:没在起、也没排着重试就马上起一次(排着的是 [slowRetryMs] 那种慢的,就提前到现在)。 */
     fun need() {
-        if (helper.value != null || !selfStart() || autoConnectCancelled || bankMode()) return
+        if (helper.value != null || !selfStart() || autoConnectCancelled || bankMode() || autoStopped) return
         synchronized(this) { if (retryJob?.isActive == true) return }
         if (launchLock.isLocked) return
         schedule(0)
@@ -292,7 +296,7 @@ class BuiltinShellEngine(
             return
         }
         autoOn?.reset()
-        synchronized(this) { failures = 0 }
+        synchronized(this) { failures = 0; autoStopped = false }
         schedule(0)
     }
 
@@ -387,7 +391,7 @@ class BuiltinShellEngine(
     override fun pauseForBank() {
         cancelAutoConnect()
         runCatching { platform.stopHelper() }
-        if (helper.value == null && platform.paired()) {
+        if (helper.value == null) {
             _status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed)
         }
     }
@@ -398,7 +402,7 @@ class BuiltinShellEngine(
             listOfNotNull(retryJob, launchJob).also { retryJob = null }
         }
         jobs.forEach { it.cancel() }
-        if (helper.value == null && platform.paired()) {
+        if (helper.value == null) {
             _status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed)
         }
     }
@@ -489,6 +493,7 @@ class BuiltinShellEngine(
         val next = synchronized(this) { ++failures }
         val delayMs = if (BuiltinShellFailures.retryable(failure)) backoff.delayAfter(next) else null
         if (delayMs == null) {
+            autoStopped = true
             autoOn?.abandonOpened()
             return
         }
@@ -558,6 +563,7 @@ class BuiltinShellEngine(
             (e.message?.let { ": " + it.take(200) } ?: "")
 
     override fun startDiscovery() {
+        if (bankMode()) return
         synchronized(this) {
             // 还在找也重新开始:用户又回到配对这件事上了,找的时限从现在算
             discoveryJob?.cancel()
@@ -578,6 +584,7 @@ class BuiltinShellEngine(
     }
 
     override suspend fun startPairing(code: String, port: Int?) {
+        if (bankMode()) return
         _status.value = BuiltinShellStatus.Connecting
         val target = port ?: (_discovery.value as? PairingDiscovery.Found)?.port
             ?: withContext(io) { platform.findPairingPort(pairingPortTimeoutMs) }
@@ -614,6 +621,7 @@ class BuiltinShellEngine(
         }
         synchronized(this) {
             failures = 0
+            autoStopped = false
             autoConnectCancelled = false
             retryJob?.cancel()
         }
@@ -627,6 +635,22 @@ class BuiltinShellEngine(
             platform.setRootAnswer(null)
         }
         // 用户点了重试:之前替用户打开无线调试时的拒绝不再算数(不允许的网络上系统会再问一次)
+        autoOn?.reset()
+        if (helper.value != null) {
+            _status.value = BuiltinShellStatus.Running
+            return
+        }
+        launchOnce()
+    }
+
+    override suspend fun retryOnce() {
+        if (bankMode()) return
+        cancelAutoConnect()
+        synchronized(this) {
+            failures = backoff.maxAttempts
+            autoStopped = false
+            autoConnectCancelled = false
+        }
         autoOn?.reset()
         if (helper.value != null) {
             _status.value = BuiltinShellStatus.Running
