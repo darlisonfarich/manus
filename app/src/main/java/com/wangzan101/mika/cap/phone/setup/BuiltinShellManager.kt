@@ -220,10 +220,14 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
             runCatching {
                 val me = PermissionCommands.accessibilityService(app.packageName)
                 val raw = Settings.Secure.getString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                val remaining = AccessibilityList.without(raw, me)
                 Settings.Secure.putString(
                     app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
-                    AccessibilityList.without(raw, me),
+                    remaining.ifEmpty { null },
                 )
+                if (remaining.isEmpty()) {
+                    Settings.Secure.putInt(app.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+                }
             }
         }
         return bankModeState()

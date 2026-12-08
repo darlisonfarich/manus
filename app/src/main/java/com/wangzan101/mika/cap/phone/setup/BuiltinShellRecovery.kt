@@ -107,7 +107,7 @@ class BuiltinShellRecovery(
                     delay(gapMs)
                     // 加回失败时把原来的列表(连同总开关)写回,不让 Mika 从列表里消失;这次仍按加回失败报
                     try {
-                        write(AccessibilityList.with(read(), me))
+                        if (!FeatureFlags.get(app).bankMode()) write(AccessibilityList.with(read(), me))
                     } catch (e: Exception) {
                         runCatching { write(current.orEmpty()) }
                         throw e
@@ -203,6 +203,7 @@ class BuiltinShellRecovery(
      * Without Wi-Fi yet it returns [RestoreOutcome.WaitingForWifi] and the watchdog finishes the restore (see [waitForWifi]).
      */
     suspend fun restoreAfterBoot(): RestoreOutcome? {
+        if (FeatureFlags.get(app).bankMode()) return null
         // 没配对过(助手是电脑经 USB 起的):Mika 自己起不来助手,不去动无线调试;
         // 用 root 启动时看门狗经 su 起助手,也不去动无线调试
         if (!control.paired || control.rootStart) return null
