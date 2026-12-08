@@ -196,7 +196,10 @@ fun ManusHomeScreen(
     val phone = remember { PhoneServices.of(context) }
     var bankState by remember(generation) { mutableStateOf(phone.shellManager.bankModeState()) }
     val verdict = if (bankState.active) ManusVerdict(
-        "MODO BANCO", "Manus pausado de propósito. Isso não garante que o banco aceite.",
+        "MODO BANCO",
+        if (bankState.fullyPaused) "Manus pausado de propósito. Isso não garante que o banco aceite."
+        else "Algo ainda está ligado — não abra o banco ainda.",
+
         "Sair do Modo Banco", ManusTab.Inicio, 0, false,
     ) else baseVerdict
 
@@ -254,10 +257,17 @@ fun ManusHomeScreen(
                 )
                 ManusTab.Conectar -> {
                     Text("Conectar", style = MikaType.LargeTitle, color = c.ink)
-                    Text("Parear, conectar e o controle do celular.", style = MikaType.Body, color = c.ink2)
-                    GadgetLinkControls(reload = { generation++ }, onOpenHelperSetup = onOpenPhoneSetup)
+                    if (bankState.active) {
+                        Text("Modo Banco ativo: saia dele no Início para conectar.", style = MikaType.Body, color = c.ink2)
+                    } else {
+                        Text("Parear, conectar e o controle do celular.", style = MikaType.Body, color = c.ink2)
+                        GadgetLinkControls(reload = { generation++ }, onOpenHelperSetup = onOpenPhoneSetup)
+                    }
                 }
-                ManusTab.Permissoes -> PermissoesTab(snap, onOpenPhoneSetup)
+                ManusTab.Permissoes -> if (bankState.active) {
+                    Text("Permissões", style = MikaType.LargeTitle, color = c.ink)
+                    Text("Modo Banco ativo: acessibilidade desligada de propósito. Saia dele no Início para mexer aqui.", style = MikaType.Body, color = c.ink2)
+                } else PermissoesTab(snap, onOpenPhoneSetup)
                 ManusTab.Diagnostico -> DiagnosticoTab(
                     snapshot = snap,
                     verdict = verdict,

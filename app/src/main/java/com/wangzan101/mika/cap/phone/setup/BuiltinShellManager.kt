@@ -142,6 +142,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
      * 不在才每条命令单独连一次已配对的 adbd,跑完就断。
      */
     val commandRunner = ShellCommandRunner { command ->
+        if (FeatureFlags.get(app).bankMode()) throw IllegalStateException("bank_mode_active")
         withContext(Dispatchers.IO) {
             hub.shell.value?.let { it.runCommand(command)?.getString("output").orEmpty() }
                 ?: platform.connect().use { it.exec(command).readText() }

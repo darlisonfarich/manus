@@ -319,7 +319,7 @@ fun PhoneSetupContent(
                                     (view.phase == SetupPhase.Working ||
                                         (view.failure != null && view.current == SetupStep.Connect))
                                 if (manualAvailable) onConnectPort?.let {
-                                    ConnectPort(it, onCancelAutoConnect = onCancelAutoConnect)
+                                    ConnectPort(it, onCancelAutoConnect = if (working) onCancelAutoConnect else null)
                                 }
                                 if (usbCommand != null && (step == view.current || working)) {
                                     if (view.usbFallback) UsbStartCard(view.restart, usbCommand, onCopyUsbCommand)

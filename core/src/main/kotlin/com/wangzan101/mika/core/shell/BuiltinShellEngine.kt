@@ -402,7 +402,7 @@ class BuiltinShellEngine(
     override fun cancelAutoConnect() {
         val jobs = synchronized(this) {
             autoConnectCancelled = true
-            listOfNotNull(retryJob, launchJob).also { retryJob = null }
+            listOfNotNull(retryJob, launchJob, discoveryJob).also { retryJob = null; discoveryJob = null }
         }
         jobs.forEach { it.cancel() }
         if (helper.value == null) {
