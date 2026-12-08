@@ -172,4 +172,5 @@
     <string name="phone_root_note">检测到这台手机上有 su。用 root 启动的手机助手仍以同样的受限身份运行,权限和经无线调试启动时一样。</string>
     <string name="phone_root_entry_on">自动启动助手;root 命令已开启</string>
     <string name="phone_root_entry_off">自动启动助手;root 命令已关闭</string>
+    <string name="phone_connect_cancel_auto">取消自动尝试</string>
 </resources>

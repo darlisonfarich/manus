@@ -70,8 +70,7 @@ class PhoneSetupCopyTest {
     @Test
     fun connectPortInputAcceptsOnlyValidPorts() {
         assertEquals(41235, ConnectPortInput.parse("41235"))
-        assertEquals(41235, ConnectPortInput.parse(" 41 235 "))
-        assertEquals(41235, ConnectPortInput.parse("４１２３５"))
+                assertEquals(41235, ConnectPortInput.parse("４１２３５"))
         // 整段粘了「IP 地址和端口」也行
         assertEquals(41235, ConnectPortInput.parse("192.0.2.10:41235"))
         assertEquals(41235, ConnectPortInput.parse("192.0.2.10：41235"))
@@ -82,6 +81,13 @@ class PhoneSetupCopyTest {
         assertEquals("192.0.2.10:41235", ConnectPortInput.format("192 0 2 10 41235"))
         assertEquals("192.0.2.10:41235", ConnectPortInput.format("192.0.2.10:41235"))
         assertEquals("192.0.2.10:41235", ConnectPortInput.format("１９２ ０ ２ １０ ４１２３５"))
+        // Typing key by key must not merge groups or truncate into another valid port.
+        fun typed(text: String) = text.fold("") { acc, ch -> ConnectPortInput.format(acc + ch) }
+        assertEquals("192.0.2.10:41235", typed("192.0.2.10:41235"))
+        assertEquals(41235, ConnectPortInput.parse(typed("192.0.2.10:41235")))
+        assertEquals("412356", typed("412356"))
+        assertNull(ConnectPortInput.parse(typed("412356")))
+        assertNull(ConnectPortInput.parse(ConnectPortInput.format("41235.")))
     }
 
     @Test

@@ -172,4 +172,5 @@
     <string name="phone_root_note">このスマホで su が見つかりました。root で起動したヘルパーも同じ制限付きユーザーで動作し、権限はワイヤレス デバッグで起動した場合と同じです。</string>
     <string name="phone_root_entry_on">ヘルパーを自動起動;root コマンドはオン</string>
     <string name="phone_root_entry_off">ヘルパーを自動起動;root コマンドはオフ</string>
+    <string name="phone_connect_cancel_auto">自動接続をキャンセル</string>
 </resources>

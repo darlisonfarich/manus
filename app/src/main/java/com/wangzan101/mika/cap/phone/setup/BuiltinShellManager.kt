@@ -172,8 +172,10 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
 
     /** 用户在引导页填了无线调试的端口:下一次连接带上它(只用这一次,连上了就记作缓存),然后重试。 */
     suspend fun connectWithPort(port: Int) {
+        if (FeatureFlags.get(app).bankMode()) return
+        engine.cancelAutoConnect()
         platform.manualPort.set(port)
-        engine.retry()
+        engine.retryOnce()
     }
 
     data class BankModeState(
@@ -213,6 +215,17 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         engine.pauseForBank()
         runCatching { ScreenAccessibility.instance.value?.overlays()?.closeAll() }
         runCatching { ScreenAccessibility.instance.value?.disableSelf() }
+        // Listed but not bound: disableSelf() has no instance to act on; remove from the list directly.
+        if (bankModeState().canWriteSecureSettings) {
+            runCatching {
+                val me = PermissionCommands.accessibilityService(app.packageName)
+                val raw = Settings.Secure.getString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+                Settings.Secure.putString(
+                    app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES,
+                    AccessibilityList.without(raw, me),
+                )
+            }
+        }
         return bankModeState()
     }
 
