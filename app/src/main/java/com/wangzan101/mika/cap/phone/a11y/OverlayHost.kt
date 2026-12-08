@@ -196,6 +196,9 @@ class OverlayHost internal constructor(private val service: ScreenAccessibility)
      */
     suspend fun <T> passInjectedGesturesThrough(block: suspend () -> T): T = injectedGestures.passThrough(block)
 
+    /** Overlay windows currently added (capsule/card/panel), measured for the bank-mode verdict. */
+    val openCount: Int get() = windows.count { it.isOpen }
+
     /** 拆掉全部浮层(服务断开时)。 */
     fun closeAll() {
         windows.toList().forEach(OverlayWindow::close)

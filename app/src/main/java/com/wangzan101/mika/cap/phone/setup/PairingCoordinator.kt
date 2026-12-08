@@ -10,6 +10,7 @@ import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.PhoneServices
 import com.wangzan101.mika.core.shell.BuiltinShellControl
 import com.wangzan101.mika.core.shell.PairingCode
+import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.ui.PhoneSetupCopy
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -67,6 +68,7 @@ class PairingCoordinator(context: Context, private val control: BuiltinShellCont
     /** 开始看着配对;已经在看就把时限从现在起重新算 [WINDOW_MS],不重来一遍(免得通知又从头弹)。 */
     @Synchronized
     fun begin() {
+        if (FeatureFlags.get(app).bankMode()) return
         deadline.extend()
         control.startDiscovery()
         if (watch?.isActive == true) {
@@ -141,6 +143,7 @@ class PairingCoordinator(context: Context, private val control: BuiltinShellCont
      * 返回这次配对(通知那边据此等它做完再结束广播,见 [PairingCodeInput])。
      */
     fun submit(raw: String, port: Int?): Job? {
+        if (FeatureFlags.get(app).bankMode()) return null
         val code = PairingCode.normalize(raw)
         if (code == null) {
             Log.i(TAG, "entered code is not 6 digits")

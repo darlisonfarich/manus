@@ -21,6 +21,7 @@ import com.wangzan101.mika.core.shell.A11yObservation
 import com.wangzan101.mika.core.shell.A11yStartCheck
 import com.wangzan101.mika.core.shell.AccessibilityList
 import com.wangzan101.mika.core.shell.AccessibilityRepair
+import com.wangzan101.mika.core.shell.BankWriteGate
 import com.wangzan101.mika.core.shell.BootRestore
 import com.wangzan101.mika.core.shell.BuiltinShellControl
 import com.wangzan101.mika.core.shell.BuiltinShellStatus
@@ -62,6 +63,8 @@ class BuiltinShellRecovery(
     private val openedForGadgetLaunch: () -> Unit = {},
     /** A boot restore waits for Wi-Fi (true) or is done waiting (false): see [BootRestore.autoOnWanted]. */
     private val awaitWifi: (Boolean) -> Unit = {},
+    /** Shared with bank-mode entry: final accessibility writes check `!bankMode` under its lock. */
+    private val bankGate: BankWriteGate? = null,
 ) {
     private val app = context.applicationContext
 
@@ -74,6 +77,7 @@ class BuiltinShellRecovery(
             { runner.takeIf { control.status.value == BuiltinShellStatus.Running || control.paired } }, settings, app.packageName,
             holdsWriteSecureSettings = ::canWriteSecure,
             allowed = { !FeatureFlags.get(app).bankMode() },
+            bankGate = bankGate,
         )
     }
 
@@ -100,6 +104,13 @@ class BuiltinShellRecovery(
             Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, list.ifEmpty { null })
             Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, if (list.isEmpty()) 0 else 1)
         }
+        // Final re-add (and its fallback) go through the bank gate: check + write under the same
+        // lock as bank entry, so the write cannot land after bank entry removed the service.
+        suspend fun gatedAdd(list: () -> String) {
+            val gate = bankGate
+            if (gate != null) gate.writeIfAllowed { write(list()) }
+            else if (!FeatureFlags.get(app).bankMode()) write(list())
+        }
         try {
             val current = read()
             if (AccessibilityList.contains(current, me)) {
@@ -108,14 +119,14 @@ class BuiltinShellRecovery(
                     delay(gapMs)
                     // 加回失败时把原来的列表(连同总开关)写回,不让 Mika 从列表里消失;这次仍按加回失败报
                     try {
-                        if (!FeatureFlags.get(app).bankMode()) write(AccessibilityList.with(read(), me))
+                        gatedAdd { AccessibilityList.with(read(), me) }
                     } catch (e: Exception) {
-                        runCatching { write(current.orEmpty()) }
+                        runCatching { gatedAdd { current.orEmpty() } }
                         throw e
                     }
                 }
-            } else if (!FeatureFlags.get(app).bankMode()) {
-                write(AccessibilityList.with(current, me))
+            } else {
+                gatedAdd { AccessibilityList.with(current, me) }
             }
             PermissionResult.Done
         } catch (e: CancellationException) {

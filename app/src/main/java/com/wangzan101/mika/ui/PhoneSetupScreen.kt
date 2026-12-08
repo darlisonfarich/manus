@@ -109,6 +109,7 @@ fun PhoneSetupScreen(status: SystemStatus, repair: Boolean, onFix: (Fix) -> Unit
     val phone = remember { PhoneServices.of(context) }
     val pairing = phone.pairing
     val discovery by phone.shellControl.pairingDiscovery.collectAsState()
+    val autoRetryPending by phone.shellControl.autoRetryPending.collectAsState()
     val scanning by phone.shellManager.scanningPorts.collectAsState()
     val shell = status.builtinShell
     var repairStarted by rememberSaveable { mutableStateOf(false) }
@@ -226,6 +227,7 @@ fun PhoneSetupScreen(status: SystemStatus, repair: Boolean, onFix: (Fix) -> Unit
             }
         },
         onCancelAutoConnect = { phone.shellControl.cancelAutoConnect() },
+        autoRetryPending = autoRetryPending,
         usbCommand = usbCommand,
         onAskUsb = { usbAsked = true },
         onCopyUsbCommand = copyUsbCommand,
@@ -268,6 +270,7 @@ fun PhoneSetupContent(
     scanning: Boolean = false,
     onConnectPort: ((Int) -> Unit)? = null,
     onCancelAutoConnect: (() -> Unit)? = null,
+    autoRetryPending: Boolean = false,
     usbCommand: String? = null,
     onAskUsb: () -> Unit = {},
     onCopyUsbCommand: () -> Unit = {},
@@ -315,11 +318,14 @@ fun PhoneSetupContent(
                                 )
                                 val working = step == SetupStep.Connect && view.phase == SetupPhase.Working
                                 if (working) WorkingLine(scanning)
+                                // Manual port also in Failed/Connect with failure == null (wireless
+                                // debugging confirmed but read off): the step is Connect either way.
                                 val manualAvailable = step == SetupStep.Connect &&
                                     (view.phase == SetupPhase.Working ||
-                                        (view.failure != null && view.current == SetupStep.Connect))
+                                        (view.phase == SetupPhase.Failed && view.current == SetupStep.Connect))
                                 if (manualAvailable) onConnectPort?.let {
-                                    ConnectPort(it, onCancelAutoConnect = if (working) onCancelAutoConnect else null)
+                                    // Cancel stays visible during the backoff wait (Failed + retry pending).
+                                    ConnectPort(it, onCancelAutoConnect = if (working || autoRetryPending) onCancelAutoConnect else null)
                                 }
                                 if (usbCommand != null && (step == view.current || working)) {
                                     if (view.usbFallback) UsbStartCard(view.restart, usbCommand, onCopyUsbCommand)
@@ -609,30 +615,76 @@ internal object ConnectPortInput {
     private fun normalized(text: String): String =
         text.map { c -> if (c in '０'..'９') '0' + (c - '０') else if (c == '：') ':' else c }.joinToString("")
 
+    /**
+     * Canonicalizes only separator structure that is already unambiguous (spaces between groups,
+     * a trailing separator after the 4th group while typing). Anything else — letters, signs,
+     * a second colon, extra groups — is returned as typed, visibly invalid, never merged or
+     * filtered into a different valid port.
+     */
     fun format(text: String): String {
-        // Keep a trailing separator while typing (192. -> 192.) and never truncate:
-        // an invalid entry must stay visibly invalid instead of becoming another port.
         val clean = normalized(text).replace(',', '.')
-            .filter { it.isDigit() || it == '.' || it == ':' || it.isWhitespace() }
-        val trailing = clean.isNotEmpty() && !clean.last().isDigit()
-        val groups = clean.split(Regex("[^0-9]+")).filter { it.isNotEmpty() }
-        if (groups.isEmpty()) return ""
-        val body = when {
-            groups.size == 1 && '.' !in clean && ':' !in clean && !clean.any { it.isWhitespace() } -> groups[0]
-            groups.size <= 4 -> groups.joinToString(".")
-            else -> groups.take(4).joinToString(".") + ":" + groups.drop(4).joinToString("")
+        if (clean.any { !(it.isDigit() || it == '.' || it == ':' || it.isWhitespace()) }) return clean
+        val trimmed = clean.trim()
+        if (trimmed.isEmpty()) return ""
+        // Tokenize into digit groups and the separators between/after them.
+        val groups = mutableListOf<String>()
+        val seps = mutableListOf<String>()
+        var i = 0
+        while (i < trimmed.length) {
+            if (trimmed[i].isDigit()) {
+                var j = i
+                while (j < trimmed.length && trimmed[j].isDigit()) j++
+                groups += trimmed.substring(i, j)
+                i = j
+            } else {
+                var j = i
+                while (j < trimmed.length && !trimmed[j].isDigit()) j++
+                seps += trimmed.substring(i, j)
+                i = j
+            }
         }
-        return if (trailing) body + (if (groups.size >= 4) ":" else ".") else body
+        // Leading separator or more than 5 groups: invalid as typed.
+        if (seps.size > groups.size || groups.size > 5) return clean
+        if (trimmed.first().isDigit().not()) return clean
+        val trailing = seps.size == groups.size
+        val between = if (trailing) seps.dropLast(1) else seps
+        // Between groups: '.'/space inside the IP part, ':'/space before the port. Anything
+        // else (early colon, doubled separators) stays invalid as typed.
+        for ((index, sep) in between.withIndex()) {
+            val ok = when {
+                sep.all { it.isWhitespace() } -> true
+                index < 3 -> sep == "."
+                else -> sep == ":"
+            }
+            if (!ok) return clean
+        }
+        val body = when {
+            groups.size == 1 && between.isEmpty() -> groups[0]
+            groups.size <= 4 -> groups.joinToString(".")
+            else -> groups.take(4).joinToString(".") + ":" + groups[4]
+        }
+        // Trailing whitespace after a complete entry is paste junk, not a separator being typed.
+        val trailingSpace = clean.isNotEmpty() && clean.last().isWhitespace() && seps.size < groups.size
+        if (!trailing && !trailingSpace) return body
+        if (trailingSpace && (groups.size >= 5 || (groups.size == 1 && groups[0].length >= 5))) return body
+        // Trailing separator while typing: keep it, canonicalizing only after the 4th group
+        // (IP complete, next is the port) and space-after-group to the separator it stands for.
+        val last = if (trailing) seps.last() else " "
+        val canonical = when {
+            groups.size >= 5 -> last
+            groups.size == 4 -> ":"
+            last.all { it.isWhitespace() } -> "."
+            else -> last
+        }
+        return body + canonical
     }
 
     fun parse(text: String): Int? {
         val clean = normalized(text).replace(',', '.').trim()
-        if (clean.isEmpty() || clean.any { !(it.isDigit() || it == '.' || it == ':' || it.isWhitespace()) }) return null
-        val groups = clean.split(Regex("[^0-9]+")).filter { it.isNotEmpty() }
-        if (groups.isEmpty() || clean.last().isDigit().not()) return null
         val port = when {
-            groups.size == 1 -> groups[0]
-            groups.size == 5 -> groups[4]
+            clean.matches(Regex("""\d+""")) -> clean
+            clean.matches(Regex("""\d+\s*\.\s*\d+\s*\.\s*\d+\s*\.\s*\d+\s*:\s*(\d+)""")) ->
+                clean.substringAfterLast(':').trim()
             else -> return null
         }
         if (port.length > 5) return null

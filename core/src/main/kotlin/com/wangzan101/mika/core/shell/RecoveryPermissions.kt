@@ -140,7 +140,22 @@ class RecoveryPermissions(
      */
     private val holdsWriteSecureSettings: () -> Boolean = { true },
     private val allowed: () -> Boolean = { true },
+    /** Shared with bank-mode entry: final accessibility writes check `!bankMode` under its lock. */
+    private val bankGate: BankWriteGate? = null,
 ) {
+    /**
+     * A write that turns accessibility back on, gated so it cannot land after bank entry removed it.
+     * Null result from the gate (bank entered) is reported as a failure here; callers that treat a
+     * skipped re-add as success (restart) check [allowed] under the gate themselves.
+     */
+    private suspend fun gatedAccessibilityWrite(block: suspend () -> PermissionResult): PermissionResult {
+        val gate = bankGate
+        return if (gate != null) {
+            gate.writeIfAllowed { if (allowed()) block() else PermissionResult.Failed("bank_mode_active") }
+                ?: PermissionResult.Failed("bank_mode_active")
+        } else if (allowed()) block() else PermissionResult.Failed("bank_mode_active")
+    }
+
     private val lock = Mutex()
     private val _autoFailed = MutableStateFlow<Set<RecoveryCapability>>(emptySet())
 
@@ -218,14 +233,18 @@ class RecoveryPermissions(
      * 去掉之后一定会加回去,中途被取消也一样,免得把服务留在关着的状态;加回失败时写回原来的列表,仍报失败。不改 [RecoveryConsent]:这不是打开或收回能力。
      */
     suspend fun restartAccessibility(gapMs: Long): PermissionResult = lock.withLock {
+        if (!allowed()) return@withLock PermissionResult.Done
         val shell = runner() ?: return@withLock PermissionResult.NoRunner
         val me = PermissionCommands.accessibilityService(packageName)
         try {
             val current = shell.exec(PermissionCommands.READ_ACCESSIBILITY)
             // 不在列表里(被强行停止时系统会拿掉):直接加上;在列表里却没绑定:去掉再加回,系统才会重新绑定
             if (!AccessibilityList.contains(current, me)) {
-                if (!allowed()) return@withLock PermissionResult.Done
-                return@withLock runAll(shell, PermissionCommands.writeAccessibility(AccessibilityList.with(current, me)))
+                // Final write, gated: bank entry during the read must not be undone by this add.
+                val added = gatedAccessibilityWrite {
+                    runAll(shell, PermissionCommands.writeAccessibility(AccessibilityList.with(current, me)))
+                }
+                return@withLock if (added is PermissionResult.Failed && added.detail == "bank_mode_active") PermissionResult.Done else added
             }
             val removed = runAll(shell, PermissionCommands.writeAccessibility(AccessibilityList.without(current, me)))
             if (removed != PermissionResult.Done) return@withLock removed
@@ -233,11 +252,17 @@ class RecoveryPermissions(
                 delay(gapMs)
                 val now = shell.exec(PermissionCommands.READ_ACCESSIBILITY)
                 if (!allowed()) return@withContext PermissionResult.Done
-                val back = runAll(shell, PermissionCommands.writeAccessibility(AccessibilityList.with(now, me)))
+                // Final write, gated under the same lock as bank entry (check + write atomic).
+                val back = gatedAccessibilityWrite {
+                    runAll(shell, PermissionCommands.writeAccessibility(AccessibilityList.with(now, me)))
+                }
+                if (back is PermissionResult.Failed && back.detail == "bank_mode_active") return@withContext PermissionResult.Done
                 // 加回失败时把原来的列表(连同总开关)写回:宁可回到「有却没绑定」,也不让 Mika 从列表里消失;
-                // 写回只是兜底,这次仍按加回失败报
+                // 写回只是兜底,这次仍按加回失败报。兜底同样过闸:银行模式进来后不许把 Mika 写回去。
                 // (读到的原样带着换行;它本来就有 Mika,with 只把它整理成干净的列表,内容不变)
-                if (back != PermissionResult.Done) runCatching { runAll(shell, PermissionCommands.writeAccessibility(AccessibilityList.with(current, me))) }
+                if (back != PermissionResult.Done) runCatching {
+                    gatedAccessibilityWrite { runAll(shell, PermissionCommands.writeAccessibility(AccessibilityList.with(current, me))) }
+                }
                 back
             }
         } catch (e: CancellationException) {
@@ -252,7 +277,11 @@ class RecoveryPermissions(
         var failure: PermissionResult? = null
         for (c in capabilities) {
             val r = try {
-                runAll(shell, commands(shell, c, on))
+                if (c == RecoveryCapability.Accessibility && on) {
+                    gatedAccessibilityWrite { runAll(shell, commands(shell, c, on)) }
+                } else {
+                    runAll(shell, commands(shell, c, on))
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
