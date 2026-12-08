@@ -184,7 +184,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         val usbDebuggingOn: Boolean,
         val canWriteSecureSettings: Boolean,
     ) {
-        val fullyPaused: Boolean get() = active && !accessibilityOn && !helperRunning && !wirelessDebuggingOn && !usbDebuggingOn
+        val fullyPaused: Boolean get() = active && !accessibilityOn && !helperRunning
     }
 
     fun bankModeState(): BankModeState {
@@ -203,28 +203,22 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         )
     }
 
-    /** Um toque: flag primeiro (nada religa), para helper/link local, fecha overlay, desliga acessibilidade e wireless se puder. */
+    /**
+     * Um toque: flag primeiro (nada religa), para helper, fecha overlay, desliga acessibilidade.
+     * Depuração USB/Wi-Fi fica como está: evidência no aparelho (2026-12-07) de que ela não interfere no banco,
+     * e mantê-la torna o retorno do helper fácil.
+     */
     fun enterBankMode(): BankModeState {
-        val flags = FeatureFlags.get(app)
-        val wirelessWasOn = DeveloperSettings.wirelessDebugging(app.contentResolver)
-        flags.setBankMode(true, wirelessWasOn)
+        FeatureFlags.get(app).setBankMode(true)
         engine.pauseForBank()
         runCatching { ScreenAccessibility.instance.value?.overlays()?.closeAll() }
         runCatching { ScreenAccessibility.instance.value?.disableSelf() }
-        if (bankModeState().canWriteSecureSettings) {
-            DeveloperSettings.turnOffWirelessDebugging(app.contentResolver)
-        }
         return bankModeState()
     }
 
-    /** Retorno fácil: limpa flag, religa wireless se estava ligado e houver permissão, e pede helper de novo. */
+    /** Retorno fácil: limpa flag e pede helper de novo; acessibilidade volta pelo reparo ou em Permissões. */
     fun exitBankMode(): BankModeState {
-        val flags = FeatureFlags.get(app)
-        val wirelessWasOn = flags.bankWirelessWasOn()
-        flags.setBankMode(false, wirelessWasOn)
-        if (wirelessWasOn && bankModeState().canWriteSecureSettings) {
-            DeveloperSettings.turnOnWirelessDebugging(app.contentResolver)
-        }
+        FeatureFlags.get(app).setBankMode(false)
         scope.launch { engine.retry() }
         return bankModeState()
     }

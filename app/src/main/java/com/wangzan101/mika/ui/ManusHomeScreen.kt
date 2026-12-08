@@ -361,7 +361,7 @@ private fun InicioTab(
         Text("Modo Banco", style = MikaType.BodyStrong, color = c.ink)
         Text(
             when {
-                bankState.fullyPaused -> "Ativo: acessibilidade, overlay, helper e depuração sem fio pausados."
+                bankState.fullyPaused -> "Ativo: acessibilidade, overlay e helper pausados. Depuração mantida."
                 bankState.active -> "Ativo, mas algo ainda está ligado. Confira abaixo."
                 else -> "Um toque pausa acessibilidade, overlay e helper para usar banco sem interferência."
             },
@@ -374,18 +374,6 @@ private fun InicioTab(
                 "USB ${if (bankState.usbDebuggingOn) "ligada" else "desligada"}",
             style = MikaType.Body, color = c.ink2, modifier = Modifier.padding(top = 6.dp),
         )
-        if (bankState.active && bankState.wirelessDebuggingOn && !bankState.canWriteSecureSettings) {
-            Text(
-                "Sem permissão para desligar a depuração sem fio daqui: desligue em Opções do desenvolvedor.",
-                style = MikaType.Body, color = c.ink2, modifier = Modifier.padding(top = 6.dp),
-            )
-        }
-        if (bankState.active && bankState.usbDebuggingOn) {
-            Text(
-                "Depuração USB ainda ligada: desligue em Opções do desenvolvedor se o banco reclamar.",
-                style = MikaType.Body, color = c.ink2, modifier = Modifier.padding(top = 6.dp),
-            )
-        }
         if (!bankState.active && !bankState.accessibilityOn) {
             Text(
                 "Se a acessibilidade não voltar sozinha ao sair, ligue em Permissões.",
