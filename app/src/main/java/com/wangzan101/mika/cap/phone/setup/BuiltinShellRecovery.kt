@@ -114,7 +114,7 @@ class BuiltinShellRecovery(
                         throw e
                     }
                 }
-            } else {
+            } else if (!FeatureFlags.get(app).bankMode()) {
                 write(AccessibilityList.with(current, me))
             }
             PermissionResult.Done
