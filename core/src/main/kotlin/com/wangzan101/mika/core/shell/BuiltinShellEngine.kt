@@ -278,6 +278,7 @@ class BuiltinShellEngine(
         if (helper.value != null) return
         synchronized(this) {
             failures = 0
+            autoStopped = false
             retryJob?.cancel()
         }
         if (selfStart()) schedule(0) else _status.value = idleStatus()
@@ -304,7 +305,7 @@ class BuiltinShellEngine(
     fun developerOptionsChanged() {
         if (helper.value != null || !platform.paired() || rootStart || platform.developerOptions() == false) return
         autoOn?.reset()
-        synchronized(this) { failures = 0 }
+        synchronized(this) { failures = 0; autoStopped = false }
         schedule(0)
     }
 
@@ -320,7 +321,7 @@ class BuiltinShellEngine(
         val off = s == BuiltinShellStatus.WirelessDebuggingOff || s == BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed)
         val retryable = s is BuiltinShellStatus.Failed && BuiltinShellFailures.retryable(s.reason) && platform.paired()
         if (s != BuiltinShellStatus.Failed(BuiltinShellFailure.NoWifi) && !retryable && !(autoOn != null && off)) return
-        synchronized(this) { failures = 0 }
+        synchronized(this) { failures = 0; autoStopped = false }
         schedule(0)
     }
 
