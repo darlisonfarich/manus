@@ -496,7 +496,7 @@ class BuiltinShellEngine(
         val next = synchronized(this) { ++failures }
         val delayMs = if (BuiltinShellFailures.retryable(failure)) backoff.delayAfter(next) else null
         if (delayMs == null) {
-            autoStopped = true
+            if (BuiltinShellFailures.retryable(failure)) autoStopped = true
             autoOn?.abandonOpened()
             return
         }
