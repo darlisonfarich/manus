@@ -371,7 +371,7 @@ class BuiltinShellEngine(
 
     /** Next [launchOnce] in [ms]. Safe from inside a running [launchOnce] (does not cancel the current job). */
     private fun retryIn(ms: Long) = synchronized(this) {
-        if (autoConnectCancelled || bankMode()) return@synchronized
+        if (autoConnectCancelled || bankMode() || autoStopped) return@synchronized
         retryJob = scope.launch {
             delay(ms)
             launchOnce()
@@ -380,7 +380,7 @@ class BuiltinShellEngine(
 
     @Synchronized
     private fun schedule(delayMs: Long) {
-        if (autoConnectCancelled || bankMode()) return
+        if (autoConnectCancelled || bankMode() || autoStopped) return
         retryJob?.cancel()
         retryJob = scope.launch {
             delay(delayMs)

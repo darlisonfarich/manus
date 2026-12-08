@@ -223,13 +223,17 @@ fun ManusHomeScreen(
                     bankState = bankState,
                     onBankMode = { activate ->
                         if (activate) {
+                            com.wangzan101.mika.settings.FeatureFlags.get(context)
+                                .setBankLinkWasOn(GadgetLink.linkRunning)
                             if (taskBusy) onStopTask()
                             runCatching { GadgetLink.disconnect(context) }
                             runCatching { GadgetLink.close(context) }
                             bankState = phone.shellManager.enterBankMode()
                         } else {
                             bankState = phone.shellManager.exitBankMode()
-                            runCatching { GadgetLink.connect(context) }
+                            if (com.wangzan101.mika.settings.FeatureFlags.get(context).bankLinkWasOn()) {
+                                runCatching { GadgetLink.connect(context) }
+                            }
                         }
                         generation++
                     },

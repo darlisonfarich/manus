@@ -149,12 +149,14 @@ class FeatureFlags(private val prefs: SharedPreferences) {
         awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }.distinctUntilChanged()
 
-    /** Modo Banco: pausa acessibilidade/overlay/helper/depuração sem fio; nada religa sozinho enquanto ativo. */
+    /** Modo Banco: pausa acessibilidade/overlay/helper; depuração mantida; nada religa sozinho enquanto ativo. */
     fun bankMode(): Boolean = prefs.getBoolean(BANK_MODE, false)
     fun setBankMode(on: Boolean, wirelessWasOn: Boolean = prefs.getBoolean(BANK_WIRELESS_WAS_ON, false)) {
         prefs.edit().putBoolean(BANK_MODE, on).putBoolean(BANK_WIRELESS_WAS_ON, wirelessWasOn).commit()
     }
     fun bankWirelessWasOn(): Boolean = prefs.getBoolean(BANK_WIRELESS_WAS_ON, false)
+    fun bankLinkWasOn(): Boolean = prefs.getBoolean(BANK_LINK_WAS_ON, false)
+    fun setBankLinkWasOn(on: Boolean) { prefs.edit().putBoolean(BANK_LINK_WAS_ON, on).commit() }
     fun bankModeChanges(): Flow<Boolean> = callbackFlow {
         val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
             if (key == null || key == BANK_MODE) trySend(bankMode())
@@ -209,6 +211,7 @@ class FeatureFlags(private val prefs: SharedPreferences) {
         private const val QUIT_REQUESTED = "quit_requested"
         private const val BANK_MODE = "bank_mode"
         private const val BANK_WIRELESS_WAS_ON = "bank_wireless_was_on"
+        private const val BANK_LINK_WAS_ON = "bank_link_was_on"
         private const val CAPSULE_SIDE = "capsule_side"
         private const val CAPSULE_HEIGHT = "capsule_height"
         private const val CAPSULE_CARD_HEIGHT = "capsule_card_height"

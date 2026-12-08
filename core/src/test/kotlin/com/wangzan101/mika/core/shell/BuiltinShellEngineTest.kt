@@ -505,19 +505,19 @@ class BuiltinShellEngineTest {
     }
 
     @Test
-    fun aNeedCanRestartAfterAutomaticRetriesStop() = runTest {
+    fun needDoesNotRestartAfterAutomaticRetriesStop() = runTest {
         platform.pairedFlag = true
         platform.launchResults += List(4) { AdbConnectionException.Reason.CONNECT_FAILED }
         val e = engine()
         e.start()
         advanceTimeBy(6_001)
         assertEquals(3, launches())
-        // A command needs the helper: tried now (as when the watchdog had stopped), not a minute later
+        // Warm/need must not resurrect the loop; only explicit retry does.
         e.need()
         runCurrent()
-        assertEquals(4, launches())
-        // Failed again: no automatic loop resumes.
         advanceTimeBy(10 * 60_000L)
+        assertEquals(3, launches())
+        e.retry()
         assertEquals(4, launches())
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
     }
