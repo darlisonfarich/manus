@@ -412,7 +412,7 @@ private fun InicioTab(
     // Instalação guiada: um passo de cada vez, o atual destacado.
     val steps = ManusStatus.installSteps(snapshot)
     val current = steps.indexOfFirst { !it.second }
-    if (current >= 0 && snapshot.verificado) {
+    if (current >= 0 && snapshot.verificado && !bankState.active) {
         Text("Instalação — passo ${current + 1} de ${steps.size}", style = MikaType.BodyStrong, color = c.ink)
         steps.forEachIndexed { i, (label, done) ->
             BigCard(
