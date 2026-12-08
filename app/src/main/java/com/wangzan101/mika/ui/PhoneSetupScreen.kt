@@ -316,7 +316,10 @@ fun PhoneSetupContent(
                                 val working = step == SetupStep.Connect && view.phase == SetupPhase.Working
                                 if (working) WorkingLine(scanning)
                                 val manualAvailable = step == SetupStep.Connect &&
-                                    (view.phase == SetupPhase.Working || view.failure != null)
+                                    (view.phase == SetupPhase.Working ||
+                                        (view.failure != null && view.failure.reason !in listOf(
+                                            BuiltinShellFailure.WrongCode, BuiltinShellFailure.PairingWindowClosed,
+                                        )))
                                 if (manualAvailable) onConnectPort?.let {
                                     ConnectPort(it, onCancelAutoConnect = onCancelAutoConnect)
                                 }

@@ -139,6 +139,7 @@ class RecoveryPermissions(
      * on, and nothing would grant it again. Defaults to trusting the record.
      */
     private val holdsWriteSecureSettings: () -> Boolean = { true },
+    private val allowed: () -> Boolean = { true },
 ) {
     private val lock = Mutex()
     private val _autoFailed = MutableStateFlow<Set<RecoveryCapability>>(emptySet())
@@ -227,6 +228,7 @@ class RecoveryPermissions(
             withContext(NonCancellable) {
                 delay(gapMs)
                 val now = shell.exec(PermissionCommands.READ_ACCESSIBILITY)
+                if (!allowed()) return@withContext PermissionResult.Done
                 val back = runAll(shell, PermissionCommands.writeAccessibility(AccessibilityList.with(now, me)))
                 // 加回失败时把原来的列表(连同总开关)写回:宁可回到「有却没绑定」,也不让 Mika 从列表里消失;
                 // 写回只是兜底,这次仍按加回失败报
