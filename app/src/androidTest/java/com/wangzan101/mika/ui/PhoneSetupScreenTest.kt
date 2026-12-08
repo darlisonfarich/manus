@@ -34,7 +34,7 @@ class PhoneSetupScreenTest {
     @get:Rule val compose = createComposeRule()
     private val calls = mutableListOf<String>()
 
-    private fun show(inputs: SetupInputs, headsUpLowered: Boolean = false, diagnostics: Boolean = false, scanning: Boolean = false) = compose.setContent {
+    private fun show(inputs: SetupInputs, headsUpLowered: Boolean = false, diagnostics: Boolean = false, scanning: Boolean = false, autoRetryPending: Boolean = false) = compose.setContent {
         PhoneSetupContent(
             view = PhoneSetupFlow.view(inputs),
             onStepAction = { calls += "step $it" },
@@ -53,6 +53,7 @@ class PhoneSetupScreenTest {
             scanning = scanning,
             onConnectPort = { calls += "port $it" },
             onCancelAutoConnect = { calls += "cancelAuto" },
+            autoRetryPending = autoRetryPending,
         )
     }
 
@@ -92,6 +93,27 @@ class PhoneSetupScreenTest {
         compose.onNodeWithTag("setup-connect-cancel-auto").performScrollTo().performClick()
         compose.onNodeWithTag("setup-later").assertIsDisplayed().performClick()
         assertEquals(listOf("cancelAuto", "close"), calls)
+    }
+
+    /** Backoff wait (Failed + retry pending): manual port and cancel both stay visible. */
+    @Test
+    fun failedConnectWithRetryPendingShowsManualPortAndCancel() {
+        show(SetupInputs(true, true, BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed)), autoRetryPending = true)
+        compose.onNodeWithTag("setup-connect-port").performScrollTo().assertIsDisplayed()
+        compose.onNodeWithTag("setup-connect-cancel-auto").performScrollTo().performClick()
+        assertEquals(listOf("cancelAuto"), calls)
+    }
+
+    /** Failed at Connect with failure == null (wireless confirmed, read off): manual port still offered. */
+    @Test
+    fun failedConnectWithoutFailureStillOffersManualPort() {
+        show(
+            SetupInputs(
+                true, false, BuiltinShellStatus.WirelessDebuggingOff,
+                confirmed = setOf(SetupStep.WirelessDebugging),
+            ),
+        )
+        compose.onNodeWithTag("setup-connect-port").performScrollTo().assertIsDisplayed()
     }
 
     /** 失败在配对一步(码不对)时不给填连接端口,「稍后再说」照样在。 */

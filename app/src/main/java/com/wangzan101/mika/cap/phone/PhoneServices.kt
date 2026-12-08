@@ -36,6 +36,7 @@ class PhoneServices(context: Context) {
         BuiltinShellRecovery(
             app, shellManager.commandRunner, recoverySettings, shellControl,
             openedForGadgetLaunch = { shellManager.wirelessAutoOn.adoptOpened() },
+            bankGate = shellManager.bankGate,
             awaitWifi = shellManager::bootRestoreWaitsForWifi,
         )
     }

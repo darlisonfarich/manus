@@ -88,6 +88,18 @@ class PhoneSetupCopyTest {
         assertEquals("412356", typed("412356"))
         assertNull(ConnectPortInput.parse(typed("412356")))
         assertNull(ConnectPortInput.parse(ConnectPortInput.format("41235.")))
+        // Invalid input stays visibly invalid through format: never filtered/merged into another port.
+        for (bad in listOf("41a35", "192.0.2.10:41:235", "1.2.3.4.5.6", "1.2.3.4.5", "192:41235", "-41235", "192..0.2.10:41235")) {
+            assertEquals(bad, bad, ConnectPortInput.format(bad))
+            assertNull(bad, ConnectPortInput.parse(ConnectPortInput.format(bad)))
+        }
+        // Valid typing key by key still works, port-only and IP:port.
+        assertEquals("41235", typed("41235"))
+        assertEquals(41235, ConnectPortInput.parse(typed("41235")))
+        assertEquals("192.0.2.10:41235", typed("192.0.2.10:41235"))
+        // Invalid typed key by key stays invalid.
+        assertNull(ConnectPortInput.parse(typed("41a35")))
+        assertNull(ConnectPortInput.parse(typed("1.2.3.4.5.6")))
     }
 
     @Test

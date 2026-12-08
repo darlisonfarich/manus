@@ -151,8 +151,14 @@ class FeatureFlags(private val prefs: SharedPreferences) {
 
     /** Modo Banco: pausa acessibilidade/overlay/helper; depuração mantida; nada religa sozinho enquanto ativo. */
     fun bankMode(): Boolean = prefs.getBoolean(BANK_MODE, false)
-    fun setBankMode(on: Boolean, wirelessWasOn: Boolean = prefs.getBoolean(BANK_WIRELESS_WAS_ON, false)) {
-        prefs.edit().putBoolean(BANK_MODE, on).putBoolean(BANK_WIRELESS_WAS_ON, wirelessWasOn).commit()
+    fun setBankMode(
+        on: Boolean,
+        wirelessWasOn: Boolean = prefs.getBoolean(BANK_WIRELESS_WAS_ON, false),
+        linkWasOn: Boolean = prefs.getBoolean(BANK_LINK_WAS_ON, false),
+    ) {
+        // One commit: bank_mode and the captured link intention land together, flag first of the whole tap.
+        prefs.edit().putBoolean(BANK_MODE, on).putBoolean(BANK_WIRELESS_WAS_ON, wirelessWasOn)
+            .putBoolean(BANK_LINK_WAS_ON, linkWasOn).commit()
     }
     fun bankWirelessWasOn(): Boolean = prefs.getBoolean(BANK_WIRELESS_WAS_ON, false)
     fun bankLinkWasOn(): Boolean = prefs.getBoolean(BANK_LINK_WAS_ON, false)

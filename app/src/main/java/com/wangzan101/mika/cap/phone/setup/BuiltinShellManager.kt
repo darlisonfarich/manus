@@ -25,6 +25,7 @@ import com.wangzan101.mika.core.adb.AdbTls
 import com.wangzan101.mika.core.adb.LocalPortScan
 import com.wangzan101.mika.core.adb.NioPortScanner
 import com.wangzan101.mika.core.adb.PortCache
+import com.wangzan101.mika.core.shell.BankWriteGate
 import com.wangzan101.mika.core.shell.BootRestore
 import com.wangzan101.mika.core.shell.BuiltinShellEngine
 import com.wangzan101.mika.core.shell.BuiltinShellPlatform
@@ -77,6 +78,9 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
     val scanningPorts: StateFlow<Boolean> = _scanningPorts.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Shared by bank entry and every final accessibility re-add write (see BankWriteGate). */
+    val bankGate = BankWriteGate { FeatureFlags.get(app).bankMode() }
 
     /** 已 root 的手机上「用 root 启动手机助手」「允许 Mika 执行 root 命令」两个开关;变了就让看门狗按新的情况再试。 */
     val root = RootControl(app, scope) { engine.rootChanged() }
@@ -186,8 +190,13 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         val wirelessDebuggingOn: Boolean,
         val usbDebuggingOn: Boolean,
         val canWriteSecureSettings: Boolean,
+        /** Measured open overlay windows (capsule/card/panel), not assumed from the flag. */
+        val overlayOn: Boolean = false,
+        /** A helper launch is still in flight: I/O may yet bring the helper up. */
+        val launchInFlight: Boolean = false,
     ) {
-        val fullyPaused: Boolean get() = active && !accessibilityOn && !helperRunning
+        val fullyPaused: Boolean
+            get() = active && !accessibilityOn && !helperRunning && !overlayOn && !launchInFlight
     }
 
     fun bankModeState(): BankModeState {
@@ -203,6 +212,8 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
             wirelessDebuggingOn = DeveloperSettings.wirelessDebugging(app.contentResolver),
             usbDebuggingOn = DeveloperSettings.usbDebugging(app.contentResolver),
             canWriteSecureSettings = app.checkSelfPermission(PermissionCommands.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED,
+            overlayOn = (ScreenAccessibility.instance.value?.overlayOpenCount() ?: 0) > 0,
+            launchInFlight = engine.launchInFlight,
         )
     }
 
@@ -211,24 +222,36 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
      * Depuração USB/Wi-Fi fica como está: evidência no aparelho (2026-12-07) de que ela não interfere no banco,
      * e mantê-la torna o retorno do helper fácil.
      */
-    fun enterBankMode(): BankModeState {
-        FeatureFlags.get(app).setBankMode(true)
+    fun enterBankMode(linkWasOn: Boolean = FeatureFlags.get(app).bankLinkWasOn()): BankModeState {
+        // Flag (and captured link intention) persisted FIRST, before any teardown of this tap:
+        // nothing may relaunch between the tap and the flag landing.
+        FeatureFlags.get(app).setBankMode(true, linkWasOn = linkWasOn)
         engine.pauseForBank()
         runCatching { ScreenAccessibility.instance.value?.overlays()?.closeAll() }
         runCatching { ScreenAccessibility.instance.value?.disableSelf() }
         // Listed but not bound: disableSelf() has no instance to act on; remove from the list directly.
-        if (bankModeState().canWriteSecureSettings) {
-            runCatching {
-                val me = PermissionCommands.accessibilityService(app.packageName)
-                val raw = Settings.Secure.getString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
-                val remaining = AccessibilityList.without(raw, me)
-                Settings.Secure.putString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, remaining.ifEmpty { null })
-                if (remaining.isEmpty()) {
-                    Settings.Secure.putInt(app.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+        // Under the bank gate: a repair write in flight finishes first, then this removal lands after it.
+        if (!bankGate.tryEnter { removeAccessibilityFromList() }) {
+            scope.launch {
+                bankGate.enterWhenFree {
+                    if (FeatureFlags.get(app).bankMode()) removeAccessibilityFromList()
                 }
             }
         }
         return bankModeState()
+    }
+
+    private fun removeAccessibilityFromList() {
+        if (!bankModeState().canWriteSecureSettings) return
+        runCatching {
+            val me = PermissionCommands.accessibilityService(app.packageName)
+            val raw = Settings.Secure.getString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            val remaining = AccessibilityList.without(raw, me)
+            Settings.Secure.putString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, remaining.ifEmpty { null })
+            if (remaining.isEmpty()) {
+                Settings.Secure.putInt(app.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+            }
+        }
     }
 
     /** Retorno fácil: limpa flag e pede helper de novo; acessibilidade volta pelo reparo ou em Permissões. */

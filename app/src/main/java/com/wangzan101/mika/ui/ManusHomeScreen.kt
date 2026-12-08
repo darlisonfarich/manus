@@ -226,15 +226,21 @@ fun ManusHomeScreen(
                     bankState = bankState,
                     onBankMode = { activate ->
                         if (activate) {
-                            com.wangzan101.mika.settings.FeatureFlags.get(context)
-                                .setBankLinkWasOn(GadgetLink.linkRunning)
+                            // Capture the link INTENTION (persisted), not its transient state:
+                            // a link momentarily down still comes back on exit.
+                            val linkWasOn = GadgetLink.linkEnabled(context)
+                            // bank_mode=true persisted FIRST (with the captured intention),
+                            // only then the rest of the teardown.
+                            bankState = phone.shellManager.enterBankMode(linkWasOn)
+                            runCatching { phone.pairing.end() }
                             if (taskBusy) onStopTask()
                             runCatching { GadgetLink.disconnect(context) }
                             runCatching { GadgetLink.close(context) }
-                            bankState = phone.shellManager.enterBankMode()
                         } else {
                             bankState = phone.shellManager.exitBankMode()
-                            if (com.wangzan101.mika.settings.FeatureFlags.get(context).bankLinkWasOn()) {
+                            if (com.wangzan101.mika.settings.FeatureFlags.get(context).bankLinkWasOn() &&
+                                GadgetLink.hasPairing(context)
+                            ) {
                                 runCatching { GadgetLink.connect(context) }
                             }
                         }
@@ -244,7 +250,9 @@ fun ManusHomeScreen(
                         when {
                             bankState.active -> {
                                 bankState = phone.shellManager.exitBankMode()
-                                if (com.wangzan101.mika.settings.FeatureFlags.get(context).bankLinkWasOn()) {
+                                if (com.wangzan101.mika.settings.FeatureFlags.get(context).bankLinkWasOn() &&
+                                    GadgetLink.hasPairing(context)
+                                ) {
                                     runCatching { GadgetLink.connect(context) }
                                 }
                                 generation++
@@ -266,7 +274,17 @@ fun ManusHomeScreen(
                 }
                 ManusTab.Permissoes -> if (bankState.active) {
                     Text("Permissões", style = MikaType.LargeTitle, color = c.ink)
-                    Text("Modo Banco ativo: acessibilidade desligada de propósito. Saia dele no Início para mexer aqui.", style = MikaType.Body, color = c.ink2)
+                    Text(
+                        when {
+                            bankState.fullyPaused ->
+                                "Modo Banco ativo: acessibilidade desligada de propósito. Saia dele no Início para mexer aqui."
+                            bankState.accessibilityOn ->
+                                "Modo Banco ativo, mas a acessibilidade ainda está ligada — não abra o banco ainda. Saia dele no Início para mexer aqui."
+                            else ->
+                                "Modo Banco ativo: acessibilidade desligada, mas algo ainda está ligado — não abra o banco ainda. Saia dele no Início para mexer aqui."
+                        },
+                        style = MikaType.Body, color = c.ink2,
+                    )
                 } else PermissoesTab(snap, onOpenPhoneSetup)
                 ManusTab.Diagnostico -> DiagnosticoTab(
                     snapshot = snap,
@@ -400,7 +418,8 @@ private fun InicioTab(
         )
         Text(
             "Acessibilidade ${if (bankState.accessibilityOn) "ligada" else "desligada"} · " +
-                "Helper ${if (bankState.helperRunning) "ligado" else "parado"} · " +
+                "Overlay ${if (bankState.overlayOn) "ligado" else "desligado"} · " +
+                "Helper ${if (bankState.helperRunning) "ligado" else "parado"}${if (bankState.launchInFlight) " (subindo)" else ""} · " +
                 "Depuração sem fio ${if (bankState.wirelessDebuggingOn) "ligada" else "desligada"} · " +
                 "USB ${if (bankState.usbDebuggingOn) "ligada" else "desligada"}",
             style = MikaType.Body, color = c.ink2, modifier = Modifier.padding(top = 6.dp),
