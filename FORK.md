@@ -54,6 +54,17 @@ primeira build com o nome novo é instalada à mão uma vez.
 - **`app/build.gradle.kts`**: versionCode 69, versionName 0.1.68.
 - Testes novos em `app/src/test/.../gadget/GadgetTaskCommandsTest.kt` e `app/src/test/.../memory/MemoryRescueTest.kt`. Detalhes em `docs/gadget-link.md`.
 
+## Build 74 — fechar um app só nas janelas do agente (branch `feat/build-74-fecha-um-app`)
+
+- **`app/src/main/java/com/wangzan101/mika/mcp/AgentAppClose.kt`** (novo): argumentos e resposta do `phone.close_app`.
+- **`app/src/main/java/com/wangzan101/mika/mcp/AndroidDirectPhoneHost.kt`**: `phone_close_app` (fecha tarefa, solta a janela, confere, para a mídia), `phone_cancel` informa `stillPlaying` e aceita `close_apps`, `KEYCODE_APP_SWITCH` recusado na janela do agente.
+- **`app/src/main/aidl/com/wangzan101/mika/shell/IMikaShell.aidl`**, **`ShellService.kt`**, **`InAppShell.kt`**, **`RoutedShell.kt`**: transações 65-67 (`closeAppOnDisplay`, `appPlaying`, `forceStopApp`).
+- **`app/src/main/java/com/wangzan101/mika/cap/phone/display/AgentWindows.kt`**: `close`, `holds`, `screenOf`.
+- **`app/src/main/java/com/wangzan101/mika/task/ResourceScheduler.kt`**: `releaseApp`.
+- **`app/src/main/java/com/wangzan101/mika/gadget/GadgetPhoneActions.kt`** e **`GadgetLinkCommands.kt`**: comando `phone.close_app`, descrições de `phone.cancel` e `phone.press_key`, explicações novas nos erros.
+- **`app/build.gradle.kts`**: versionCode 74, versionName 0.1.73.
+- Testes em `AgentAppCloseTest.kt`, `AgentWindowsTest.kt`, `GadgetPhoneActionsTest.kt`. Detalhes em `docs/gadget-link.md`.
+
 ## Modificações da branch `feat/muse-manus-identity`
 
 1. **`app/build.gradle.kts`** — apenas `applicationId` alterado de
