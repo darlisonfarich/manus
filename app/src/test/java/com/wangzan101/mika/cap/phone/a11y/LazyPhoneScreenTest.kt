@@ -25,6 +25,14 @@ class LazyPhoneScreenTest {
         real
     }
 
+    @Test fun copiesAreReadBeforeThePhoneIsConnected() = runTest {
+        // Build 69 (field, 06/12): the first opening of a copy in a session checks the copies before any screen exists.
+        val copy = com.wangzan101.mika.core.uistate.AppCopy("com.whatsapp", 999, "Dual apps")
+        val lazy = LazyPhoneScreen(1080, 2400, listApps = { emptyList() }, appCopies = { listOf(copy) }) { attempts++; real }
+        assertEquals(listOf(copy), lazy.appCopies())
+        assertEquals(0, attempts)
+    }
+
     @Test fun blockedAppDoesNotConnectHelper() = runTest {
         val lazy = LazyPhoneScreen(1080, 2400, listApps = { emptyList() }) { attempts++; real }
         val guarded = com.wangzan101.mika.core.uistate.AppAccessScreenPort(lazy,
