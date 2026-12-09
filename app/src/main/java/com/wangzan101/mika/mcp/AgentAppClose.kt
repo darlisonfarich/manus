@@ -34,7 +34,7 @@ internal object AgentAppClose {
         NOT_PLAYING("not_playing"),
         /** It played after its task closed and stopped once its process was stopped. */
         STOPPED("stopped"),
-        /** It still plays: force-stop was refused (it has a task on the owner's screen, or it is not an app to stop) or failed. */
+        /** It still plays: force-stop was refused (it has a task on the owner's screen, it was opened again, or it is not an app to stop) or failed. */
         STILL_PLAYING("still_playing"),
         /** Who plays could not be read (no helper): nothing is claimed. */
         UNKNOWN("unknown"),
@@ -81,6 +81,7 @@ internal object AgentAppClose {
         null, FORCE_STOP_DONE -> null
         FORCE_STOP_ON_MAIN -> "app_on_main_screen"
         FORCE_STOP_NOT_ALLOWED -> "not_an_app_to_stop"
+        FORCE_STOP_REOPENED -> "app_reopened"
         else -> "force_stop_failed"
     }
 
@@ -126,6 +127,8 @@ internal object AgentAppClose {
     const val FORCE_STOP_DONE = 0
     const val FORCE_STOP_ON_MAIN = 1
     const val FORCE_STOP_NOT_ALLOWED = 2
+    /** Host-side, never the helper's: the app was opened again in an agent window (or an open was running) when it was to be stopped. */
+    const val FORCE_STOP_REOPENED = 4
 
     private const val USER_MAX = 100_000
     private val PACKAGE = Regex("[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z0-9_]+)+")

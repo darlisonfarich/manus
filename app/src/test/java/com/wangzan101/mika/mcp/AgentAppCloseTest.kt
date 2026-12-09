@@ -46,6 +46,8 @@ class AgentAppCloseTest {
         assertEquals("app_on_main_screen", AgentAppClose.forceStopRefusal(AgentAppClose.FORCE_STOP_ON_MAIN))
         assertEquals("not_an_app_to_stop", AgentAppClose.forceStopRefusal(AgentAppClose.FORCE_STOP_NOT_ALLOWED))
         assertNull(AgentAppClose.forceStopRefusal(AgentAppClose.FORCE_STOP_DONE))
+        assertEquals("app_reopened", AgentAppClose.forceStopRefusal(AgentAppClose.FORCE_STOP_REOPENED))
+        assertEquals(AgentAppClose.Media.STILL_PLAYING, AgentAppClose.media(1, AgentAppClose.FORCE_STOP_REOPENED, 1))
         assertNull(AgentAppClose.forceStopRefusal(null))
     }
 
