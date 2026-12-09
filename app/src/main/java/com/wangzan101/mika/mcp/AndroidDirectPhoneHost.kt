@@ -1873,12 +1873,24 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // A task closed may take its player a moment to stop: read again before deciding it still plays.
             val afterClose = h?.let { waitNotPlaying(it, plan.packageName, shellUser) } ?: -1
             val stopCode = if (h != null && AgentAppClose.wantsForceStop(plan, afterClose))
-                runCatching { h.forceStopApp(plan.packageName, shellUser) }.getOrDefault(ShellService.FORCE_STOP_ERROR) else null
+                forceStopIfNotReopened(h, plan.packageName, plan.user) else null
             val afterStop = if (stopCode != null && afterClose == AgentAppClose.PLAYING) waitNotPlaying(h!!, plan.packageName, shellUser) else null
             val mainAfter = mainTop()
             AgentAppClose.answer(plan, tasksClosed, taskLeft, AgentAppClose.media(afterClose, stopCode, afterStop), stopCode, remaining,
                 if (mainBefore != null && mainAfter != null) mainBefore == mainAfter else null)
         }
+    }
+
+    /**
+     * Build 74 (Codex review, PR 64): the force-stop under the host lock, after its app was released. Between the release
+     * and this call another command may open the same app in an agent window; stopping it then would kill what was just
+     * opened. So it is not stopped while an open runs or while any session's windows hold it again ([AgentAppClose.FORCE_STOP_REOPENED]).
+     */
+    private suspend fun forceStopIfNotReopened(h: com.wangzan101.mika.shell.IMikaShell, pkg: String, user: Int?): Int = lock.withLock {
+        val reopened = launchBoundary.isInFlight() || closeAfterLaunch ||
+            sessions.values.any { (it.display as? AgentWindows<*>)?.holds(pkg, user) == true }
+        if (reopened) AgentAppClose.FORCE_STOP_REOPENED
+        else withContext(Dispatchers.IO) { runCatching { h.forceStopApp(pkg, user ?: -1) }.getOrDefault(ShellService.FORCE_STOP_ERROR) }
     }
 
     /** IMikaShell.appPlaying read until it says not playing, or [CLOSE_MEDIA_WAIT_MS] passed: its last answer. */
@@ -1905,7 +1917,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (loud.isNotEmpty()) { delay(CLOSE_MEDIA_WAIT_MS); loud = playing(loud) }
         if (!closeApps) return mapOf("stillPlaying" to AgentAppClose.windows(loud))
         val stopped = loud.filter { (pkg, user) ->
-            runCatching { h.forceStopApp(pkg, user ?: -1) }.getOrDefault(ShellService.FORCE_STOP_ERROR) == AgentAppClose.FORCE_STOP_DONE
+            forceStopIfNotReopened(h, pkg, user) == AgentAppClose.FORCE_STOP_DONE
         }
         if (stopped.isNotEmpty()) delay(CLOSE_MEDIA_POLL_MS)
         val still = playing(loud)
