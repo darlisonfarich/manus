@@ -146,4 +146,47 @@ class AgentWindowsTest {
         w.forget("com.whatsapp")
         assertEquals(emptyList<Pair<String, Int?>>(), w.held)
     }
+
+    @Test fun closingOneAppReleasesOnlyItsWindow() {
+        // Build 74 (phone.close_app): YT Music, YouTube and the calculator open; only YT Music closes.
+        val w = windows()
+        w.open("calc"); w.open("youtube"); w.open("ytmusic")
+        assertEquals(listOf("ytmusic", "youtube", "calc"), w.apps)
+        val music = w.screenOf("ytmusic", null)!!
+        assertTrue(w.close("ytmusic", null))
+        assertEquals(listOf(music.id), released)
+        assertEquals(listOf("youtube", "calc"), w.apps) // the most recent behind is the principal now
+        assertEquals(w.screenOf("youtube", null), w.current)
+        w.onlyPrincipalOn()
+        assertTrue(logs.last().startsWith("link: windows principal=youtube fundo=calc (2/5)"))
+    }
+
+    @Test fun closingAnAppNotHeldChangesNothing() {
+        val w = windows()
+        w.open("calc")
+        assertEquals(false, w.close("ytmusic", null))
+        assertEquals(false, w.close("calc", 999)) // the copy is another app for the windows
+        assertEquals(listOf("calc"), w.apps)
+        assertTrue(released.isEmpty())
+    }
+
+    @Test fun closingTheOnlyAppLeavesAWindowToBeMadeOnNextUse() {
+        val w = windows()
+        w.open("calc")
+        assertTrue(w.close("calc", null))
+        assertEquals(emptyList<String?>(), w.apps)
+        assertNull(w.current)
+        runBlocking { w.get() } // the session goes on: a new principal window is made
+        assertEquals(2, w.current?.id)
+        assertEquals(AgentWindows.Placement.FirstInWindow, w.prepareOpen("notes"))
+    }
+
+    @Test fun closingTheCopyLeavesTheNormalVersion() {
+        val w = windows()
+        w.prepareOpen("whatsapp", 999).also { runBlocking { w.get() }; w.settleOpen(opened = true) }
+        w.prepareOpen("whatsapp").also { runBlocking { w.get() }; w.settleOpen(opened = true) }
+        assertTrue(w.holds("whatsapp", 999))
+        assertTrue(w.close("whatsapp", 999))
+        assertEquals(listOf("whatsapp" to null), w.held)
+    }
 }

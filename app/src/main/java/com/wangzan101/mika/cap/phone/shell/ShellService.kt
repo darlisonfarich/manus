@@ -358,6 +358,87 @@ class ShellService(
     }
 
     /**
+     * Build 74 (phone.close_app): the agent closes ONE app of its windows, like swiping it away in recents, and only on its
+     * own screen [displayId]: a task of the same copy anywhere else (the owner's main screen above all) is counted, never
+     * touched. Under [launchLock], so no opening lands on the screen halfway.
+     */
+    override fun closeAppOnDisplay(displayId: Int, packageName: String, userId: Int): Bundle? = synchronized(launchLock) {
+        if (!ownDisplay(displayId)) return null
+        val user = if (userId < 0) myUser else userId
+        var closed = 0
+        var failed = 0
+        var elsewhere = 0
+        var onMain = 0
+        try {
+            val displayField = TASK_INFO.getField("displayId")
+            val idField = TASK_INFO.getField("taskId")
+            for (t in allTasks().filter { isCopy(it, packageName, user) }) {
+                val on = displayField.getInt(t)
+                if (on != displayId) {
+                    elsewhere++
+                    if (on == Display.DEFAULT_DISPLAY) onMain++
+                    continue
+                }
+                val id = idField.getInt(t)
+                if (runCatching { removeTask(id) }.getOrDefault(false)) {
+                    closed++
+                    synchronized(kept) { kept.remove(id) }
+                    requestedOrientations.remove(id)
+                } else failed++
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "closeAppOnDisplay: cannot inspect tasks", t)
+            return Bundle().apply { putString("error", t.javaClass.simpleName) }
+        }
+        Log.i(TAG, "closeAppOnDisplay $packageName@u$user display=$displayId closed=$closed failed=$failed elsewhere=$elsewhere main=$onMain")
+        Bundle().apply {
+            putInt("closed", closed); putInt("failed", failed); putInt("elsewhere", elsewhere); putInt("mainTasks", onMain)
+        }
+    }
+
+    /** Build 74: [packageName] in [userId] plays audio now (any started player of its uid): 1, 0, or -1 when unreadable. */
+    override fun appPlaying(packageName: String, userId: Int): Int = try {
+        val user = if (userId < 0) myUser else userId
+        val playing = playingUids()
+        when {
+            playing == null -> -1
+            playing.any { (uid, owners) -> uid / PER_USER_RANGE == user && packageName in owners } -> 1
+            else -> 0
+        }
+    } catch (t: Throwable) {
+        Log.e(TAG, "appPlaying failed", t)
+        -1
+    }
+
+    /**
+     * Build 74: the last resort of phone.close_app when the closed app still plays (its media service outlives its task, and
+     * this shell cannot reach another app's media session): that copy's process is stopped. Never the app itself or this
+     * helper, never a persistent or home app, never `android`/the shell, and never while that copy has a task on the main
+     * screen (the owner's state lives there).
+     */
+    override fun forceStopApp(packageName: String, userId: Int): Int = try {
+        val user = if (userId < 0) myUser else userId
+        when {
+            !stoppable(packageName) -> FORCE_STOP_NOT_ALLOWED
+            allTasks().any { isCopy(it, packageName, user) && TASK_INFO.getField("displayId").getInt(it) == Display.DEFAULT_DISPLAY } ->
+                FORCE_STOP_ON_MAIN
+            exec("am", "force-stop", "--user", if (user == myUser) "current" else "$user", packageName) == 0 -> FORCE_STOP_DONE
+            else -> FORCE_STOP_ERROR
+        }
+    } catch (t: Throwable) {
+        Log.e(TAG, "forceStopApp failed", t)
+        FORCE_STOP_ERROR
+    }
+
+    private fun stoppable(packageName: String): Boolean {
+        if (packageName.isBlank() || packageName in ownPackages || packageName in NEVER_STOPPED) return false
+        val info = runCatching { context.packageManager.getApplicationInfo(packageName, 0) }.getOrNull() ?: return false
+        if (info.flags and android.content.pm.ApplicationInfo.FLAG_PERSISTENT != 0) return false
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setPackage(packageName)
+        return runCatching { context.packageManager.queryIntentActivities(home, 0).isEmpty() }.getOrDefault(false)
+    }
+
+    /**
      * Build 68 (pre-mortem of 05/12, item 3; review A, item 3): another copy (dual apps, work profile) opens first by the
      * direct call, which keeps [AGENT_TASK_FLAGS] (out of the owner's recents) and the agent's screen. Each try counts only
      * once a task of this copy is on [displayId]. Before any second try, a task of this copy the first one left on the
@@ -2193,6 +2274,12 @@ class ShellService(
         private const val READER_JOIN_MS = 1_000L
         private val MODE_RE = Regex("[a-z_]+")
         private const val PER_USER_RANGE = 100_000
+        /** IMikaShell.forceStopApp answers (build 74). */
+        const val FORCE_STOP_DONE = 0
+        const val FORCE_STOP_ON_MAIN = 1
+        const val FORCE_STOP_NOT_ALLOWED = 2
+        const val FORCE_STOP_ERROR = 3
+        private val NEVER_STOPPED = setOf("android", "com.android.shell", "com.android.systemui", "com.android.phone")
         /**
          * `Display.TYPE_VIRTUAL` is a hidden API: it is not in the SDK stubs (compileSdk 36), so the symbol does not
          * compile — this was the CI app-job failure (build 57). The value is the AOSP one, stable since API 17, and

@@ -666,12 +666,28 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             if (!writesEnabled(link)) return fail("write_disabled")
             return audio(owner, name, args, link)
         }
+        // Build 74 (owner, 09/12): ONE app of the agent's windows closed; the session and the other windows stay.
+        if (name == AgentAppClose.TOOL) {
+            if (link == null) return fail("unknown_tool")
+            if (!remoteEnabled(link)) return fail("remote_access_disabled")
+            if (!writesEnabled(link)) return fail("write_disabled")
+            return closeApp(owner, args, link)
+        }
+        // Build 74: the agent's window has no Recents screen (only the phone's main screen has one): APP_SWITCH there changed
+        // nothing and failed as a bare executor_error (06/12). Refused before anything runs, pointing at phone.close_app.
+        if (name == "phone_key" && link != null && !onMain &&
+            (args["key"] as? JsonPrimitive)?.contentOrNull?.trim()?.let { PressKeys.resolve(it, PressKeys.Scope.VirtualDisplay) } == KEYCODE_APP_SWITCH)
+            return fail(NO_RECENTS_IN_AGENT_WINDOW)
         if (name == "phone_cancel") {
             val cancelled = scheduler.ger.intentions.cancelOwner(sessionOwner)
-            return lock.withLock {
+            // Build 74: the apps the released windows held. Their screens go with the windows, their processes do not: a
+            // player keeps playing (YT Music, 06/12). The answer names them; close_apps stops them too.
+            var released: List<Pair<String, Int?>> = emptyList()
+            val answer = lock.withLock {
                 if (!authorized()) return@withLock fail("phone_unavailable", "link_not_authorized")
                 val hadSession = sessions[owner]?.let { link == null || it.link === link } == true
                 val deferredClose = hadSession && launchBoundary.isInFlight()
+                if (hadSession && !deferredClose) released = agentApps(owner)
                 if (hadSession) retire(owner)
                 if (!hadSession && cancelled == 0) fail("session_not_found")
                 else buildJsonObject {
@@ -680,6 +696,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     if (deferredClose) put("closePending", true)
                 }
             }
+            if (answer["ok"] != JsonPrimitive(true) || released.isEmpty()) return answer
+            val after = withContext(Dispatchers.IO) { afterCancel(released, args[CLOSE_APPS_ARG] == JsonPrimitive(true)) }
+            return JsonObject(answer + after)
         }
         // Build 60: status never waits for the host (a launch holds it for seconds): every field is a snapshot.
         if (name == "phone_status" || name == "phone_get_state") return run {
@@ -1821,6 +1840,105 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     private val phoneAudio by lazy { AndroidPhoneAudio(context) }
     private val devicePortrait by lazy { AndroidDevicePortrait(context) }
 
+    /**
+     * Build 74 (phone.close_app, see [AgentAppClose]): closes [args]' app in the agent's windows of [owner]'s session and
+     * nothing else. The PENDING mark first, like every write (a repeated request_id answers `delivery_unknown`). Under the
+     * host lock: the helper closes the app's tasks on its own window (never on the owner's screen), the window is released
+     * and the app is checked gone from every agent window. Outside the lock: whether it still plays, and if so its process
+     * is stopped (that copy only, refused while it has a task on the owner's screen).
+     */
+    private suspend fun closeApp(owner: String, args: JsonObject, link: GadgetPhoneLease): JsonObject {
+        val plan = AgentAppClose.parse(args) ?: return fail("invalid_arguments")
+        val request = requestId(args) ?: return fail("request_id_required")
+        val key = digest(owner + "|" + request)
+        val target = plan.user?.let { "${plan.packageName}@u$it" } ?: plan.packageName
+        if (!markOnce(key, AgentAppClose.TOOL, "app=$target;force=${plan.forceStop}")) return fail("delivery_unknown")
+        val result = try {
+            closeAppNow(owner, plan, link)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            runCatching { GadgetLink.log("link: close_app $target threw ${ExceptionLine.of(e)}") }
+            fail("close_failed")
+        }
+        val outcome = if (result["ok"] == JsonPrimitive(true)) "ok;media=${(result["media"] as? JsonPrimitive)?.contentOrNull}"
+            else (result["error"] as? JsonPrimitive)?.contentOrNull ?: "failed"
+        runCatching { audit(key, "completed", outcome) }
+        runCatching { GadgetLink.log("link: close_app $target -> $outcome" + ((result["tasksClosed"] as? JsonPrimitive)?.let { " tasks=$it" } ?: "") +
+            ((result["forceStopRefused"] as? JsonPrimitive)?.contentOrNull?.let { " force_stop_refused=$it" } ?: "")) }
+        return result
+    }
+
+    private suspend fun closeAppNow(owner: String, plan: AgentAppClose.Plan, link: GadgetPhoneLease): JsonObject {
+        val ownUser = android.os.Process.myUid() / 100_000
+        val shellUser = plan.user ?: -1
+        val helper = { PhoneServices.of(context).hub.shell.value }
+        fun mainTop(): Int? = helper()?.let { h -> runCatching { h.topTaskId(android.view.Display.DEFAULT_DISPLAY) }.getOrNull() }
+        val closing: Pair<Triple<Int?, Int?, List<Pair<String, Int?>>>?, JsonObject?> = lock.withLock {
+            if (!allowed(link)) return@withLock null to fail("phone_unavailable", "link_not_authorized")
+            if (launchBoundary.isInFlight() || closeAfterLaunch) return@withLock null to fail("launch_in_flight")
+            val s = sessions[owner]?.takeIf { it.link === link } ?: return@withLock null to fail("session_not_found")
+            val windows = s.display as? AgentWindows<*>
+            if (windows == null || !windows.holds(plan.packageName, plan.user)) return@withLock null to fail(AgentAppClose.NOT_IN_WINDOWS)
+            val mainBefore = mainTop()
+            val displayId = (windows.screenOf(plan.packageName, plan.user) as? AgentSurface)?.displayId
+            // Only the app's own window: the helper removes its tasks there and counts (never touches) the rest.
+            val closedTasks = withContext(Dispatchers.IO) {
+                displayId?.let { id -> runCatching { s.shell.closeAppOnDisplay(id, plan.packageName, shellUser) }.getOrNull() }
+            }
+            windows.close(plan.packageName, plan.user)
+            app.resources.releaseApp(plan.user?.let { "${plan.packageName}@$it" } ?: plan.packageName, directOwner(owner))
+            Triple(closedTasks?.takeIf { !it.containsKey("error") }?.getInt("closed"), mainBefore, agentApps(owner)) to null
+        }
+        closing.second?.let { return it }
+        val (tasksClosed, mainBefore, remaining) = closing.first!!
+        return withContext(Dispatchers.IO) {
+            val h = helper()
+            // Gone from every window of the agent: the helper finds no task of that copy on a screen of Mika's.
+            val taskLeft = h?.let { runCatching { it.displayOfPackageInUser(plan.packageName, plan.user ?: ownUser) >= 0 }.getOrNull() }
+            // A task closed may take its player a moment to stop: read again before deciding it still plays.
+            val afterClose = h?.let { waitNotPlaying(it, plan.packageName, shellUser) } ?: -1
+            val stopCode = if (h != null && AgentAppClose.wantsForceStop(plan, afterClose))
+                runCatching { h.forceStopApp(plan.packageName, shellUser) }.getOrDefault(ShellService.FORCE_STOP_ERROR) else null
+            val afterStop = if (stopCode != null && afterClose == AgentAppClose.PLAYING) waitNotPlaying(h!!, plan.packageName, shellUser) else null
+            val mainAfter = mainTop()
+            AgentAppClose.answer(plan, tasksClosed, taskLeft, AgentAppClose.media(afterClose, stopCode, afterStop), stopCode, remaining,
+                if (mainBefore != null && mainAfter != null) mainBefore == mainAfter else null)
+        }
+    }
+
+    /** IMikaShell.appPlaying read until it says not playing, or [CLOSE_MEDIA_WAIT_MS] passed: its last answer. */
+    private suspend fun waitNotPlaying(h: com.wangzan101.mika.shell.IMikaShell, pkg: String, user: Int): Int {
+        val deadline = SystemClock.uptimeMillis() + CLOSE_MEDIA_WAIT_MS
+        while (true) {
+            val now = runCatching { h.appPlaying(pkg, user) }.getOrDefault(-1)
+            if (now != AgentAppClose.PLAYING || SystemClock.uptimeMillis() >= deadline) return now
+            delay(CLOSE_MEDIA_POLL_MS)
+        }
+    }
+
+    /**
+     * Build 74: after phone.cancel released the windows, which of their apps still play (their process outlived the window):
+     * `stillPlaying`. With close_apps, those are stopped first (that copy only, refused on the owner's screen) and
+     * `appsStopped` names them. Nothing without the helper (who plays cannot be read).
+     */
+    private suspend fun afterCancel(released: List<Pair<String, Int?>>, closeApps: Boolean): Map<String, JsonElement> {
+        val h = PhoneServices.of(context).hub.shell.value ?: return mapOf("mediaChecked" to JsonPrimitive(false))
+        fun playing(apps: List<Pair<String, Int?>>) =
+            apps.filter { (pkg, user) -> runCatching { h.appPlaying(pkg, user ?: -1) }.getOrDefault(-1) == AgentAppClose.PLAYING }
+        // One shared wait (a closed screen may take its player a moment to stop), not one per app: cancel answers in seconds.
+        var loud = playing(released)
+        if (loud.isNotEmpty()) { delay(CLOSE_MEDIA_WAIT_MS); loud = playing(loud) }
+        if (!closeApps) return mapOf("stillPlaying" to AgentAppClose.windows(loud))
+        val stopped = loud.filter { (pkg, user) ->
+            runCatching { h.forceStopApp(pkg, user ?: -1) }.getOrDefault(ShellService.FORCE_STOP_ERROR) == AgentAppClose.FORCE_STOP_DONE
+        }
+        if (stopped.isNotEmpty()) delay(CLOSE_MEDIA_POLL_MS)
+        val still = playing(loud)
+        runCatching { GadgetLink.log("link: cancel close_apps stopped=${stopped.size} still=${still.size}") }
+        return mapOf("appsStopped" to AgentAppClose.windows(stopped - still.toSet()), "stillPlaying" to AgentAppClose.windows(still))
+    }
+
     /** The apps held in the agent's windows for [owner]'s session, principal first. */
     private fun agentApps(owner: String): List<Pair<String, Int?>> =
         (sessions[owner]?.display as? AgentWindows<*>)?.held.orEmpty()
@@ -2121,6 +2239,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         /** The last blocker reported when a gadget command timed out waiting for its session. */
         const val SESSION_PENDING = "phone_session_pending"
         private const val KEYCODE_BACK = 4
+        private const val KEYCODE_APP_SWITCH = 187
+        /** Build 74: APP_SWITCH asked on the agent's window, which has no Recents screen. */
+        const val NO_RECENTS_IN_AGENT_WINDOW = "no_recents_in_agent_window"
         private const val MAIN_VISIBLE_WAIT_MS = 4_000L
         private const val MAIN_VISIBLE_POLL_MS = 250L
         private val READS = DirectPhoneScreenPolicy.reads
@@ -2151,6 +2272,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         private const val PLAY_SETTLE_MS = 3_000L
         /** The longest a play_search waits for the player to say what it plays. */
         private const val PLAY_CONFIRM_MS = 7_000L
+        /** Build 74: how long a closed app gets to stop playing before it counts as still playing, and how often it is read. */
+        private const val CLOSE_MEDIA_WAIT_MS = 1_500L
+        private const val CLOSE_MEDIA_POLL_MS = 250L
+        /** Build 74: phone.cancel's option to stop the apps of the released windows that still play. */
+        const val CLOSE_APPS_ARG = "close_apps"
         private val ACTIONS = mapOf(
             "phone_launch_app" to "phone_launch_app",
             "phone_tap" to "phone_tap",

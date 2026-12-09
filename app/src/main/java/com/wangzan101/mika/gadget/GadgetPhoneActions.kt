@@ -33,7 +33,11 @@ internal object GadgetPhoneActions {
             "requiresFreshObservation", "total", "completed", "nextIndex", "nextJournalState"),
         "phone.list_apps" to setOf("apps"),
         "phone.run_batch" to setOf("completed"),
-        "phone.cancel" to setOf("closed", "cancelledIntents", "closePending"),
+        // Build 74: which apps of the released windows still play (their process outlives the window), or were stopped.
+        "phone.cancel" to setOf("closed", "cancelledIntents", "closePending", "stillPlaying", "appsStopped", "mediaChecked"),
+        // Build 74: one app closed, the session kept (see AgentAppClose).
+        CLOSE_APP to setOf("closed", "package", "user", "tasksClosed", "verified", "media", "forceStopped", "forceStopRefused",
+            "active", "agentWindows", "mainScreenUnchanged"),
         // Build 61: Show taps and Pointer location through the helper (TouchOverlays); not a screen action, never a batch step.
         "phone.touch_overlays" to setOf("show_touches", "pointer_location"),
         // Build 61: the level the phone now has (read back), and the media key that was sent.
@@ -72,6 +76,41 @@ internal object GadgetPhoneActions {
         "Only to open the copy of an app installed twice (dual apps, work profile): the user of that copy's phone.list_apps entry (the one with agentUses true). Leave out for the normal version.")
     private val stayParam = ParamSpec(ParamType.BOOLEAN,
         "With target main: keep the app in front of the owner when you finish (they want to use it); default false.")
+
+    /** Build 74 (owner, 09/12): the command to close one app; until now phone.cancel ended the whole session. */
+    internal const val CLOSE_APP = "phone.close_app"
+    private const val CLOSE_APP_HOST = "phone_close_app"
+    private val requestIdParam = ParamSpec(ParamType.STRING,
+        "Unique idempotency key for this action, 8-64 characters of A-Z, a-z, 0-9, _ or -. Never reuse for a different operation.")
+    private val closeAppDescription = "Close ONE app open in your windows (phone.status device.agentWindows) and keep the " +
+        "session and every other window. It closes that app's task on your window only (like swiping it away in recents; " +
+        "never anything on the owner's screen), releases its window and checks the app is gone. If it still plays sound " +
+        "after that (a music app's player outlives its screen), its process is stopped: force-stop of that copy only, " +
+        "refused while the owner has it open on their screen. Answers closed, media (not_playing, stopped, still_playing " +
+        "or unknown), forceStopped, forceStopRefused and agentWindows (the windows left). Say the app is closed only when " +
+        "closed is true, and that it stopped playing only when media is stopped or not_playing. force_stop true also stops " +
+        "a silent app's process (only when the owner asked to quit the app for good: it loses where it was). phone.cancel " +
+        "ends the whole session instead."
+    private val closeAppRequired = linkedMapOf(
+        "package" to ParamSpec(ParamType.STRING, "Exact package of the app to close, as in phone.status device.agentWindows."),
+        "request_id" to requestIdParam,
+    )
+    private val closeAppOptional = linkedMapOf(
+        "user" to ParamSpec(ParamType.INTEGER,
+            "Only for the copy of an app installed twice: the user of that copy's device.agentWindows entry. Leave out for the normal version."),
+        "force_stop" to ParamSpec(ParamType.BOOLEAN,
+            "Also stop the app's process when it is silent (default false: only an app still playing is stopped)."),
+    )
+    private val cancelDescription = "End your control session and release all your windows. It does not end the apps' " +
+        "processes: an app playing sound keeps playing (music the owner asked for goes on), and the answer lists it in " +
+        "stillPlaying. Never report an app as closed after this command alone. To close one app and keep the session, use " +
+        "phone.close_app; close_apps true here also stops every app of the session still playing (appsStopped)."
+    private val closeAppsParam = ParamSpec(ParamType.BOOLEAN,
+        "Also stop the apps of the released windows that still play (default false: music keeps playing).")
+    private val pressKeyDescription = "Press a key allowed by the agent virtual-display key policy. HOME, volume and media " +
+        "keys are scoped to your window; Power remains blocked. Your window has no Recents screen: KEYCODE_APP_SWITCH is " +
+        "refused there (no_recents_in_agent_window) and works only with screen main, on the owner's order. To close an " +
+        "app use phone.close_app, never keys."
 
     /**
      * Build 64: what the Muse reads about the two commands that now do more than the generated catalog (the mika golden)
@@ -135,12 +174,15 @@ internal object GadgetPhoneActions {
                 "phone.list_apps" -> listAppsDescription
                 "phone.status" -> statusDescription
                 "phone.media" -> mediaDescription
+                "phone.cancel" -> cancelDescription
+                "phone.press_key" -> pressKeyDescription
                 else -> stub.description.removePrefix(CommandSpec.STUB_PREFIX)
             }
             CommandSpec(stub.name, description,
                 if (media) mediaRequired else stub.required,
                 (if (openApp) stub.optional + ("target" to openAppTarget) + ("stay" to stayParam) + ("user" to userParam)
-                else if (media) mediaSearchParams + stub.optional else stub.optional) +
+                else if (media) mediaSearchParams + stub.optional
+                else if (stub.name == "phone.cancel") stub.optional + (CLOSE_APPS_PARAM to closeAppsParam) else stub.optional) +
                     (if (stub.name in screenActions) mapOf("screen" to screenParam) else emptyMap()),
                 stub.timeoutMs, stub.writes, implemented = true,
                 // Cancel ends the registration's pending work as its expected effect.
@@ -167,6 +209,29 @@ internal object GadgetPhoneActions {
                 outcome.also { r -> if (r is CommandResult.Err) runCatching { note(failureLine(stub.name, r, raw)) } }
             }
         }
+
+    /**
+     * Build 74: phone.close_app, made here with the same handler as the others. It is not in the generated mika catalog, so
+     * it enters the link's catalog among the extra commands (CommandCatalog.museManus), not as a replaced stub.
+     */
+    fun closeAppSpec(scope: () -> String?, note: (String) -> Unit = {}, call: suspend (String, JsonObject) -> JsonObject): CommandSpec =
+        CommandSpec(CLOSE_APP, closeAppDescription, closeAppRequired, closeAppOptional, CLOSE_APP_TIMEOUT_MS, writes = true,
+            implemented = true, replayScope = scope) { args ->
+            val raw = try {
+                runBlocking { call(CLOSE_APP_HOST, args) }
+            } catch (t: Throwable) {
+                if (t !is InterruptedException && t !is CancellationException) runCatching {
+                    note("phone: $CLOSE_APP executor_error stage=host kind=${RefusalWord.of("host_failed", t.javaClass.simpleName)} threw ${ExceptionLine.of(t)}")
+                }
+                throw t
+            }
+            result(CLOSE_APP, raw).also { r -> if (r is CommandResult.Err) runCatching { note(failureLine(CLOSE_APP, r, raw)) } }
+        }
+
+    /** Lock wait behind an action (up to the launch cap is refused as launch_in_flight), the close, and the player's stop. */
+    private const val CLOSE_APP_TIMEOUT_MS = 20_000L
+    /** phone.cancel's option (AndroidDirectPhoneHost.CLOSE_APPS_ARG). */
+    private const val CLOSE_APPS_PARAM = "close_apps"
 
     private fun deviceResult(name: String, raw: JsonObject): CommandResult {
         val status = (raw["status"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: "device_unavailable"
@@ -347,6 +412,12 @@ internal object GadgetPhoneActions {
         "app_closed_helper_lost" to "the Mika helper restarted and the app in your window closed with it; open the app again",
         "main_copy_reserved" to "the owner set this app to its copy for you; the owner's normal version is kept for the owner; open the copy (user from phone.list_apps)",
         "normal_version_chosen" to "the owner set this app to its normal version (user 0) for you; open it without user",
+        // Build 74 (phone.close_app and keys).
+        "app_not_in_agent_windows" to "that app (and user) is not open in any of your windows, so nothing was closed; see phone.status device.agentWindows",
+        "app_not_closed" to "its window was released but the app still has a task in one of your windows; read phone.status before saying it closed",
+        "close_failed" to "closing the app failed before an answer; read phone.status device.agentWindows to see whether it is still open",
+        "no_recents_in_agent_window" to "your window has no Recents screen (only the owner's main screen has one); to close an app use phone.close_app",
+        "invalid_arguments" to "an argument was not accepted; check the command's parameters and their allowed values (keys: the allowed KEYCODE_* names)",
     )
 
     private const val SESSION_PENDING = "phone_session_pending"

@@ -469,6 +469,11 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
     override fun clearAdbKeyCopy(): Boolean = false
     override fun lastStartNote(): String? = null
     override fun displayTrusted(displayId: Int): Int = 0
+    // Build 74: removing another app's task, reading who plays and stopping an app are the helper's (shell) rights. Without it
+    // phone.close_app releases the app's window, which destroys the app's screen with it (DESTROY_CONTENT_ON_REMOVAL).
+    override fun closeAppOnDisplay(displayId: Int, packageName: String, userId: Int): Bundle? = null
+    override fun appPlaying(packageName: String, userId: Int): Int = -1
+    override fun forceStopApp(packageName: String, userId: Int): Int = ShellService.FORCE_STOP_ERROR
 
     // The accessibility gestures were already tried by the caller; raw injection is the helper's.
     override fun injectTap(displayId: Int, x: Int, y: Int): Boolean = false
