@@ -170,6 +170,19 @@ interface IMikaShell {
     // 0 = no (made without the trusted flags because the shell lacks ADD_TRUSTED_DISPLAY), -1 = not the helper's screen.
     int displayTrusted(int displayId) = 64;
 
+    // Build 74 (phone.close_app): closes [packageName]'s tasks in [userId] (-1 = the app's own user) on the helper's or an
+    // adopted screen [displayId] only, like swiping them away in recents; tasks of it on any other screen (the owner's main
+    // screen included) are never touched. "closed" int = tasks removed, "failed" int = tasks that would not close,
+    // "elsewhere" int = tasks of the same copy on other screens (left alone), "mainTasks" int = of those, on the main
+    // screen. null when displayId is not one of the helper's screens.
+    Bundle closeAppOnDisplay(int displayId, String packageName, int userId) = 65;
+    // Build 74: whether [packageName] in [userId] (-1 = the app's own user) plays audio now: 1 yes, 0 no, -1 unknown.
+    int appPlaying(String packageName, int userId) = 66;
+    // Build 74: `am force-stop` of [packageName] in [userId] (-1 = the app's own user) only, never of the app itself, the
+    // helper's own package or a system app, and never while that copy has a task on the main screen.
+    // 0 = stopped, 1 = refused: it has a task on the main screen, 2 = refused: not an app the agent may stop, 3 = error.
+    int forceStopApp(String packageName, int userId) = 67;
+
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
 }

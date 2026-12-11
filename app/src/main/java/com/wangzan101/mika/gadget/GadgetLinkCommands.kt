@@ -78,6 +78,8 @@ object GadgetLinkCommands {
             // phone.macro: a tarefa inteira numa viagem. Cada passo passa pelas MESMAS portas dos comandos
             // avulsos (leitura passiva checada + ação com request_id próprio): nenhum portão a menos.
             extraCommands = listOf(
+                // Build 74: one app of the Muse's windows closed, the session and the other windows kept.
+                GadgetPhoneActions.closeAppSpec(lease::scope, note = { GadgetLink.log(it) }) { name, args -> host.callGadget(lease, name, args) },
                 PhoneMacro.spec(
                     device = { GadgetPhoneMacroDevice(note = { GadgetLink.log(it) }, read = { host.readForGadget(lease, false, false) }) { name, args -> host.callGadget(lease, name, args) } },
                     replayScope = lease::scope,

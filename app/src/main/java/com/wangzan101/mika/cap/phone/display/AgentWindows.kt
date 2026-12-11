@@ -168,6 +168,30 @@ class AgentWindows<T : Any>(
         if (changed) note()
     }
 
+    /** Build 74: the screen of the window holding [app] in [user] (null = the version opened without a user), if any. */
+    fun screenOf(app: String, user: Int?): T? = synchronized(lock) { windows.firstOrNull { it.app == app && it.user == user }?.slot?.current }
+
+    /** Build 74: [app] in [user] is held in one of the windows. */
+    fun holds(app: String, user: Int?): Boolean = synchronized(lock) { windows.any { it.app == app && it.user == user } }
+
+    /**
+     * Build 74 (phone.close_app): the window holding [app] in [user] leaves the set and its screen is released, which
+     * destroys whatever was left on it; every other window and its app stays. When it was the principal window, the most
+     * recently used one behind becomes the principal (a set left empty makes a new principal window on next use). An
+     * opening still unsettled is settled as not opened first, as [prepareOpen] does. False when no window holds it.
+     */
+    fun close(app: String, user: Int?): Boolean {
+        settleOpen(opened = false)
+        val gone = synchronized(lock) {
+            val i = windows.indexOfFirst { it.app == app && it.user == user }
+            if (i < 0) null else windows.removeAt(i)
+        } ?: return false
+        gone.slot.current?.let { screen -> runCatching { release(screen) } }
+        note()
+        activeOnly()
+        return true
+    }
+
     private fun note() {
         val labels = synchronized(lock) { windows.map(::label) }
         runCatching {

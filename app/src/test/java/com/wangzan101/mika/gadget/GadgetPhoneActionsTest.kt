@@ -7,6 +7,7 @@ import com.darlisonfarich.gadgetlink.commands.ParamType
 import com.wangzan101.mika.mcp.GadgetPhoneLease
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.junit.Assert.*
@@ -77,7 +78,7 @@ class GadgetPhoneActionsTest {
         assertEquals("helper_required", helperless.detail)
         val refused = GadgetPhoneActions.result("phone.touch_overlays", json("""{"ok":false,"error":"invalid_arguments"}""")) as CommandResult.Err
         assertEquals(ErrorCode.EXECUTOR_ERROR, refused.code)
-        assertEquals("invalid_arguments", refused.detail)
+        assertTrue(refused.detail!!, refused.detail!!.startsWith("invalid_arguments: ")) // build 74: explained
         val off = GadgetPhoneActions.result("phone.touch_overlays", json("""{"ok":false,"error":"write_disabled"}""")) as CommandResult.Err
         assertEquals(ErrorCode.LOCAL_GATE_DENIED, off.code)
     }
@@ -489,5 +490,58 @@ class GadgetPhoneActionsTest {
         assertFalse(line, line.contains("need="))
         assertFalse(line, line.contains("display_mode="))
         assertFalse(line, line.contains("cause="))
+    }
+
+    @Test fun closeAppIsAWriteThatClosesOneAppAndAnswersWhatIsLeft() {
+        // Build 74 (owner, 09/12): close only YT Music; the session and the other windows stay.
+        val calls = mutableListOf<Pair<String, JsonObject>>()
+        val spec = GadgetPhoneActions.closeAppSpec({ "active" }) { name, args ->
+            calls += name to args
+            json("""{"ok":true,"closed":true,"package":"app.morphe.android.apps.youtube.music","tasksClosed":1,"verified":true,
+                "media":"stopped","forceStopped":true,"active":true,"agentWindows":[{"package":"com.miui.calculator"}],
+                "mainScreenUnchanged":true,"title":"private"}""")
+        }
+        val catalog = CommandCatalog.museManus(emptyList(), controlCommands = GadgetPhoneActions.specs({ "active" }) { _, _ -> json("{}") },
+            extraCommands = listOf(spec))
+        val close = catalog.find("phone.close_app")!!
+        assertTrue(close.writes)
+        assertEquals(setOf("package", "request_id"), close.required.keys)
+        assertEquals(setOf("user", "force_stop"), close.optional.keys)
+        assertEquals(ParamType.INTEGER, close.optional["user"]!!.type)
+        assertEquals(ParamType.BOOLEAN, close.optional["force_stop"]!!.type)
+        val args = json("""{"package":"app.morphe.android.apps.youtube.music","request_id":"close-ytm-1"}""")
+        val ok = (close.handler.run(args) as CommandResult.Ok).payload.jsonObject
+        assertEquals(listOf("phone_close_app" to args), calls)
+        assertEquals("stopped", ok["media"]!!.jsonPrimitive.content)
+        assertFalse("title" in ok) // only the fixed fields leave
+        assertTrue(CommandCatalog.registerBytes(catalog, "device", "POCO", "test") < 256 * 1024)
+    }
+
+    @Test fun closeAppRefusalsCarryTheReasonAndTheNextStep() {
+        fun err(raw: String) = GadgetPhoneActions.result("phone.close_app", json(raw)) as CommandResult.Err
+        val absent = err("""{"ok":false,"error":"app_not_in_agent_windows","executed":false}""")
+        assertEquals(ErrorCode.EXECUTOR_ERROR, absent.code)
+        assertTrue(absent.detail!!, absent.detail!!.startsWith("app_not_in_agent_windows: ") && "phone.status" in absent.detail!!)
+        val left = err("""{"ok":false,"error":"app_not_closed"}""")
+        assertTrue(left.detail!!, left.detail!!.startsWith("app_not_closed: "))
+        assertEquals(ErrorCode.UNAVAILABLE, err("""{"ok":false,"error":"session_not_found","executed":false}""").code)
+        assertEquals("reconcile_request_id", err("""{"ok":false,"error":"delivery_unknown","executed":false}""").detail)
+    }
+
+    @Test fun recentsOnTheAgentsWindowIsRefusedPointingAtCloseApp() {
+        val e = GadgetPhoneActions.result("phone.press_key", json("""{"ok":false,"error":"no_recents_in_agent_window","executed":false}""")) as CommandResult.Err
+        assertEquals(ErrorCode.EXECUTOR_ERROR, e.code)
+        assertTrue(e.detail!!, "phone.close_app" in e.detail!!)
+    }
+
+    @Test fun cancelSaysTheAppsItLeftPlayingAndCanCloseThem() {
+        val catalog = CommandCatalog.museManus(emptyList(), controlCommands = GadgetPhoneActions.specs({ "active" }) { _, _ ->
+            json("""{"ok":true,"closed":true,"cancelledIntents":0,"stillPlaying":[{"package":"app.morphe.android.apps.youtube.music"}]}""")
+        })
+        val cancel = catalog.find("phone.cancel")!!
+        assertEquals(setOf("close_apps"), cancel.optional.keys)
+        assertTrue("phone.close_app" in cancel.description && "stillPlaying" in cancel.description)
+        val ok = (cancel.handler.run(JsonObject(emptyMap())) as CommandResult.Ok).payload.jsonObject
+        assertEquals(1, ok["stillPlaying"]!!.jsonArray.size)
     }
 }

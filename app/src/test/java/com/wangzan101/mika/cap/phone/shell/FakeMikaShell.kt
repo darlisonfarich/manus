@@ -143,6 +143,9 @@ class FakeMikaShell(private val nowMs: () -> Long) : IMikaShell, AppShell {
     override fun loadAdbKeyCopy(): ByteArray? = unused()
     override fun lastStartNote(): String? = null
     override fun displayTrusted(displayId: Int): Int = -1
+    override fun closeAppOnDisplay(displayId: Int, packageName: String, userId: Int): android.os.Bundle? = null
+    override fun appPlaying(packageName: String, userId: Int): Int = -1
+    override fun forceStopApp(packageName: String, userId: Int): Int = 3
     override fun clearAdbKeyCopy(): Boolean = unused()
     override fun setClipText(text: String): Int = unused()
     override fun restoreClip(): Boolean = unused()

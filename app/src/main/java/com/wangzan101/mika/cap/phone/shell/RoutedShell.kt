@@ -358,6 +358,11 @@ class RoutedShell(
     override fun clearAdbKeyCopy(): Boolean = viaHelper("clearAdbKeyCopy") { it.clearAdbKeyCopy() }
     override fun lastStartNote(): String? = helper()?.let { h -> runCatching { h.lastStartNote() }.getOrNull() }
     override fun displayTrusted(displayId: Int): Int = helper()?.let { h -> runCatching { h.displayTrusted(displayId) }.getOrNull() } ?: -1
+    override fun closeAppOnDisplay(displayId: Int, packageName: String, userId: Int): Bundle? =
+        runCatching { on(displayId).closeAppOnDisplay(displayId, packageName, userId) }.getOrNull()
+    override fun appPlaying(packageName: String, userId: Int): Int = helper()?.let { h -> runCatching { h.appPlaying(packageName, userId) }.getOrNull() } ?: -1
+    override fun forceStopApp(packageName: String, userId: Int): Int =
+        helper()?.let { h -> runCatching { h.forceStopApp(packageName, userId) }.getOrNull() } ?: ShellService.FORCE_STOP_ERROR
     override fun setClipText(text: String): Int = viaHelper("setClipText") { it.setClipText(text) }
     override fun restoreClip(): Boolean = viaHelper("restoreClip") { it.restoreClip() }
     override fun savedClipText(): String? = viaHelper("savedClipText") { it.savedClipText() }

@@ -52,6 +52,15 @@ class ResourceScheduler(
 
     @Synchronized fun appHolder(packageName: String): String? = apps[packageName]
 
+    /** Build 74 (phone.close_app): [owner] lets go of one app (package, or "package@user" for another copy) it closed. */
+    @Synchronized fun releaseApp(packageName: String, owner: String) {
+        if (apps[packageName] == owner) {
+            apps.remove(packageName)
+            released.value++
+            ger.intentions.notifyChanged()
+        }
+    }
+
     /**
      * [owner] 等 [packageName] 被放开,最多 [timeoutMs]。[free] 是调用方的完整判断(登记之外还看别的屏上有没有它),
      * 每 [pollMs] 看一次,有任务放开 App 时马上再看。只等不占:等到了调用方自己再去占、去开。
