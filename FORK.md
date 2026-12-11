@@ -1,4 +1,4 @@
-# Muse Manus — registro de fork modificado
+# Manus — registro de fork modificado
 
 Este repositório é um **fork modificado** do projeto [Mika](https://github.com/wangzan101/Mika)
 (de wangzan101), distribuído sob a **Apache License 2.0**. Os arquivos `LICENSE` e `NOTICE`
@@ -10,10 +10,31 @@ os arquivos alterados em relação ao projeto original estão listados abaixo.
 
 ## Nova identidade
 
-- **Nome do app:** Muse Manus (variante de desenvolvimento: Muse Manus Dev)
+- **Nome do app:** Manus (variante de desenvolvimento: Manus Dev). Até a build 68 o nome era
+  "Muse Manus"; Muse agora é só o nome do agente com que o app conversa.
 - **applicationId Android:** `com.darlisonfarich.musemanus` (original: `com.wangzan101.mika`).
 - **namespace Android e pacotes Kotlin:** preservados como `com.wangzan101.mika` para manter
   as referências existentes a `R` e `BuildConfig`, sem renomear classes do Mika.
+
+## Nome "Manus" (branch `feat/build-68-nome-manus`)
+
+O projeto passa a se chamar **Manus**; **Muse** fica só como o agente (a conta, a VM, o app
+Muse, "oi Muse"). Mudou só texto visível:
+
+- `app_name` "Manus" e `devInstall` "Manus Dev" (ícone, recentes, acessibilidade, apps duplos).
+- Textos fixos no código: aviso de "Dispositivos próximos", notificação da ativação por voz,
+  cabeçalho do "Copiar registro do link", nome de rede do pareamento e o nome do aparelho que
+  o link manda ao Muse (`MODELO (Manus)`, que o Muse passa a mostrar na próxima conexão).
+- Documentação que dizia "Muse Manus".
+
+Ficou de propósito, porque mudar quebraria instalação, pareamento ou dados guardados:
+`applicationId` `com.darlisonfarich.musemanus`, `namespace` e pacotes `com.wangzan101.mika`,
+as ações de intent `com.darlisonfarich.musemanus.*`, a pasta do ajudante
+`/data/local/tmp/muse-manus` (cópia de resgate do link), a chave da Block Store
+`muse_manus_gadget_link_v1`, o user-agent `muse-manus-gadgetlink/1`, os secrets
+`MUSE_MANUS_*` e a propriedade `museManusVersionCode` da CI, os nomes dos artefatos
+`muse-manus-*` e as URLs do repositório (mudam só se o repositório for renomeado).
+Os textos "Mika" da interface, o README e os guias vindos do upstream também ficaram.
 
 ## Modificações da branch `feat/muse-manus-identity`
 
@@ -43,7 +64,7 @@ descritas na seção de assinatura abaixo.
 
 ## Observação de instalação
 
-Como o `applicationId` mudou, o Muse Manus é um **app novo** para o Android: ele não
+Como o `applicationId` mudou, o Manus é um **app novo** para o Android: ele não
 atualiza nem herda os dados de uma instalação do Mika original — os dois podem coexistir
 instalados no mesmo aparelho.
 
@@ -149,7 +170,7 @@ do PR anterior permanecem em aberto. Os portões NÃO adotam lista de Apps proib
 
 ## Remoção 1 — envio OTLP de traces (PR independente)
 
-O Muse Manus mantém a gravação, visualização e exportação **local** de traces,
+O Manus mantém a gravação, visualização e exportação **local** de traces,
 mas não oferece mais upload de traces para servidores OTLP/HTTP.
 
 - Removidos `app/record/OtlpSender.kt` (cliente de rede e tipos de resposta)
@@ -348,9 +369,9 @@ Testes JVM: `DirectPhoneScreenPolicyTest` verifica classificação de todas as f
 
 ## PR #15 — correção E2E: `app_in_use_by_user` precisa aguardar na fila
 
-**Causa comprovada no código:** `ShellService.displayOfPackage(pkg)` retorna apenas displays virtuais pertencentes ao Muse Manus; nunca retorna o display físico 0. O `AndroidDirectPhoneHost.launchBlocker` original supunha que `-1` significava app livre e, como consequência, gravava `PENDING` antes de `ShellService.startApp` rejeitar corretamente o Spotify visível na tela principal com `START_IN_USE_ON_MAIN`. Nessa altura, a mesma `request_id` não poderia voltar à fila sem violar idempotência.
+**Causa comprovada no código:** `ShellService.displayOfPackage(pkg)` retorna apenas displays virtuais pertencentes ao Manus; nunca retorna o display físico 0. O `AndroidDirectPhoneHost.launchBlocker` original supunha que `-1` significava app livre e, como consequência, gravava `PENDING` antes de `ShellService.startApp` rejeitar corretamente o Spotify visível na tela principal com `START_IN_USE_ON_MAIN`. Nessa altura, a mesma `request_id` não poderia voltar à fila sem violar idempotência.
 
-**Correção:** sem alterar AIDL, permissões, credenciais ou protocolo MCP, a pré-checagem do host agora usa **`IMikaShell.visibleOnMainScreen(packageName, userId)`** já existente, que usa o mesmo predicado `inUseOnMainScreen` de `startApp/restartApp`. O usuário Android corresponde ao UID do processo do Muse Manus (UID / 100.000). `true` → `GerIntentAttempt.Blocked("app_in_use_by_user")`; falha Binder / estado desconhecido → `Blocked("app_presence_unknown")` (fail closed); reserva de outro executor ou outro display virtual → `Blocked("app_busy")`; app livre → pode prosseguir. A verificação é feita antes da admissão da ação e **repetida imediatamente antes do `markOnce(PENDING)`**, inclusive dentro de `phone_run`. Nenhum aplicativo é fechado, movido ou tomado do usuário durante a espera.
+**Correção:** sem alterar AIDL, permissões, credenciais ou protocolo MCP, a pré-checagem do host agora usa **`IMikaShell.visibleOnMainScreen(packageName, userId)`** já existente, que usa o mesmo predicado `inUseOnMainScreen` de `startApp/restartApp`. O usuário Android corresponde ao UID do processo do Manus (UID / 100.000). `true` → `GerIntentAttempt.Blocked("app_in_use_by_user")`; falha Binder / estado desconhecido → `Blocked("app_presence_unknown")` (fail closed); reserva de outro executor ou outro display virtual → `Blocked("app_busy")`; app livre → pode prosseguir. A verificação é feita antes da admissão da ação e **repetida imediatamente antes do `markOnce(PENDING)`**, inclusive dentro de `phone_run`. Nenhum aplicativo é fechado, movido ou tomado do usuário durante a espera.
 
 A fila continua limitada a 120 segundos por padrão (configurável), é cancelável, FIFO por proprietário e reaplica todos os gates existentes. Uma corrida residual entre a checagem e o lançamento real ainda pode acontecer porque o usuário pode abrir o app a qualquer instante; **após PENDING, a tentativa não é repetida automaticamente**, por segurança. A checagem correta elimina o falso negativo sistemático anterior, sem afirmar atomicidade impossível entre uma leitura e o Android launching.
 

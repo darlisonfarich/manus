@@ -330,7 +330,7 @@ object GadgetLink {
             "wireless debugging after launch" to (manager.wirelessAutoOn.lastOff.value?.name ?: "none"),
         ) + phone.hub.lifecycleLines { stamp.format(Date(it)) } + backgroundLines(context)
         return logText(
-            "Muse Manus ${com.wangzan101.mika.BuildConfig.VERSION_NAME} (${com.wangzan101.mika.BuildConfig.VERSION_CODE}, " +
+            "Manus ${com.wangzan101.mika.BuildConfig.VERSION_NAME} (${com.wangzan101.mika.BuildConfig.VERSION_CODE}, " +
                 "${com.wangzan101.mika.BuildConfig.GIT_HASH})",
             helper + diagnosticsLines(context),
         )
@@ -368,7 +368,7 @@ class AndroidSetupNetwork(private val context: Context) : SetupNetwork {
      * Wi-Fi do provision_v2 de qualquer jeito, então mostra um nome fixo.
      */
     override fun currentConnectionEntry(): JsonObject = buildJsonObject {
-        put("ssid", "Rede atual (Muse Manus)")
+        put("ssid", "Rede atual (Manus)")
         put("rssi", -40)
         put("secure", true)
     }

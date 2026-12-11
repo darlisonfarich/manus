@@ -314,7 +314,7 @@
 - **思考强度**:只有自定义 OpenAI 兼容模型明确报告可用档位时才提供选项；`OpenAiCompatModel` 使用 `reasoning_effort`。不猜测未知档位；用途配置与历史记录仍在 `ProviderStore` 中保存。
 
 - **记忆**(`core/memory/`):三类 `MemoryKind`——事实、偏好、做法。事实和偏好记下即用、可撤销,做法要用户批准。只从用户自己说的话里记(`UserUtterances`,带着屏幕、浏览器页的页面说明、引的 Mika 的回答、附件时只收用户打的字,引的他自己说过的话也收,`UserWords.said`),不从屏幕和网页内容里记;密码、验证码、卡号、证件号等由 `SensitiveFilter` 挡掉。工具 `memory_save`、`memory_search`、`memory_edit`;保存的引文只认本次用户原话,唯一例外是上一轮用户明确确认了紧挨着的再上一轮助手建议或提问,且本轮要求保存时已讨论的内容;更新和删除不放宽到上一轮,必须用本轮明确请求和 `memory_search` 最近一次结果里的稳定编号;多候选时本轮引文还须包含该精确编号,未搜索、编号不在候选、编号重复或目标不清时不改,变更进现有结果卡并可撤销。任务结束后 `MemoryExtractor` 在后台从用户原话里提取(读过网页的运行不提取;还要求这次运行由对话界面发起、交出了回答,`RunLearning`)。开局注入记忆(`MemoryContext`):记忆总量在 `FULL_MAX_TOKENS` 以内就一条不落全给(置顶在前,其余按更新时间倒序),超了才退回只带置顶与检索到的相关条目(`MemoryIndex` 的 BM25),全量时做法也全给,检索时做法按相关度最多带 `MAX_PROCEDURES` 条;产品路径(`AgentLoop`)用自动模式,`Mode.Relevant` 保留老行为。另有单独的用户画像(`ProfileStore`,工具 `profile_edit`,改动从下一个任务起生效)。记忆和画像用安卓密钥库里的密钥加密存储(`app/memory/EncryptedMemoryFile.kt`)。开关「使用记忆」「自动记住我说过的事」默认开。
-- **模型**:Muse Manus 只保留自定义 OpenAI 兼容 (Chat Completions) 协议。主模型、看图模型、轻量模型仍由 `ModelRole` 与 `RoleChoices` 管理。Anthropic / Gemini / Responses 适配器和账号 OAuth 流程已经移除。
+- **模型**:Manus 只保留自定义 OpenAI 兼容 (Chat Completions) 协议。主模型、看图模型、轻量模型仍由 `ModelRole` 与 `RoleChoices` 管理。Anthropic / Gemini / Responses 适配器和账号 OAuth 流程已经移除。
 - **服务商预设**(`app/settings/ProviderPresets.kt`):仅保留「自定义」；用户明确指定 Base URL、模型 ID、可选 API Key，不自动向任何预设提供商发送请求。
 - **模型目录**:`ModelCatalog` 仅通过用户选定的 OpenAI 兼容服务查询 `GET /models`，保留能力字段供模型选择和连接测试使用。
 - **协议限制**:其他协议的模型列表元数据可用于诊断，但 `ProviderStore.adapterFor` 和 `buildModel` 固定使用自定义 Chat Completions 协议及用户设定地址，不信任列表返回的重定向 URL。
@@ -347,7 +347,7 @@
 **详细 Trace** 默认关闭。调试版和性能测试版可在「设置 → 开发者选项 → 运行记录」开启，从下一次任务起采集，关闭即停录。四种模型接口的每次主循环请求（含重发）和顶层工具调用各记一个 span。在「查看过程 → 详细 Trace」可对照同一模型相邻请求中首个变化的块，缓存用量未上报与命中为零分开显示。
 
 - 「保存本次 Trace」默认导出只含诊断元数据的 OTLP Protobuf 文件（`.pb`）。勾选「附带脱敏正文」才保存 ZIP，内含同一份 `trace.pb` 和按 span ID 命名的脱敏正文。
-- Muse Manus 已移除 OTLP/HTTP 网络发送入口，以及接收地址和鉴权头设置。详细 Trace 仍在本机记录、查看；用户可手动保存成 `.pb` 或 ZIP。本功能不再向外部接收端发送请求。
+- Manus 已移除 OTLP/HTTP 网络发送入口，以及接收地址和鉴权头设置。详细 Trace 仍在本机记录、查看；用户可手动保存成 `.pb` 或 ZIP。本功能不再向外部接收端发送请求。
 - 遇到「部分记录」，先看根 span 的 `mika.trace.partial_reasons`。要定位截断的块，查看模型 span 上 `mika.trace.truncated` 事件的 `mika.block.path` 和 `mika.truncation.reason`。单次运行的正文预算为 8 MiB，最多记录 1,024 个子 span。
 
 应用私有归档的总容量默认 100 MiB，可在开发者选项中调整。空间不足时先清理最旧的已结束归档，正在录制或导出的归档会保留。

@@ -97,7 +97,7 @@ class CommandCatalogTest {
     @Test
     fun theRegisterFitsTheBudgetWithAndWithoutStubs() {
         val node = "homelink-000000"
-        val name = "23078PND5G (Muse Manus)"
+        val name = "23078PND5G (Manus)"
         val full = CommandCatalog.registerBytes(CommandCatalog.museManus(includeStubs = true), node, name, "0.0.0-measure")
         val implemented = CommandCatalog.registerBytes(CommandCatalog.museManus(), node, name, "0.0.0-measure")
         val commandsFull = LinkWire.encodeMessage(CommandCatalog.museManus(includeStubs = true).commandsV2()).size - 4

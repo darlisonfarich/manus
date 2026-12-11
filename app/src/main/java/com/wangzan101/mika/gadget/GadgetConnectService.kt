@@ -269,7 +269,7 @@ class GadgetConnectService : Service() {
             override fun wallSeconds(): Long = System.currentTimeMillis() / 1000
         }
         val commands = GadgetLinkCommands.dispatcher(this, CommandCatalog(emptyList())).also { dispatcher = it }
-        val displayName = "${Build.MODEL} (Muse Manus)"
+        val displayName = "${Build.MODEL} (Manus)"
         val client = OkHttpClient()
         val launcher = object : SessionLauncher {
             override fun launch(vm: Vm, pairing: PairingRecord, events: SessionLauncher.Events): SessionLauncher.Handle {
