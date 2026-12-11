@@ -10,7 +10,7 @@ class ApkIntegrityTest {
     @get:Rule val temp = TemporaryFolder()
 
     @Test fun acceptsOfficialApk() {
-        ApkIntegrity.requireOfficialUrl("https://github.com/darlisonfarich/muse-manus/releases/download/v0.2.0/MuseManus.apk")
+        ApkIntegrity.requireOfficialUrl("https://github.com/darlisonfarich/manus/releases/download/v0.2.0/MuseManus.apk")
     }
 
     @Test fun rejectsUntrustedDownloads() {

@@ -70,7 +70,7 @@
 
 ## Onde nasce
 
-Módulo autocontido no muse-manus (Apache-2.0, compatível com o fork Mika e com o
+Módulo autocontido no Manus (Apache-2.0, compatível com o fork Mika e com o
 SDK), `:gadgetlink` (pacote `com.darlisonfarich.gadgetlink`; criado em 2026-11-10 com o pairing v5), sem
 dependências específicas do Mika para poder ser extraído depois. Este spike começa
 a sonda dentro do módulo `app` (compila já) e só vira módulo próprio quando o

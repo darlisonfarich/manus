@@ -33,8 +33,16 @@ as ações de intent `com.darlisonfarich.musemanus.*`, a pasta do ajudante
 `/data/local/tmp/muse-manus` (cópia de resgate do link), a chave da Block Store
 `muse_manus_gadget_link_v1`, o user-agent `muse-manus-gadgetlink/1`, os secrets
 `MUSE_MANUS_*` e a propriedade `museManusVersionCode` da CI, os nomes dos artefatos
-`muse-manus-*` e as URLs do repositório (mudam só se o repositório for renomeado).
+`muse-manus-*`.
 Os textos "Mika" da interface, o README e os guias vindos do upstream também ficaram.
+
+## Repositório `darlisonfarich/manus` (branch `feat/build-68-repo-manus`)
+
+O repositório passou de `muse-manus` para `manus`. A checagem de atualização
+(`MikaLinks.RELEASES` e `LATEST_RELEASE_API`), o fixture de `ApkIntegrityTest` e o
+`$Repo` do `gadgetlink/tools/reteste-ble.bat` apontam para o nome novo. Uma build
+anterior a esta só aceita APK do caminho `muse-manus/releases/download/`, então a
+primeira build com o nome novo é instalada à mão uma vez.
 
 ## Modificações da branch `feat/muse-manus-identity`
 
