@@ -3,7 +3,9 @@ package com.wangzan101.mika.core.shell
 import com.wangzan101.mika.core.adb.AdbConnectionException
 import com.wangzan101.mika.core.adb.AdbKeyUnreadableException
 import com.wangzan101.mika.core.adb.AdbPairingException
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -38,8 +40,10 @@ class BuiltinShellEngineTest {
         override fun wifiConnected() = wifi
         /** 配对窗口没开([pairingPort] 为 null)时找满时限才说没找到。 */
         override suspend fun findPairingPort(timeoutMs: Long) = pairingPort ?: run { delay(timeoutMs); null }
+        var pairHook: (() -> Unit)? = null
         override fun pair(port: Int, code: String) {
             calls += "pair $port $code"
+            pairHook?.invoke()
             pairError?.let { throw AdbPairingException(it, "x") }
         }
         override suspend fun launchHelper() {
@@ -101,15 +105,15 @@ class BuiltinShellEngineTest {
 
     private val platform = FakePlatform()
 
+    private var bank = false
     private fun TestScope.engine(
         backoff: Backoff = Backoff(baseMs = 1_000, maxMs = 8_000, maxAttempts = 3),
         autoOn: WirelessDebuggingAutoOn? = null,
     ) =
         BuiltinShellEngine(
-            // 不用 backgroundScope:advanceUntilIdle 不等后台任务,看门狗的重试会被跳过
             platform, helper, CoroutineScope(SupervisorJob() + StandardTestDispatcher(testScheduler)),
             StandardTestDispatcher(testScheduler), backoff,
-            graceMs = 3_000, handoffTimeoutMs = 10_000, autoOn = autoOn,
+            graceMs = 3_000, handoffTimeoutMs = 10_000, autoOn = autoOn, bankMode = { bank },
         )
 
     /** 替用户打开无线调试:写的是假平台的开关;[revert] 为 true 时像不允许的 Wi-Fi 那样,写完马上被系统拨回。 */
@@ -436,7 +440,7 @@ class BuiltinShellEngineTest {
     }
 
     @Test
-    fun afterTheBackoffAPairedMikaOnWifiKeepsRetryingSlowly() = runTest {
+    fun afterTheBackoffAutomaticRetriesStop() = runTest {
         platform.pairedFlag = true
         platform.launchResults += List(10) { AdbConnectionException.Reason.CONNECT_FAILED }
         val e = engine()
@@ -445,20 +449,14 @@ class BuiltinShellEngineTest {
         advanceTimeBy(6_001)
         assertEquals(3, launches())
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
-        // Backoff used up: one try a minute, without limit (adbd can take long to settle after a reboot)
-        advanceTimeBy(59_998)
+        // Backoff used up: automatic attempts stop in Failed (manual port remains usable).
+        advanceTimeBy(10 * 60_000L)
         assertEquals(3, launches())
-        advanceTimeBy(2)
-        assertEquals(4, launches())
-        advanceTimeBy(6 * 60_000L)
-        assertEquals(10, launches())
-        advanceUntilIdle()
-        assertEquals(11, launches())
-        assertEquals(BuiltinShellStatus.Running, e.status.value)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
     }
 
     @Test
-    fun theUserCanRetryDuringTheSlowRetries() = runTest {
+    fun theUserCanRetryAfterAutomaticRetriesStop() = runTest {
         platform.pairedFlag = true
         platform.launchResults += List(3) { AdbConnectionException.Reason.CONNECT_FAILED }
         val e = engine()
@@ -471,23 +469,61 @@ class BuiltinShellEngineTest {
     }
 
     @Test
-    fun aNeedDoesNotWaitForTheSlowRetry() = runTest {
+    fun cancelAutoConnectStopsRetriesUntilExplicitRetry() = runTest {
+        platform.pairedFlag = true
+        platform.launchResults += List(3) { AdbConnectionException.Reason.CONNECT_FAILED }
+        val e = engine()
+        e.start()
+        advanceTimeBy(3_001)
+        assertEquals(1, launches())
+        e.cancelAutoConnect()
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
+        advanceTimeBy(10 * 60_000L)
+        e.need()
+        e.wifiAvailable()
+        runCurrent()
+        assertEquals(1, launches())
+        e.retry()
+        assertEquals(2, launches())
+    }
+
+    @Test
+    fun bankModeStopsHelperAndBlocksRetryUntilExit() = runTest {
+        platform.pairedFlag = true
+        val e = engine()
+        e.start()
+        advanceUntilIdle()
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+        bank = true
+        helper.value = null
+        e.pauseForBank()
+        assertTrue("stop" in platform.calls)
+        e.retry()
+        e.need()
+        advanceTimeBy(10 * 60_000L)
+        assertEquals(1, launches())
+        bank = false
+        e.retry()
+        assertEquals(2, launches())
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun needDoesNotRestartAfterAutomaticRetriesStop() = runTest {
         platform.pairedFlag = true
         platform.launchResults += List(4) { AdbConnectionException.Reason.CONNECT_FAILED }
         val e = engine()
         e.start()
         advanceTimeBy(6_001)
         assertEquals(3, launches())
-        // A command needs the helper: tried now (as when the watchdog had stopped), not a minute later
+        // Warm/need must not resurrect the loop; only explicit retry does.
         e.need()
         runCurrent()
+        advanceTimeBy(10 * 60_000L)
+        assertEquals(3, launches())
+        e.retry()
         assertEquals(4, launches())
-        // Failed again: still slow (the backoff does not start over on a need)
-        advanceTimeBy(59_000)
-        assertEquals(4, launches())
-        advanceTimeBy(1_001)
-        assertEquals(5, launches())
-        assertEquals(BuiltinShellStatus.Running, e.status.value)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
     }
 
     @Test
@@ -1237,7 +1273,7 @@ class BuiltinShellEngineTest {
     }
 
     @Test
-    fun theSwitchStaysOnThroughSlowRetries() = runTest {
+    fun theSwitchStaysOnWhenAutomaticRetriesStop() = runTest {
         platform.pairedFlag = true
         platform.wireless = false
         platform.launchResults += List(4) { AdbConnectionException.Reason.CONNECT_FAILED }
@@ -1251,7 +1287,135 @@ class BuiltinShellEngineTest {
         assertEquals(true, platform.wireless)
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
         advanceTimeBy(60_000)
-        assertEquals(4, launches())
+        assertEquals(3, launches())
         assertEquals(1, switchWrites)
+    }
+
+    @Test
+    fun terminalNonRetryableFailureIsNotRelaunchedByNeedOrWarm() = runTest {
+        platform.pairedFlag = true
+        platform.launchResults += AdbConnectionException.Reason.UNAUTHORIZED
+        val e = engine()
+        e.retry()
+        advanceUntilIdle()
+        assertEquals(1, launches())
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.AuthorizationRevoked, BuiltinShellFix.RePair), e.status.value)
+        // GadgetConnectService warm cadence (>=30 s) + need() for 10 minutes: no relaunch.
+        repeat(20) {
+            advanceTimeBy(30_000)
+            e.need()
+            e.warm(null)
+            runCurrent()
+        }
+        assertEquals(1, launches())
+        // Explicit retry still works.
+        e.retry()
+        assertEquals(2, launches())
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun terminalKeyUnreadableAndNotLocalAreNotRelaunchedByNeedOrWarm() = runTest {
+        platform.pairedFlag = true
+        platform.keyUnreadable = true
+        val e = engine()
+        e.retry()
+        advanceUntilIdle()
+        assertEquals(1, launches())
+        repeat(20) {
+            advanceTimeBy(30_000)
+            e.need()
+            e.warm(null)
+            runCurrent()
+        }
+        assertEquals(1, launches())
+        // Re-pairing still works (key readable again after pairing).
+        platform.keyUnreadable = false
+        e.startPairing("123456", 37000)
+        assertEquals(true, platform.pairedFlag)
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun retryOnceTerminalFailureDoesNotRearmAutomaticLoop() = runTest {
+        platform.pairedFlag = true
+        platform.launchResults += AdbConnectionException.Reason.NOT_LOCAL
+        val e = engine()
+        e.retryOnce()
+        advanceUntilIdle()
+        assertEquals(1, launches())
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.NotLocal), e.status.value)
+        repeat(20) {
+            advanceTimeBy(30_000)
+            e.need()
+            e.warm(null)
+            runCurrent()
+        }
+        assertEquals(1, launches())
+        e.retry()
+        assertEquals(2, launches())
+        assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun autoRetryPendingDuringBackoffAndCancelKeepsFailure() = runTest {
+        platform.pairedFlag = true
+        platform.launchResults += List(3) { AdbConnectionException.Reason.CONNECT_FAILED }
+        val e = engine()
+        e.start()
+        advanceTimeBy(3_001)
+        assertEquals(1, launches())
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
+        // Backoff wait: a retry is pending and cancellable from the Failed phase.
+        assertEquals(true, e.autoRetryPending.value)
+        e.cancelAutoConnect()
+        assertEquals(false, e.autoRetryPending.value)
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
+        advanceTimeBy(10 * 60_000L)
+        assertEquals(1, launches())
+    }
+
+    @Test
+    fun launchInFlightWhileWaitingForHandoff() = runTest {
+        platform.pairedFlag = true
+        platform.deliverOnLaunch = false
+        val e = engine()
+        val job = async { e.retry() }
+        runCurrent()
+        assertEquals(1, launches())
+        assertEquals(true, e.launchInFlight)
+        advanceTimeBy(10_001)
+        job.await()
+        assertEquals(false, e.launchInFlight)
+    }
+
+    @Test
+    fun pairingCompletingDuringBankDoesNotRecordPairing() = runTest {
+        val e = engine()
+        platform.pairHook = { bank = true }
+        e.startPairing("123456", 37000)
+        advanceUntilIdle()
+        assertEquals(false, platform.pairedFlag)
+        assertEquals(0, launches())
+    }
+
+    @Test
+    fun pauseForBankCancelsPairingInFlight() = runTest {
+        val e = engine()
+        platform.pairHook = {
+            bank = true
+            e.pauseForBank()
+        }
+        var cancelled = false
+        val job = async { e.startPairing("123456", 37000) }
+        try {
+            job.await()
+        } catch (ex: CancellationException) {
+            cancelled = true
+        }
+        advanceUntilIdle()
+        assertEquals(true, cancelled)
+        assertEquals(false, platform.pairedFlag)
+        assertEquals(0, launches())
     }
 }

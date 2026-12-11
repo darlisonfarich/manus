@@ -25,6 +25,7 @@ import com.wangzan101.mika.core.adb.AdbTls
 import com.wangzan101.mika.core.adb.LocalPortScan
 import com.wangzan101.mika.core.adb.NioPortScanner
 import com.wangzan101.mika.core.adb.PortCache
+import com.wangzan101.mika.core.shell.BankWriteGate
 import com.wangzan101.mika.core.shell.BootRestore
 import com.wangzan101.mika.core.shell.BuiltinShellEngine
 import com.wangzan101.mika.core.shell.BuiltinShellPlatform
@@ -36,7 +37,11 @@ import com.wangzan101.mika.core.shell.WirelessDebuggingAutoOn
 import com.wangzan101.mika.core.shell.ShellCommandRunner
 import com.wangzan101.mika.core.shell.SuAnswer
 import com.wangzan101.mika.core.shell.SuProbe
+import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
 import com.wangzan101.mika.cap.phone.shell.HelperHub
+import com.wangzan101.mika.core.shell.AccessibilityList
+import com.wangzan101.mika.core.shell.BuiltinShellStatus
+import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.cap.phone.shell.adb.AndroidAdb
 import com.wangzan101.mika.cap.phone.shell.adb.NsdAdbServiceFinder
 import kotlinx.coroutines.CoroutineScope
@@ -47,6 +52,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -72,6 +78,9 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
     val scanningPorts: StateFlow<Boolean> = _scanningPorts.asStateFlow()
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** Shared by bank entry and every final accessibility re-add write (see BankWriteGate). */
+    val bankGate = BankWriteGate { FeatureFlags.get(app).bankMode() }
 
     /** 已 root 的手机上「用 root 启动手机助手」「允许 Mika 执行 root 命令」两个开关;变了就让看门狗按新的情况再试。 */
     val root = RootControl(app, scope) { engine.rootChanged() }
@@ -114,7 +123,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
     val wirelessAutoOn: WirelessDebuggingAutoOn by lazy {
         WirelessDebuggingAutoOn(
             wants = {
-                BootRestore.autoOnWanted(
+                !FeatureFlags.get(app).bankMode() && BootRestore.autoOnWanted(
                     consent().wants(RecoveryCapability.AutoWirelessDebugging), bootRestoreUntil, SystemClock.elapsedRealtime(),
                 )
             },
@@ -128,6 +137,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
     val engine: BuiltinShellEngine by lazy {
         BuiltinShellEngine(
             platform, hub.shell, scope, Dispatchers.IO, autoOn = wirelessAutoOn,
+            bankMode = { FeatureFlags.get(app).bankMode() },
         )
     }
 
@@ -136,6 +146,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
      * 不在才每条命令单独连一次已配对的 adbd,跑完就断。
      */
     val commandRunner = ShellCommandRunner { command ->
+        if (FeatureFlags.get(app).bankMode()) throw IllegalStateException("bank_mode_active")
         withContext(Dispatchers.IO) {
             hub.shell.value?.let { it.runCommand(command)?.getString("output").orEmpty() }
                 ?: platform.connect().use { it.exec(command).readText() }
@@ -166,8 +177,88 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
 
     /** 用户在引导页填了无线调试的端口:下一次连接带上它(只用这一次,连上了就记作缓存),然后重试。 */
     suspend fun connectWithPort(port: Int) {
+        if (FeatureFlags.get(app).bankMode()) return
+        engine.cancelAutoConnect()
         platform.manualPort.set(port)
-        engine.retry()
+        engine.retryOnce()
+    }
+
+    data class BankModeState(
+        val active: Boolean,
+        val accessibilityOn: Boolean,
+        val helperRunning: Boolean,
+        val wirelessDebuggingOn: Boolean,
+        val usbDebuggingOn: Boolean,
+        val canWriteSecureSettings: Boolean,
+        /** Measured open overlay windows (capsule/card/panel), not assumed from the flag. */
+        val overlayOn: Boolean = false,
+        /** A helper launch is still in flight: I/O may yet bring the helper up. */
+        val launchInFlight: Boolean = false,
+    ) {
+        val fullyPaused: Boolean
+            get() = active && !accessibilityOn && !helperRunning && !overlayOn && !launchInFlight
+    }
+
+    fun bankModeState(): BankModeState {
+        val flags = FeatureFlags.get(app)
+        val me = PermissionCommands.accessibilityService(app.packageName)
+        val listed = AccessibilityList.contains(
+            Settings.Secure.getString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES), me,
+        )
+        return BankModeState(
+            active = flags.bankMode(),
+            accessibilityOn = listed || ScreenAccessibility.instance.value != null,
+            helperRunning = engine.status.value == BuiltinShellStatus.Running || hub.shell.value != null,
+            wirelessDebuggingOn = DeveloperSettings.wirelessDebugging(app.contentResolver),
+            usbDebuggingOn = DeveloperSettings.usbDebugging(app.contentResolver),
+            canWriteSecureSettings = app.checkSelfPermission(PermissionCommands.WRITE_SECURE_SETTINGS) == PackageManager.PERMISSION_GRANTED,
+            overlayOn = (ScreenAccessibility.instance.value?.overlayOpenCount() ?: 0) > 0,
+            launchInFlight = engine.launchInFlight,
+        )
+    }
+
+    /**
+     * Um toque: flag primeiro (nada religa), para helper, fecha overlay, desliga acessibilidade.
+     * Depuração USB/Wi-Fi fica como está: evidência no aparelho (2026-12-07) de que ela não interfere no banco,
+     * e mantê-la torna o retorno do helper fácil.
+     */
+    fun enterBankMode(linkWasOn: Boolean = FeatureFlags.get(app).bankLinkWasOn()): BankModeState {
+        // Flag (and captured link intention) persisted FIRST, before any teardown of this tap:
+        // nothing may relaunch between the tap and the flag landing.
+        FeatureFlags.get(app).setBankMode(true, linkWasOn = linkWasOn)
+        engine.pauseForBank()
+        runCatching { ScreenAccessibility.instance.value?.overlays()?.closeAll() }
+        runCatching { ScreenAccessibility.instance.value?.disableSelf() }
+        // Listed but not bound: disableSelf() has no instance to act on; remove from the list directly.
+        // Under the bank gate: a repair write in flight finishes first, then this removal lands after it.
+        if (!bankGate.tryEnter { removeAccessibilityFromList() }) {
+            scope.launch {
+                bankGate.enterWhenFree {
+                    if (FeatureFlags.get(app).bankMode()) removeAccessibilityFromList()
+                }
+            }
+        }
+        return bankModeState()
+    }
+
+    private fun removeAccessibilityFromList() {
+        if (!bankModeState().canWriteSecureSettings) return
+        runCatching {
+            val me = PermissionCommands.accessibilityService(app.packageName)
+            val raw = Settings.Secure.getString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES)
+            val remaining = AccessibilityList.without(raw, me)
+            Settings.Secure.putString(app.contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, remaining.ifEmpty { null })
+            if (remaining.isEmpty()) {
+                Settings.Secure.putInt(app.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0)
+            }
+        }
+    }
+
+    /** Retorno fácil: limpa flag e pede helper de novo; acessibilidade volta pelo reparo ou em Permissões. */
+    fun exitBankMode(): BankModeState {
+        FeatureFlags.get(app).setBankMode(false)
+        scope.launch { engine.retry() }
+        return bankModeState()
     }
 
     @Synchronized

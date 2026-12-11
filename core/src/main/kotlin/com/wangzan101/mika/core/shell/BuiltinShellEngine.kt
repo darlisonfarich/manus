@@ -7,6 +7,7 @@ import com.wangzan101.mika.core.adb.AdbServiceTypes
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -133,12 +134,9 @@ class BuiltinShellEngine(
      */
     private val localPortFastPollMs: Long = 5_000,
     private val localPortFastPolls: Int = 12,
-    /**
-     * Once [backoff] is used up, a paired Mika on a connected Wi-Fi keeps retrying retryable failures at this pace,
-     * without limit: after a reboot adbd and the wireless-debugging service can take longer than the backoff to
-     * settle, and nothing else re-arms the watchdog while the phone stays on the same Wi-Fi.
-     */
-    private val slowRetryMs: Long = 60_000,
+    /** Kept for constructor compatibility; automatic retries now stop when [backoff] is used up. */
+    @Suppress("unused") private val slowRetryMs: Long = 60_000,
+    private val bankMode: () -> Boolean = { false },
 ) : BuiltinShellControl {
     private val _status = MutableStateFlow(initialStatus())
     override val status: StateFlow<BuiltinShellStatus> = _status.asStateFlow()
@@ -154,8 +152,19 @@ class BuiltinShellEngine(
     /** Looks at the local adb port since the helper was last up (picks the fast or the slow interval). */
     private var localPolls = 0
     private var retryJob: Job? = null
-    /** [retryJob] is the slow retry after the backoff: before it, [need] used to launch at once, so it still may. */
-    private var slowPending = false
+    private var launchJob: Job? = null
+    private var pairingJob: Job? = null
+    private val _autoRetryPending = MutableStateFlow(false)
+    override val autoRetryPending: StateFlow<Boolean> = _autoRetryPending.asStateFlow()
+    override val launchInFlight: Boolean get() = synchronized(this) { launchJob?.isActive == true }
+
+    /** Keep [autoRetryPending] in step with the scheduled retry job. Call after every retryJob mutation. */
+    private fun refreshRetryPending() {
+        _autoRetryPending.value = synchronized(this) { retryJob?.isActive == true }
+    }
+    /** User pressed cancel: no automatic relaunch until an explicit [retry] (manual port included). */
+    @Volatile private var autoConnectCancelled = false
+    @Volatile private var autoStopped = false
     /** The one retry at the lapse of [AutoOnBlock.NotAllowedHere] ran on this Wi-Fi (see [retryAtLapse]). */
     private var lapseRetried = false
     private var discoveryJob: Job? = null
@@ -213,8 +222,11 @@ class BuiltinShellEngine(
         scope.launch {
             helper.collect { h ->
                 if (h == null && !first) autoOn?.helperStopped()
-                if (h != null) {
-                    synchronized(this@BuiltinShellEngine) { failures = 0; localPolls = 0; lapseRetried = false; retryJob?.cancel() }
+                if (h != null && (bankMode() || autoConnectCancelled)) {
+                    runCatching { platform.stopHelper() }
+                    _status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed)
+                } else if (h != null) {
+                    synchronized(this@BuiltinShellEngine) { failures = 0; localPolls = 0; lapseRetried = false; autoConnectCancelled = false; autoStopped = false; retryJob?.cancel() }; refreshRetryPending()
                     autoOn?.reset()
                     // Leave the user's debugging setting as it was when only this launch needed it. Runs
                     // here, on its own job: the handoff cancels the launch job that opened the switch.
@@ -242,8 +254,8 @@ class BuiltinShellEngine(
 
     /** 有人要用助手却没有:没在起、也没排着重试就马上起一次(排着的是 [slowRetryMs] 那种慢的,就提前到现在)。 */
     fun need() {
-        if (helper.value != null || !selfStart()) return
-        synchronized(this) { if (retryJob?.isActive == true && !slowPending) return }
+        if (helper.value != null || !selfStart() || autoConnectCancelled || bankMode() || autoStopped) return
+        synchronized(this) { if (retryJob?.isActive == true) return }
         if (launchLock.isLocked) return
         schedule(0)
     }
@@ -275,8 +287,10 @@ class BuiltinShellEngine(
         if (helper.value != null) return
         synchronized(this) {
             failures = 0
+            autoStopped = false
             retryJob?.cancel()
         }
+        refreshRetryPending()
         if (selfStart()) schedule(0) else _status.value = idleStatus()
     }
 
@@ -293,7 +307,7 @@ class BuiltinShellEngine(
             return
         }
         autoOn?.reset()
-        synchronized(this) { failures = 0 }
+        synchronized(this) { failures = 0; autoStopped = false }
         schedule(0)
     }
 
@@ -301,7 +315,7 @@ class BuiltinShellEngine(
     fun developerOptionsChanged() {
         if (helper.value != null || !platform.paired() || rootStart || platform.developerOptions() == false) return
         autoOn?.reset()
-        synchronized(this) { failures = 0 }
+        synchronized(this) { failures = 0; autoStopped = false }
         schedule(0)
     }
 
@@ -317,7 +331,7 @@ class BuiltinShellEngine(
         val off = s == BuiltinShellStatus.WirelessDebuggingOff || s == BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed)
         val retryable = s is BuiltinShellStatus.Failed && BuiltinShellFailures.retryable(s.reason) && platform.paired()
         if (s != BuiltinShellStatus.Failed(BuiltinShellFailure.NoWifi) && !retryable && !(autoOn != null && off)) return
-        synchronized(this) { failures = 0 }
+        synchronized(this) { failures = 0; autoStopped = false }
         schedule(0)
     }
 
@@ -355,39 +369,74 @@ class BuiltinShellEngine(
         val left = auto.notAllowedLeftMs() ?: return
         if (!platform.paired() || !platform.wifiConnected()) return
         synchronized(this) {
-            if (lapseRetried) return
-            slowPending = false
+            if (lapseRetried || autoConnectCancelled || bankMode() || autoStopped) return
+            retryJob?.cancel()
             retryJob = scope.launch {
                 // Past the lapse: the block is timed on the wall clock, delay() on another clock, and a wake-up a
                 // moment early would find the block still on and spend the one retry for nothing.
                 delay(left + LAPSE_MARGIN_MS)
                 synchronized(this@BuiltinShellEngine) { lapseRetried = true }
+                _autoRetryPending.value = false
                 launchOnce()
             }
         }
+        refreshRetryPending()
     }
 
     /** Next [launchOnce] in [ms]. Safe from inside a running [launchOnce] (does not cancel the current job). */
-    private fun retryIn(ms: Long, slow: Boolean = false) = synchronized(this) {
-        slowPending = slow
-        retryJob = scope.launch {
-            delay(ms)
-            launchOnce()
+    private fun retryIn(ms: Long) {
+        synchronized(this) {
+            if (autoConnectCancelled || bankMode() || autoStopped) return
+            retryJob?.cancel()
+            retryJob = scope.launch {
+                delay(ms)
+                _autoRetryPending.value = false
+                launchOnce()
+            }
+        }
+        refreshRetryPending()
+    }
+
+    private fun schedule(delayMs: Long) {
+        synchronized(this) {
+            if (autoConnectCancelled || bankMode() || autoStopped) return
+            retryJob?.cancel()
+            retryJob = scope.launch {
+                delay(delayMs)
+                _autoRetryPending.value = false
+                launchOnce()
+            }
+        }
+        refreshRetryPending()
+    }
+
+    override fun pauseForBank() {
+        cancelAutoConnect()
+        runCatching { platform.stopHelper() }
+        if (helper.value == null && _status.value !is BuiltinShellStatus.Failed) {
+            _status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed)
         }
     }
 
-    @Synchronized
-    private fun schedule(delayMs: Long) {
-        slowPending = false
-        retryJob?.cancel()
-        retryJob = scope.launch {
-            delay(delayMs)
-            launchOnce()
+    override fun cancelAutoConnect() {
+        val jobs = synchronized(this) {
+            autoConnectCancelled = true
+            listOfNotNull(retryJob, launchJob, discoveryJob, pairingJob).also { retryJob = null; discoveryJob = null }
+        }
+        jobs.forEach { it.cancel() }
+        refreshRetryPending()
+        // Cancelling during a backoff wait keeps the failure that put us there; only a live
+        // attempt (Connecting, or nothing recorded yet) becomes a plain ConnectFailed.
+        if (helper.value == null && _status.value !is BuiltinShellStatus.Failed) {
+            _status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed)
         }
     }
 
     private suspend fun launchOnce(): Unit = launchLock.withLock {
-        if (helper.value != null) return@withLock
+        val thisJob = currentCoroutineContext()[Job]
+        synchronized(this@BuiltinShellEngine) { launchJob = thisJob }
+        try {
+        if (helper.value != null || autoConnectCancelled || bankMode()) return@withLock
         // A stale helper upgrading itself needs neither su nor adbd: give its successor time to hand off.
         platform.selfUpgradeWaitMs().takeIf { it > 0 }?.let { wait ->
             _status.value = BuiltinShellStatus.Connecting
@@ -455,22 +504,27 @@ class BuiltinShellEngine(
             return@withLock
         }
         failed(failure)
+        } finally {
+            synchronized(this@BuiltinShellEngine) {
+                if (launchJob === thisJob) launchJob = null
+            }
+        }
     }
 
-    /** 报失败;看门狗自己再试有用的按 [backoff] 排下一次,用完后配过对、连着 Wi-Fi 就按 [slowRetryMs] 一直试。 */
+    /** Failure: retry only within the bounded [backoff]; then stop in Failed so manual port stays usable. */
     private fun failed(failure: BuiltinShellFailure) {
         _status.value = BuiltinShellStatus.Failed(failure)
+        if (autoConnectCancelled || bankMode()) return
         val next = synchronized(this) { ++failures }
-        val retryable = BuiltinShellFailures.retryable(failure)
-        val backoffMs = if (retryable) backoff.delayAfter(next) else null
-        val slow = retryable && backoffMs == null && platform.paired() && platform.wifiConnected()
-        val delayMs = backoffMs ?: slowRetryMs.takeIf { slow }
+        val delayMs = if (BuiltinShellFailures.retryable(failure)) backoff.delayAfter(next) else null
         if (delayMs == null) {
-            // The watchdog stops here (the switch it may have opened stays on, see WirelessDebuggingAutoOn.abandonOpened).
+            // Terminal, retryable or not: warm()/need() must not relaunch this forever.
+            // Only an explicit retry, re-pairing or an environment change re-arms it.
+            synchronized(this) { autoStopped = true }
             autoOn?.abandonOpened()
             return
         }
-        retryIn(delayMs, slow)
+        retryIn(delayMs)
     }
 
     /** 经 su 起一次助手并等交接;su 的答复记下来(拒绝、不回话之后就不再自己去问)。 */
@@ -536,6 +590,7 @@ class BuiltinShellEngine(
             (e.message?.let { ": " + it.take(200) } ?: "")
 
     override fun startDiscovery() {
+        if (bankMode()) return
         synchronized(this) {
             // 还在找也重新开始:用户又回到配对这件事上了,找的时限从现在算
             discoveryJob?.cancel()
@@ -556,40 +611,60 @@ class BuiltinShellEngine(
     }
 
     override suspend fun startPairing(code: String, port: Int?) {
-        _status.value = BuiltinShellStatus.Connecting
-        val target = port ?: (_discovery.value as? PairingDiscovery.Found)?.port
-            ?: withContext(io) { platform.findPairingPort(pairingPortTimeoutMs) }
-        if (target == null) {
-            lastError = "pairing port not found"
-            _status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.PairingWindowClosed)
-            return
+        if (bankMode()) return
+        val thisJob = currentCoroutineContext()[Job]
+        synchronized(this) { pairingJob = thisJob }
+        try {
+            _status.value = BuiltinShellStatus.Connecting
+            val target = port ?: (_discovery.value as? PairingDiscovery.Found)?.port
+                ?: withContext(io) { platform.findPairingPort(pairingPortTimeoutMs) }
+            if (target == null) {
+                lastError = "pairing port not found"
+                _status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.PairingWindowClosed)
+                return
+            }
+            if (bankMode()) return
+            val failure = try {
+                withContext(io) { platform.pair(target, code) }
+                null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: AdbPairingException) {
+                lastError = describe(e)
+                BuiltinShellFailures.ofPairing(e.reason)
+            } catch (e: Exception) {
+                lastError = describe(e)
+                BuiltinShellFailure.Unknown
+            }
+            if (failure != null) {
+                _status.value = BuiltinShellStatus.Failed(failure)
+                return
+            }
+            // Bank mode entered while pairing was in flight: do not record the pairing or relaunch.
+            if (bankMode()) {
+                _status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed)
+                return
+            }
+            platform.setPaired(true)
+            stopDiscovery()
+            retry()
+        } finally {
+            synchronized(this) { if (pairingJob === thisJob) pairingJob = null }
         }
-        val failure = try {
-            withContext(io) { platform.pair(target, code) }
-            null
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: AdbPairingException) {
-            lastError = describe(e)
-            BuiltinShellFailures.ofPairing(e.reason)
-        } catch (e: Exception) {
-            lastError = describe(e)
-            BuiltinShellFailure.Unknown
-        }
-        if (failure != null) {
-            _status.value = BuiltinShellStatus.Failed(failure)
-            return
-        }
-        platform.setPaired(true)
-        stopDiscovery()
-        retry()
     }
 
     override suspend fun retry() {
+        if (bankMode()) {
+            cancelAutoConnect()
+            return
+        }
         synchronized(this) {
             failures = 0
+            autoStopped = false
+            autoConnectCancelled = false
             retryJob?.cancel()
         }
+        refreshRetryPending()
         // 用户看着 su 拒绝、没回话的提示点了重试:由平台明确再请求一次,未授权状态不会自动问 su
         val s = _status.value
         if (s is BuiltinShellStatus.Failed && s.reason in ROOT_ASKABLE) {
@@ -608,8 +683,24 @@ class BuiltinShellEngine(
         launchOnce()
     }
 
+    override suspend fun retryOnce() {
+        if (bankMode()) return
+        cancelAutoConnect()
+        synchronized(this) {
+            failures = backoff.maxAttempts
+            autoStopped = false
+            autoConnectCancelled = false
+        }
+        autoOn?.reset()
+        if (helper.value != null) {
+            _status.value = BuiltinShellStatus.Running
+            return
+        }
+        launchOnce()
+    }
+
     override suspend fun unpair() {
-        synchronized(this) { retryJob?.cancel() }
+        synchronized(this) { autoConnectCancelled = false; retryJob?.cancel() }; refreshRetryPending()
         launchLock.withLock {
             withContext(io) {
                 // 先忘掉「电脑起过」:助手停下时状态就是没设置,不提示再跑命令

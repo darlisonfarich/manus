@@ -1,7 +1,9 @@
 package com.wangzan101.mika.core.shell
 
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -21,7 +23,10 @@ class RecoveryPermissionsTest {
     }
 
     /** 假的执行器:记下跑过的命令(去掉退出码包装),[a11y] 是系统里的无障碍列表;[failAt] 是让第几条命令(从 1 数)失败。 */
-    private class FakeShell(var a11y: String? = null, val failOn: String? = null, val failAt: Int? = null) : ShellCommandRunner {
+    private class FakeShell(
+        var a11y: String? = null, val failOn: String? = null, val failAt: Int? = null,
+        val onExec: ((String) -> Unit)? = null,
+    ) : ShellCommandRunner {
         private val PUT_LIST = "settings put secure enabled_accessibility_services "
         private val DELETE_LIST = "settings delete secure enabled_accessibility_services"
         val ran = mutableListOf<String>()
@@ -29,6 +34,7 @@ class RecoveryPermissionsTest {
             if (command == PermissionCommands.READ_ACCESSIBILITY) return (a11y ?: "null") + "\n"
             val bare = command.substringBefore(" 2>&1;")
             ran += bare
+            onExec?.invoke(bare)
             val code = if (failOn != null && bare.contains(failOn) || ran.size == failAt) 255 else 0
             // 写成功的列表照实留下,之后再读就是新的
             if (code == 0 && bare.startsWith(PUT_LIST)) a11y = bare.removePrefix(PUT_LIST).trim('\'')
@@ -423,5 +429,32 @@ class RecoveryPermissionsTest {
             shell.ran,
         )
         assertEquals("$other:$mika", shell.a11y)
+    }
+
+    @Test
+    fun restartAccessibilityFallbackDoesNotWriteBackDuringBank() = runTest {
+        var bank = false
+        // Removal succeeds (commands 1-2), add-back fails (3) and bank enters during that attempt:
+        // the fallback restore must be gated and never write Mika back into the list.
+        var seen = 0
+        val shell = FakeShell(a11y = "$other:$mika", failAt = 3, onExec = { seen++; if (seen >= 3) bank = true })
+        val p = RecoveryPermissions({ shell }, Store(), pkg, allowed = { !bank }, bankGate = BankWriteGate { bank })
+        assertTrue(p.restartAccessibility(0) is PermissionResult.Failed)
+        assertEquals(3, shell.ran.size)
+        assertEquals(other, shell.a11y)
+    }
+
+    @Test
+    fun restartAccessibilityAddBackSkippedWhenBankEntersDuringGap() = runTest {
+        var bank = false
+        val shell = FakeShell(a11y = "$other:$mika")
+        val p = RecoveryPermissions({ shell }, Store(), pkg, allowed = { !bank }, bankGate = BankWriteGate { bank })
+        val job = async { p.restartAccessibility(gapMs = 1_000) }
+        runCurrent()
+        // Removal done, waiting the gap; bank enters now.
+        bank = true
+        advanceTimeBy(1_001)
+        assertEquals(PermissionResult.Done, job.await())
+        assertEquals(other, shell.a11y)
     }
 }

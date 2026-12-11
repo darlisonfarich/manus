@@ -34,6 +34,18 @@ class FakeBuiltinShellControl(
         status.value = retryResult
     }
 
+    override fun cancelAutoConnect() {
+        calls += "cancelAutoConnect"
+        if (status.value == BuiltinShellStatus.Connecting) {
+            status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed)
+        }
+    }
+
+    override fun pauseForBank() {
+        calls += "pauseForBank"
+        cancelAutoConnect()
+    }
+
     override suspend fun unpair() {
         calls += "unpair"
         status.value = BuiltinShellStatus.NotPaired

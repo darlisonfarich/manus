@@ -149,6 +149,29 @@ class FeatureFlags(private val prefs: SharedPreferences) {
         awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }.distinctUntilChanged()
 
+    /** Modo Banco: pausa acessibilidade/overlay/helper; depuração mantida; nada religa sozinho enquanto ativo. */
+    fun bankMode(): Boolean = prefs.getBoolean(BANK_MODE, false)
+    fun setBankMode(
+        on: Boolean,
+        wirelessWasOn: Boolean = prefs.getBoolean(BANK_WIRELESS_WAS_ON, false),
+        linkWasOn: Boolean = prefs.getBoolean(BANK_LINK_WAS_ON, false),
+    ) {
+        // One commit: bank_mode and the captured link intention land together, flag first of the whole tap.
+        prefs.edit().putBoolean(BANK_MODE, on).putBoolean(BANK_WIRELESS_WAS_ON, wirelessWasOn)
+            .putBoolean(BANK_LINK_WAS_ON, linkWasOn).commit()
+    }
+    fun bankWirelessWasOn(): Boolean = prefs.getBoolean(BANK_WIRELESS_WAS_ON, false)
+    fun bankLinkWasOn(): Boolean = prefs.getBoolean(BANK_LINK_WAS_ON, false)
+    fun setBankLinkWasOn(on: Boolean) { prefs.edit().putBoolean(BANK_LINK_WAS_ON, on).commit() }
+    fun bankModeChanges(): Flow<Boolean> = callbackFlow {
+        val listener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+            if (key == null || key == BANK_MODE) trySend(bankMode())
+        }
+        prefs.registerOnSharedPreferenceChangeListener(listener)
+        send(bankMode())
+        awaitClose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
+    }.distinctUntilChanged()
+
     /** 胶囊停在哪:左边还是右边、高度占可摆范围的比例;没拖过时在右上角。 */
     fun capsuleDock(): CapsuleDock = CapsuleDock(
         if (prefs.getString(CAPSULE_SIDE, null) == DockSide.Left.name) DockSide.Left else DockSide.Right,
@@ -192,6 +215,9 @@ class FeatureFlags(private val prefs: SharedPreferences) {
         private const val CAPSULE_MODE = "capsule_mode"
         private const val CAPSULE_IDLE_OPACITY = "capsule_idle_opacity"
         private const val QUIT_REQUESTED = "quit_requested"
+        private const val BANK_MODE = "bank_mode"
+        private const val BANK_WIRELESS_WAS_ON = "bank_wireless_was_on"
+        private const val BANK_LINK_WAS_ON = "bank_link_was_on"
         private const val CAPSULE_SIDE = "capsule_side"
         private const val CAPSULE_HEIGHT = "capsule_height"
         private const val CAPSULE_CARD_HEIGHT = "capsule_card_height"

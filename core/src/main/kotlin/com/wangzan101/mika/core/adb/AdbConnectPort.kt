@@ -59,7 +59,10 @@ class AdbConnectPort(
         val manualPort = manual()?.takeIf { it in 1..65535 }
         var scanResult: ScanResult? = null
         fun local(vararg ports: Int?) = ports.filterNotNull().map { AdbEndpoint(localHost, it) }
+        // Manual port first: the user just read it on the Wireless debugging page; do not spend
+        // seconds on mDNS/scan before trying the one endpoint they explicitly gave us.
         val sources: List<suspend () -> List<AdbEndpoint>> = listOf(
+            { local(manualPort) },
             { local(cache.load()) },
             { local(property()) },
             { finder.findPorts(AdbServiceTypes.CONNECT, mdnsTimeoutMs).map { AdbEndpoint(localHost, it) } },
@@ -73,7 +76,6 @@ class AdbConnectPort(
                     }
                 }
             },
-            { local(manualPort) },
         )
         val counts = IntArray(sources.size)
         var connected = false
@@ -117,7 +119,7 @@ class AdbConnectPort(
             val s = scanResult
             report(
                 ConnectCandidates(
-                    property = counts[1], mdns = counts[2], cache = counts[0], connected = connected,
+                    property = counts[2], mdns = counts[3], cache = counts[1], connected = connected,
                     scanned = s != null, scanOpen = s?.open ?: 0, scanAdb = s?.adb ?: 0, manual = manualPort != null,
                 ),
             )

@@ -67,6 +67,9 @@ open class ScreenAccessibility : AccessibilityService() {
     /** 在用户屏幕上画浮层用的宿主(只在主线程用);服务断开时它加的窗口一起拆掉。 */
     fun overlays(): OverlayHost = overlayHost ?: OverlayHost(this).also { overlayHost = it }
 
+    /** Open overlay windows right now, without creating a host just to measure. */
+    fun overlayOpenCount(): Int = overlayHost?.openCount ?: 0
+
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         if (instance.value !== this) return
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) windowChanges.tryEmit(Unit)

@@ -100,6 +100,7 @@ object GadgetLinkCommands {
         return LocalGate { command: CommandSpec ->
             when {
                 FeatureFlags.get(app).quitRequested() -> "app stopped (quit requested)"
+                FeatureFlags.get(app).bankMode() -> "bank_mode_active"
                 command.name.startsWith("phone.") -> {
                     when {
                         !GadgetPhoneAccess.controlEnabled(app) -> "remote_access_disabled"

@@ -21,6 +21,7 @@ import com.wangzan101.mika.core.shell.A11yObservation
 import com.wangzan101.mika.core.shell.A11yStartCheck
 import com.wangzan101.mika.core.shell.AccessibilityList
 import com.wangzan101.mika.core.shell.AccessibilityRepair
+import com.wangzan101.mika.core.shell.BankWriteGate
 import com.wangzan101.mika.core.shell.BootRestore
 import com.wangzan101.mika.core.shell.BuiltinShellControl
 import com.wangzan101.mika.core.shell.BuiltinShellStatus
@@ -62,6 +63,8 @@ class BuiltinShellRecovery(
     private val openedForGadgetLaunch: () -> Unit = {},
     /** A boot restore waits for Wi-Fi (true) or is done waiting (false): see [BootRestore.autoOnWanted]. */
     private val awaitWifi: (Boolean) -> Unit = {},
+    /** Shared with bank-mode entry: final accessibility writes check `!bankMode` under its lock. */
+    private val bankGate: BankWriteGate? = null,
 ) {
     private val app = context.applicationContext
 
@@ -73,6 +76,8 @@ class BuiltinShellRecovery(
         RecoveryPermissions(
             { runner.takeIf { control.status.value == BuiltinShellStatus.Running || control.paired } }, settings, app.packageName,
             holdsWriteSecureSettings = ::canWriteSecure,
+            allowed = { !FeatureFlags.get(app).bankMode() },
+            bankGate = bankGate,
         )
     }
 
@@ -84,7 +89,7 @@ class BuiltinShellRecovery(
         restart = { gap -> if (canWriteSecure()) restartDirectly(gap) else permissions.restartAccessibility(gap) },
         consent = { settings.consent.value },
         direct = ::canWriteSecure,
-        allowed = { !FeatureFlags.get(app).quitRequested() },
+        allowed = { !FeatureFlags.get(app).quitRequested() && !FeatureFlags.get(app).bankMode() },
     )
 
     private fun canWriteSecure() =
@@ -99,6 +104,13 @@ class BuiltinShellRecovery(
             Settings.Secure.putString(cr, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES, list.ifEmpty { null })
             Settings.Secure.putInt(cr, Settings.Secure.ACCESSIBILITY_ENABLED, if (list.isEmpty()) 0 else 1)
         }
+        // Final re-add (and its fallback) go through the bank gate: check + write under the same
+        // lock as bank entry, so the write cannot land after bank entry removed the service.
+        suspend fun gatedAdd(list: () -> String) {
+            val gate = bankGate
+            if (gate != null) gate.writeIfAllowed { write(list()) }
+            else if (!FeatureFlags.get(app).bankMode()) write(list())
+        }
         try {
             val current = read()
             if (AccessibilityList.contains(current, me)) {
@@ -107,14 +119,14 @@ class BuiltinShellRecovery(
                     delay(gapMs)
                     // 加回失败时把原来的列表(连同总开关)写回,不让 Mika 从列表里消失;这次仍按加回失败报
                     try {
-                        write(AccessibilityList.with(read(), me))
+                        gatedAdd { AccessibilityList.with(read(), me) }
                     } catch (e: Exception) {
-                        runCatching { write(current.orEmpty()) }
+                        runCatching { gatedAdd { current.orEmpty() } }
                         throw e
                     }
                 }
             } else {
-                write(AccessibilityList.with(current, me))
+                gatedAdd { AccessibilityList.with(current, me) }
             }
             PermissionResult.Done
         } catch (e: CancellationException) {
@@ -133,7 +145,8 @@ class BuiltinShellRecovery(
     fun start() {
         if (started) return
         started = true
-        val active = FeatureFlags.get(app).quitChanges().map { !it }
+        val flags = FeatureFlags.get(app)
+        val active = combine(flags.quitChanges(), flags.bankModeChanges()) { quit, bank -> !quit && !bank }
         scope.launch { permissions.applyWhenRunning(control.status, active) }
         val service = accessibility
         // 启动时看一眼:被强行停止后系统会把服务从列表里拿掉,或者在列表里却迟迟不绑定;记下来给诊断信息
@@ -202,6 +215,7 @@ class BuiltinShellRecovery(
      * Without Wi-Fi yet it returns [RestoreOutcome.WaitingForWifi] and the watchdog finishes the restore (see [waitForWifi]).
      */
     suspend fun restoreAfterBoot(): RestoreOutcome? {
+        if (FeatureFlags.get(app).bankMode()) return null
         // 没配对过(助手是电脑经 USB 起的):Mika 自己起不来助手,不去动无线调试;
         // 用 root 启动时看门狗经 su 起助手,也不去动无线调试
         if (!control.paired || control.rootStart) return null

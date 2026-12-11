@@ -126,6 +126,7 @@
     <string name="phone_scanning_ports">Procurando a porta da Depuração wireless neste celular…</string>
     <string name="phone_connect_port_label">Digite a porta da Depuração wireless</string>
     <string name="phone_connect_port_hint">Na página “Depuração wireless”, o número depois dos dois-pontos em “Endereço IP e porta”, por exemplo 41235</string>
+    <string name="phone_connect_cancel_auto">Cancelar tentativa automática</string>
     <string name="phone_connect_port_submit">Conectar</string>
     <string name="fail_usb_stopped">O assistente do celular parou</string>
     <string name="fail_usb_stopped_body">Ele foi iniciado com o comando de início por USB, então não volta sozinho (por exemplo, depois que o celular reinicia). Execute o comando abaixo de novo e o controle do celular volta.</string>

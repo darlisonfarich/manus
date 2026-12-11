@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.shell
 
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -101,6 +102,12 @@ interface BuiltinShellControl {
     val status: StateFlow<BuiltinShellStatus>
     val pairingDiscovery: StateFlow<PairingDiscovery>
 
+    /** An automatic retry is scheduled (backoff wait): the UI keeps "cancel" visible in this phase too. */
+    val autoRetryPending: StateFlow<Boolean> get() = MutableStateFlow(false)
+
+    /** A helper launch is in flight right now (I/O may still be bringing the helper up). */
+    val launchInFlight: Boolean get() = false
+
     /** 配对过无线调试(Mika 能自己经它起助手、跑命令)。助手也可能是电脑经 USB 起的,所以在运行不等于配对过。 */
     val paired: Boolean get() = status.value != BuiltinShellStatus.NotPaired
 
@@ -123,6 +130,15 @@ interface BuiltinShellControl {
 
     /** 用已配对的钥匙重新连接并启动助手。 */
     suspend fun retry()
+
+    /** Para a tentativa automática em curso e as próximas, até um [retry] explícito (ex.: porta manual). */
+    fun cancelAutoConnect() {}
+
+    /** Modo Banco: cancela tentativas e para o helper, sem apagar pareamento. */
+    fun pauseForBank() { cancelAutoConnect() }
+
+    /** One explicit attempt (manual port); failure does not re-arm automatic retries. */
+    suspend fun retryOnce() { retry() }
 
     /** 删除配对钥匙、停掉助手、撤销助手给 Mika 的授权;之后状态是 [BuiltinShellStatus.NotPaired]。 */
     suspend fun unpair()
