@@ -9,6 +9,7 @@ import com.darlisonfarich.gadgetlink.commands.InvokeAuditLog
 import com.darlisonfarich.gadgetlink.commands.LocalGate
 import com.darlisonfarich.gadgetlink.commands.PhoneMacro
 import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.cap.phone.shell.ExceptionLine
 import com.wangzan101.mika.settings.FeatureFlags
 import com.wangzan101.mika.core.device.toJson
 import java.io.File
@@ -106,6 +107,9 @@ object GadgetLinkCommands {
             // and a slow command must say whether it ran slow or waited behind others.
             GadgetLink.log("link: invoke ${entry.command} ${entry.outcome} ${entry.durationMs}ms" +
                 (if (entry.waitMs >= WAIT_SHOWN_MS) " wait=${entry.waitMs}ms" else "") + if (entry.deduplicated) " (dedup)" else "")
+        }, onHandlerException = { command, e ->
+            // Build 68 (diagnosis of 06/12): the exception that escaped before the host answered (the wire keeps only its type).
+            GadgetLink.log("link: invoke $command threw ${ExceptionLine.of(e)}")
         })
     }
 }

@@ -191,7 +191,9 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
         launch(displayId, packageName, cold = true).let { if (it == ShellService.START_OK) ShellService.START_OK_COLD_IGNORED else it }
 
     override fun startAppInUser(displayId: Int, packageName: String, userId: Int, cold: Boolean): Int = when {
-        userId != myUser -> ShellService.START_USER_NOT_ALLOWED
+        // Build 68 (diagnosis of 06/12): the app alone never opens another user; that is a missing helper screen, not a
+        // missing copy (it used to read as copy_not_found while the copy was listed as usable).
+        userId != myUser -> ShellService.START_COPY_NEEDS_HELPER
         cold -> restartApp(displayId, packageName)
         else -> startApp(displayId, packageName)
     }
@@ -465,6 +467,8 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
     override fun saveAdbKeyCopy(data: ByteArray?): Boolean = false
     override fun loadAdbKeyCopy(): ByteArray? = null
     override fun clearAdbKeyCopy(): Boolean = false
+    override fun lastStartNote(): String? = null
+    override fun displayTrusted(displayId: Int): Int = 0
 
     // The accessibility gestures were already tried by the caller; raw injection is the helper's.
     override fun injectTap(displayId: Int, x: Int, y: Int): Boolean = false

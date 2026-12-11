@@ -153,12 +153,65 @@ class GadgetPhoneActionsTest {
         assertTrue("app_needs_user" in open.description)
     }
 
+    @Test fun anotherCopyOfTheAppCanBeOpenedByItsUser() {
+        var sent: JsonObject? = null
+        val specs = GadgetPhoneActions.specs({ "active" }) { _, args -> sent = args; json("""{"ok":true}""") }
+        val open = CommandCatalog.museManus(emptyList(), controlCommands = specs).find("phone.open_app")!!
+        assertEquals(ParamType.INTEGER, open.optional.getValue("user").type)
+        assertTrue("phone.list_apps" in open.description)
+        val (checked, problem) = open.checkParams(json("""{"package":"com.whatsapp","request_id":"r","user":999}"""))
+        assertEquals(null, problem)
+        open.handler.run(checked!!)
+        assertEquals("999", sent!!["user"].toString())
+    }
+
     @Test fun mapsNestedFailuresWithoutEchoingPrivateData() {
         fun code(raw: String) = (GadgetPhoneActions.result("phone.run_batch", json(raw)) as CommandResult.Err)
         assertEquals(ErrorCode.LOCAL_GATE_DENIED, code("""{"ok":false,"results":[{"ok":false,"error":"needs_user"}]}""").code)
         assertEquals(ErrorCode.APP_IN_USE_BY_USER, code("""{"ok":false,"error":"wait_timeout","cause":"app_in_use_by_user"}""").code)
         assertEquals("reconcile_request_id", code("""{"ok":false,"error":"delivery_unknown"}""").detail)
         assertNull(code("""{"ok":false,"error":"private user content"}""").detail)
+    }
+
+    @Test fun aCopyFailureReachesTheMuseWithItsCodeAndAShortExplanation() {
+        // Build 68 (diagnosis of 06/12): every dual-apps copy failed as a bare executor_error.
+        fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
+        for (code in GadgetPhoneActions.EXPLANATIONS.keys) {
+            val e = err("""{"ok":false,"error":"$code","executed":false,"message":"Private Label 42"}""")
+            val expected = if (code in GadgetPhoneActions.MISSING_SOMETHING) ErrorCode.UNAVAILABLE else ErrorCode.EXECUTOR_ERROR
+            assertEquals(code, expected, e.code)
+            val detail = e.detail!!
+            assertTrue(detail, detail.startsWith("$code: "))
+            assertTrue(detail, detail.length <= 200)
+            assertTrue(detail, detail.all { it.code in 0x20..0x7E && it != '|' })
+            // The explanation is fixed text: the host's hint never rides along.
+            assertFalse(detail, "Private" in detail)
+        }
+        // "Something is missing" is unavailable, not an execution error (coordinator, 06/12).
+        for (code in listOf("copy_needs_helper", "copy_list_unreadable", "copy_unavailable", "app_closed_helper_lost"))
+            assertEquals(code, ErrorCode.UNAVAILABLE, err("""{"ok":false,"error":"$code","executed":false}""").code)
+        assertEquals(ErrorCode.EXECUTOR_ERROR, err("""{"ok":false,"error":"copy_not_opened","executed":false}""").code)
+        // A code without an explanation still leaves bare, and free text still leaves nothing.
+        assertEquals("invalid_commands", err("""{"ok":false,"error":"invalid_commands","executed":false}""").detail)
+        assertNull(err("""{"ok":false,"error":"Some Private Text","executed":false}""").detail)
+        // The link's log keeps only the code of an explained detail.
+        val e = err("""{"ok":false,"error":"copy_not_opened","executed":false}""")
+        val line = GadgetPhoneActions.failureLine("phone.open_app", e, json("""{"ok":false,"error":"copy_not_opened"}"""))
+        assertTrue(line, " detail=copy_not_opened " in "$line ")
+        assertFalse(line, "window" in line)
+    }
+
+    @Test fun aVersionRefusalTellsTheMuseWhichVersionToOpen() {
+        // Build 68 (owner, 06/12): the owner chooses per app which version the agent uses.
+        fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
+        val copy = err("""{"ok":false,"error":"main_copy_reserved","executed":false,"useUser":999}""")
+        assertEquals(ErrorCode.EXECUTOR_ERROR, copy.code)
+        assertTrue(copy.detail!!, copy.detail!!.endsWith("; use user 999"))
+        assertTrue(copy.detail!!, copy.detail!!.length <= 200)
+        val normal = err("""{"ok":false,"error":"normal_version_chosen","executed":false,"useUser":999}""")
+        assertTrue(normal.detail!!, normal.detail!!.startsWith("normal_version_chosen: ") && "without user" in normal.detail!! && "999" !in normal.detail!!)
+        // A user that is not a plain number is never written out.
+        assertFalse(err("""{"ok":false,"error":"main_copy_reserved","executed":false,"useUser":"x"}""").detail!!.contains("use user"))
     }
 
     @Test fun screenActionsDeclareTheScreenArgument() {

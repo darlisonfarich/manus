@@ -30,6 +30,11 @@ class AgentWindows<T : Any>(
      * possible), so the windows behind hold their apps without costing the phone.
      */
     private val activate: (T, Boolean) -> Unit = { _, _ -> },
+    /**
+     * Build 68 (review B, item 1): a cause word for which a window behind is rebuilt in place, keeping its app (its screen
+     * was only of the wrong kind, and the session moves its apps to the new one), instead of being dropped from the set.
+     */
+    private val rebuiltInPlace: (String) -> Boolean = { false },
 ) : ScreenSlot<T> {
     init {
         require(max >= 1) { "at least one window" }
@@ -49,7 +54,8 @@ class AgentWindows<T : Any>(
         data class Rotated(val released: String?) : Placement
     }
 
-    private class Window<T : Any>(val slot: LazyDisplay<T>, var app: String?)
+    /** [user]: which version of [app] the window holds (build 68: the owner's normal one or a copy), null when unknown. */
+    private class Window<T : Any>(val slot: LazyDisplay<T>, var app: String?, var user: Int? = null)
 
     /** An opening chosen but not settled yet: what to undo or to finish (see [settleOpen]). */
     private class Pending<T : Any>(val made: Window<T>?, val labeled: Window<T>?, val oldest: Window<T>?)
@@ -82,7 +88,7 @@ class AgentWindows<T : Any>(
      */
     override fun check(): String? {
         val (front, behind) = synchronized(lock) { windows.firstOrNull() to windows.drop(1) }
-        val dead = behind.filter { it.slot.check() != null }
+        val dead = behind.filter { w -> w.slot.check()?.let { !rebuiltInPlace(it) } == true }
         if (dead.isNotEmpty()) {
             synchronized(lock) { windows.removeAll(dead.toSet()) }
             note()
@@ -93,11 +99,17 @@ class AgentWindows<T : Any>(
     /** The apps held, principal first (null = a window with no app yet). */
     val apps: List<String?> get() = synchronized(lock) { windows.map { it.app } }
 
+    /** Build 68: the apps held with their version's user (null = unknown), principal first; only windows with an app. */
+    val held: List<Pair<String, Int?>> get() = synchronized(lock) { windows.mapNotNull { w -> w.app?.let { it to w.user } } }
+
+    private fun label(w: Window<T>): String = w.app?.let { app -> w.user?.let { "$app@u$it" } ?: app } ?: "vazia"
+
     /** Picks the window [app] opens in, before the opening (see the class comment); [settleOpen] makes it final. */
-    fun prepareOpen(app: String): Placement {
+    fun prepareOpen(app: String, user: Int? = null): Placement {
         settleOpen(opened = false) // a choice never settled was refused before it reached the launch
         val placement = synchronized(lock) {
-            val held = windows.indexOfFirst { it.app == app }
+            // Build 68: the owner's normal version and a copy of the same app are two tasks, so two windows.
+            val held = windows.indexOfFirst { it.app == app && it.user == user }
             when {
                 held == 0 -> Placement.InFront
                 held > 0 -> {
@@ -106,13 +118,14 @@ class AgentWindows<T : Any>(
                 }
                 windows.firstOrNull()?.app == null && windows.isNotEmpty() -> {
                     windows[0].app = app
+                    windows[0].user = user
                     pending = Pending(made = null, labeled = windows[0], oldest = null)
                     Placement.FirstInWindow
                 }
                 else -> {
                     // The oldest window behind stays until the opening happened (see [settleOpen]).
                     val oldest = if (windows.size >= max) windows.last() else null
-                    val made = Window(newSlot(), app)
+                    val made = Window(newSlot(), app, user)
                     windows.add(0, made)
                     pending = Pending(made = made, labeled = null, oldest = oldest)
                     oldest?.let { Placement.Rotated(it.app) } ?: Placement.NewWindow
@@ -137,6 +150,7 @@ class AgentWindows<T : Any>(
                 p.oldest?.takeIf { windows.remove(it) }
             } else {
                 p.labeled?.app = null
+                p.labeled?.user = null
                 p.made?.takeIf { windows.remove(it) }
             }
         }
@@ -150,15 +164,14 @@ class AgentWindows<T : Any>(
      * [app] in the agent opens it again instead of bringing forward a window that no longer holds it.
      */
     fun forget(app: String) {
-        val changed = synchronized(lock) { windows.filter { it.app == app }.onEach { it.app = null }.isNotEmpty() }
+        val changed = synchronized(lock) { windows.filter { it.app == app }.onEach { it.app = null; it.user = null }.isNotEmpty() }
         if (changed) note()
     }
 
     private fun note() {
-        val held = apps
-        val front = held.firstOrNull()
+        val labels = synchronized(lock) { windows.map(::label) }
         runCatching {
-            log("link: windows principal=${front ?: "vazia"} fundo=${held.drop(1).joinToString(",") { it ?: "vazia" }.ifEmpty { "-" }} (${held.size}/$max)")
+            log("link: windows principal=${labels.firstOrNull() ?: "vazia"} fundo=${labels.drop(1).joinToString(",").ifEmpty { "-" }} (${labels.size}/$max)")
         }
     }
 }

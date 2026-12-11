@@ -25,7 +25,9 @@ import com.wangzan101.mika.cap.phone.shell.ShellService
 import com.wangzan101.mika.cap.phone.shell.VirtualWindowProtection
 import com.wangzan101.mika.core.action.ActionExecutor
 import com.wangzan101.mika.cap.phone.setup.DeveloperSettings
+import com.wangzan101.mika.cap.phone.shell.ExceptionLine
 import com.wangzan101.mika.core.shell.DebuggingWarning
+import com.wangzan101.mika.core.shell.DisplayHealth
 import com.wangzan101.mika.core.shell.DisplayMode
 import com.wangzan101.mika.core.shell.Hands
 import com.wangzan101.mika.core.shell.HelperlessRouting
@@ -97,6 +99,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 
 /**
@@ -150,6 +153,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
          * without the helper); false for the agent's own virtual screen.
          */
         val main: Boolean = false,
+        /** Review B, item 5: set when the agent's window died with its helper (the app on it closed). */
+        val helperLoss: HelperLoss = HelperLoss(),
     ) {
         val readScope = UUID.randomUUID().toString()
         var passiveTarget: PassiveTarget? = null
@@ -407,6 +412,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // The phone's own screen is only readable lit and unlocked (a dark or locked phone shows the lock screen): say
         // which, so the Muse can wake or unlock it (phone.wake / phone.unlock) instead of reading the wrong screen.
         if (session.main && !ready(session)) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, phoneStateCause() ?: "needs_user")
+        // Review B, item 5: the agent's window died with its helper; say so once instead of reading an empty new window.
+        if (!session.main && session.helperLoss.take()) {
+            session.androidScreen()?.forgetTarget()
+            runCatching { GadgetLink.log("link: app_closed_helper_lost tool=${if (screenshot) "screenshot" else "observe"}") }
+            throw CommandException(ErrorCode.UNAVAILABLE, APP_CLOSED_HELPER_LOST)
+        }
         val access = app.appAccess.current()
         val guarded = app.appAccess.sensitiveUi
         val reader = reader(session)
@@ -496,7 +507,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // only be told apart from the log by inference; target main and an app that left the agent's window look alike).
         if (link != null && name == "phone_launch_app") runCatching {
             val asked = (rawArgs["package"] as? JsonPrimitive)?.contentOrNull
-            GadgetLink.log("link: open_app $asked target=${DirectPhoneMainLaunch.target(args)?.wire ?: "invalid"} stay=$stay")
+            GadgetLink.log("link: open_app $asked target=${DirectPhoneMainLaunch.target(args)?.wire ?: "invalid"} stay=$stay" + ((args["user"] as? JsonPrimitive)?.intOrNull?.let { " user=$it" } ?: ""))
         }
         val mainLaunch = link != null && name == "phone_launch_app" &&
             DirectPhoneMainLaunch.target(args) == DirectPhoneMainLaunch.Target.Main
@@ -637,7 +648,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // A rejected/missing ID must not occupy a queue slot. Read tools have no
         // request_id in the unchanged MCP schema and get a synthetic queue key.
         val request = if (name in READS) UUID.randomUUID().toString() else requestId(args)
-            ?: return fail("request_id_required")
+            ?: run {
+                // Build 69 (diagnosis of 06/12): a refused request_id is in the link's log, so it never hides behind another error.
+                if (link != null && name == "phone_launch_app") runCatching { GadgetLink.log("link: open_app refused=request_id_required ${requestTag(args)}") }
+                return fail("request_id_required")
+            }
         val progress = BatchProgress()
         // A gadget caller gives up after seconds: waiting for a resource past that only turns a clear refusal into a
         // silent timeout, so the wait is cut short and the last blocker is reported as the reason.
@@ -685,8 +700,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 } catch (e: CancellationException) {
                     if (!sessions.containsKey(owner)) scheduler.ger.releaseSlot(sessionOwner)
                     throw e
-                } catch (_: Exception) {
+                } catch (e: Exception) {
                     if (!sessions.containsKey(owner)) scheduler.ger.releaseSlot(sessionOwner)
+                    // Build 68 (diagnosis of 06/12): the exception goes to the link's log instead of vanishing.
+                    if (link != null) runCatching { GadgetLink.log("link: $name session_create_failed threw ${ExceptionLine.of(e)}") }
                     return@attempt GerIntentAttempt.Done(fail("phone_unavailable", "session_create_failed"))
                 }
                 if (!scheduler.ger.canUseSlot(sessionOwner))
@@ -699,12 +716,29 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     if (DirectPhoneScreenPolicy.requiresInteractivePhysicalScreen(name) && !ready(s))
                         return@attempt GerIntentAttempt.Done(fail("needs_user", phoneStateCause()))
                     refusal(s)?.let { return@attempt GerIntentAttempt.Done(refused(it)) }
+                    // Review B, item 5: the agent's window died with its helper and the app on it closed. Said once, by
+                    // name, instead of reading or tapping an empty new window; an opening or the app list goes ahead.
+                    if (!s.main && s.helperLoss.take()) {
+                        s.androidScreen()?.forgetTarget()
+                        if (name != "phone_launch_app" && name != "phone_list_apps") {
+                            runCatching { GadgetLink.log("link: app_closed_helper_lost tool=$name") }
+                            return@attempt GerIntentAttempt.Done(fail(APP_CLOSED_HELPER_LOST, "helper_screen_lost"))
+                        }
+                    }
                     when (name) {
                         "phone_observe", "phone_list_apps" -> {
                             val before = refusal(s)
                             if (before != null) GerIntentAttempt.Done(refused(before))
                             else {
-                                val observed = s.tools.executeRead(Part.ToolCall(UUID.randomUUID().toString(), name, "{}")).content
+                                val read = s.tools.executeRead(Part.ToolCall(UUID.randomUUID().toString(), name, "{}")).content
+                                // Build 68 (owner, 06/12): over the link, both versions of an app say which is which and
+                                // which one the owner set the agent to use.
+                                val observed = if (name == "phone_list_apps" && s.link != null)
+                                    runCatching { LinkAppList.annotate(read, android.os.Process.myUid() / 100_000) { GadgetPhoneAccess.agentVersion(context, it) } }.getOrDefault(read)
+                                else read
+                                // Review B, item 8: copies the list showed are remembered, so a copy listed no more reads as unavailable.
+                                if (name == "phone_list_apps" && s.link != null)
+                                    s.androidScreen()?.copiedSoFar?.takeIf { it.isNotEmpty() }?.let { GadgetPhoneAccess.rememberCopyPackages(context, it.toList()) }
                                 if (!scheduler.ger.canUseSlot(sessionOwner)) GerIntentAttempt.Blocked("task_running")
                                 else refusal(s)?.let { GerIntentAttempt.Done(refused(it)) } ?: GerIntentAttempt.Done(observed)
                             }
@@ -716,15 +750,22 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                         }
                         "phone_run" -> batch(s, args, progress, isCancelled)
                         else -> {
-                            val reason = launchBlocker(s, name, args)
+                            // Build 68: which copy of the app this opening uses, before anything checks "in use" on it.
+                            val (routed, copyRefusal) = routeCopy(s, name, args)
+                            if (copyRefusal != null || routed == null) return@attempt GerIntentAttempt.Done(copyRefusal ?: fail("copy_not_found"))
+                            val reason = launchBlocker(s, name, routed)
                             if (reason != null) GerIntentAttempt.Blocked(reason)
                             else if (busy()) GerIntentAttempt.Blocked("task_running")
-                            else action(s, name, args)
+                            else action(s, name, routed, routed = true).also { noteStart(s, name, routed, it) }
                         }
                     }
                 } catch (e: CancellationException) { throw e }
                 catch (e: CommandException) { throw e }
-                catch (_: Exception) { GerIntentAttempt.Done(fail("phone_unavailable", "action_exception")) }
+                catch (e: Exception) {
+                    // Build 68 (diagnosis of 06/12): the exception that escaped the action, in the link's log.
+                    if (link != null) runCatching { GadgetLink.log("link: $name action_exception threw ${ExceptionLine.of(e)}") }
+                    GerIntentAttempt.Done(fail("phone_unavailable", "action_exception"))
+                }
             } finally { lock.unlock() }
         }
         return when (outcome) {
@@ -853,18 +894,113 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * we must independently query the physical screen via the existing Binder
      * visibleOnMainScreen(), which matches startApp's actual ownership gate.
      */
+    /**
+     * Build 68 (pre-mortem of 05/12, item 1): the copy an opening in the agent's window uses, decided in code by
+     * [DirectPhoneCopyRouting] (the owner's switch "o agente usa só a cópia"), never left to the Muse remembering `user`.
+     * Returns the arguments to run with, or a refusal code. Only the link's openings in the agent's window are routed.
+     */
+    private suspend fun routeCopy(s: Session, name: String, args: JsonObject): Pair<JsonObject?, JsonObject?> {
+        if (name != "phone_launch_app" || s.link == null || s.main) return args to null
+        if (DirectPhoneMainLaunch.target(args) != DirectPhoneMainLaunch.Target.Virtual) return args to null
+        val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return args to null
+        val user = (args["user"] as? JsonPrimitive)?.intOrNull
+        val ownUser = android.os.Process.myUid() / 100_000
+        // Build 68 (owner, 06/12): the owner chooses per app which version the agent uses.
+        val version = GadgetPhoneAccess.agentVersion(context, pkg)
+        if (version == AgentAppVersion.Normal && (user == null || user == ownUser)) return JsonObject(args - "user") to null
+        // Without the helper the app cannot see other users: unknown, not "no copy". A reading that fails is unknown too
+        // (review A, item 1): never an empty list.
+        val helperUp = s.shell.helperUp()
+        val copies = if (!helperUp) null
+            else runCatching { readCopies(s) }.getOrNull()?.filter { it.packageName == pkg }?.map { it.userId }
+        if (!copies.isNullOrEmpty()) GadgetPhoneAccess.rememberCopyPackages(context, listOf(pkg))
+        val route = DirectPhoneCopyRouting.route(version, pkg, user, ownUser, copies, GadgetPhoneAccess.knownCopyPackages(context), helperUp)
+        if (route is DirectPhoneCopyRouting.Route.Refuse) {
+            val hint = DirectPhoneCopyRouting.hintUser(route.code, copies)
+            runCatching {
+                GadgetLink.log("link: open_app $pkg@u${user ?: ownUser} copy_refused=${route.code} version=${version.key} ${requestTag(args)} " +
+                    "copies=${copies?.joinToString(",")?.ifEmpty { "none" } ?: "unknown"} helper=${if (helperUp) "up" else "down"}")
+            }
+            return null to buildJsonObject {
+                put("ok", false); put("error", route.code); put("executed", false)
+                if (hint != null) put("useUser", hint)
+            }
+        }
+        val chosen = (route as DirectPhoneCopyRouting.Route.Open).user
+        if (chosen != user) runCatching { GadgetLink.log("link: open_app $pkg routed_to=$pkg@u${chosen ?: ownUser} version=${version.key} ${requestTag(args)}") }
+        return (if (chosen == null) JsonObject(args - "user") else JsonObject(args + ("user" to JsonPrimitive(chosen)))) to null
+    }
+
+    /**
+     * The other copies the helper can open, or null when they cannot be read. The session's screen reads them (and keeps
+     * which packages have one) once it is built; before the first opening it is not, so the helper is asked directly.
+     */
+    private suspend fun readCopies(s: Session): List<com.wangzan101.mika.core.uistate.AppCopy>? {
+        s.androidScreen()?.let { return it.appCopiesOrNull() }
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                com.wangzan101.mika.cap.phone.a11y.AppCopyReader.read(s.shell, launchableApps(context.packageManager, context.packageName))
+            }.getOrNull()
+        }
+    }
+
+    /**
+     * Build 68 (review A, item 5): what the helper did for this opening (background tasks closed or moved on the owner's
+     * screen, which way a copy opened), in the link's log, where the owner can read it without a computer.
+     */
+    private fun noteStart(s: Session, name: String, args: JsonObject, outcome: GerIntentAttempt<JsonObject>? = null) {
+        if (name != "phone_launch_app" || s.main || s.link == null) return
+        val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull ?: return
+        val note = runCatching { s.shell.lastStartNote() }.getOrNull()?.takeIf { it.startsWith("$pkg ") }
+        // Build 68 (diagnosis of 06/12): the note now carries every stage and exception of a copy's opening, so it is longer.
+        if (note != null) runCatching { GadgetLink.log("link: open_app helper: ${note.take(NOTE_LOG_MAX)}") }
+        // Build 68 (owner, 06/12): every opening in one line, with which version (package@user), on which screen, how that
+        // screen was made, who answers on it and how it ended. Fixed words only: never screen content.
+        runCatching {
+            val user = (args["user"] as? JsonPrimitive)?.intOrNull ?: (android.os.Process.myUid() / 100_000)
+            val display = s.display.current?.displayId
+            val result = (outcome as? GerIntentAttempt.Done<*>)?.result as? JsonObject
+            val ok = result?.get("ok") == JsonPrimitive(true)
+            val error = (result?.get("error") as? JsonPrimitive)?.contentOrNull?.takeIf { Regex("[a-z_]{1,40}").matches(it) }
+            GadgetLink.log("link: open_app done $pkg@u$user display=${display ?: "none"} " +
+                "mode=${display?.let { s.shell.displayMode(it) } ?: "unknown"} " +
+                "shell=${display?.let { if (s.shell.ownerOf(it) == ShellOwner.Helper) "helper" else "in_app" } ?: "unknown"} " +
+                "ok=${if (result == null) "unknown" else ok}" + (error?.let { " error=$it" } ?: "") + " ${requestTag(args)}")
+        }
+    }
+
+    /**
+     * Build 68 (review B, item 3): apps the agent handed to the owner's screen (opened there with target main, or a login
+     * moved there) and when. For [HANDED_HOLD_MS] the agent does not open them in its own window, which would close or
+     * take the task the owner is working in; it answers app_in_use_by_user instead.
+     */
+    private val handedToOwner = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    private fun handedRecently(pkg: String): Boolean {
+        val at = handedToOwner[pkg] ?: return false
+        if (SystemClock.uptimeMillis() - at < HANDED_HOLD_MS) return true
+        handedToOwner.remove(pkg, at)
+        return false
+    }
+
     private fun launchBlocker(s: Session, name: String, args: JsonObject): String? {
         if (name != "phone_launch_app") return null
         // On the phone's own screen an app already in front is the normal case, not "in use by the user".
         if (s.main) return null
         // An app held in one of the agent's own windows is not busy elsewhere: the opening brings its window forward.
-        val heldHere = (args["package"] as? JsonPrimitive)?.contentOrNull?.let { pkg -> (s.display as? AgentWindows<*>)?.apps?.contains(pkg) }
+        // Build 68: the windows know packages, not copies; an opening of another copy (user) is always checked below.
+        val heldHere = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { "user" !in args }
+            ?.let { pkg -> (s.display as? AgentWindows<*>)?.apps?.contains(pkg) }
         if (heldHere == true) return null
         // The user using the app on the main screen is no obstacle to opening it there.
         if (DirectPhoneMainLaunch.target(args) == DirectPhoneMainLaunch.Target.Main) return null
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return null
+        // The owner's own copy handed to them a moment ago stays theirs (another copy has tasks of its own).
+        if ("user" !in args && handedRecently(pkg)) return "app_in_use_by_user"
         val shell = s.shell
-        val userId = android.os.Process.myUid() / 100_000
+        // Build 68: another copy (user from phone_list_apps) is judged on its own tasks: the owner using the main copy on
+        // their screen does not block the clone, which has a task of its own and opens in the agent's window.
+        val userId = (args["user"] as? JsonPrimitive)?.intOrNull ?: (android.os.Process.myUid() / 100_000)
         val userVisible = runCatching { shell.visibleOnMainScreen(pkg, userId) }.getOrNull()
         if (userVisible != false) {
             return DirectPhoneLaunchPreflight.blockedCause(
@@ -878,8 +1014,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val owner = directOwner(s.owner)
         val reserved = !scheduler.appFree(pkg, owner, scheduler.ger::isActiveOwner, { true })
         if (reserved) return "app_busy"
-        val display = runCatching { shell.displayOfPackage(pkg) }.getOrNull()
-            ?: return "app_presence_unknown"
+        val display = runCatching {
+            if ("user" in args) shell.displayOfPackageInUser(pkg, userId) else shell.displayOfPackage(pkg)
+        }.getOrNull() ?: return "app_presence_unknown"
         return DirectPhoneLaunchPreflight.blockedCause(
             userVisible = false,
             reservedByOther = false,
@@ -941,7 +1078,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         try {
             // The helper is only an accelerator (trusted display, real key injection): the session never waits for it.
             val inApp = InAppShell(context)
-            val shell = RoutedShell({ services.hub.shell.value }, inApp)
+            // Build 68: the agent's window is the helper's trusted screen whenever the helper is up (the owner's choice);
+            // the app's own screen only without a helper, with build 67's way back (WindowEscape) as its net.
+            val shell = RoutedShell({ services.hub.shell.value }, inApp, preferTrusted = ALWAYS_TRUSTED_SCREEN)
+            // The helper's screen is wanted now: a refusal or an escape on an app screen only needs the screen rebuilt.
+            fun trustedWanted(cause: String) =
+                shell.fallBackToHelperScreen(cause) || (shell.helperUp() && shell.wishMode() == DisplayMode.HelperOwned.word)
             val a11y = withTimeoutOrNull(12_000L) { ScreenAccessibility.instance.filterNotNull().first() }
                 ?: throw IllegalStateException("accessibility unavailable")
             val metrics = context.resources.displayMetrics
@@ -955,33 +1097,56 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // it. It comes back as the session's screen when the helper's screen is lost and the wish returns to
             // app_owned; until then its apps read as in use by another screen, which they are.
             var parkedDisplay: AgentSurface? = null
+            val helperLoss = HelperLoss()
             // One of the agent's windows: a virtual screen made on first use and rebuilt when it dies.
-            fun window() = LazyAgentDisplay(
-                metrics.widthPixels, metrics.heightPixels,
-                unhealthy = { shell.displayHealth(it.displayId) },
-                dispose = { dropped ->
-                    val park = parkedDisplay == null &&
-                        shell.displayMode(dropped.displayId) == DisplayMode.AppOwned.word &&
-                        shell.wishMode() == DisplayMode.HelperOwned.word
-                    if (park) {
-                        parkedDisplay = dropped
-                        runCatching { GadgetLink.log("link: app screen parked display_mode=helper_owned") }
+            fun window(): LazyAgentDisplay {
+                // Build 68 (review B, item 1): with the trusted screen always wanted, an app screen made while the helper was
+                // away is not parked when the helper comes back (its apps then read as busy on "another screen" for good):
+                // the helper's screen is made at once, the app screen's apps are moved onto it, and the app screen goes.
+                var moveFrom: AgentSurface? = null
+                lateinit var slot: LazyAgentDisplay
+                slot = LazyAgentDisplay(
+                    metrics.widthPixels, metrics.heightPixels,
+                    unhealthy = { shell.displayHealth(it.displayId) },
+                    dispose = { dropped ->
+                        val mode = shell.displayMode(dropped.displayId)
+                        // Review B, item 5: the helper's screen died with its helper, and the apps on it closed with it.
+                        if (mode == DisplayMode.HelperOwned.word && !shell.helperUp()) helperLoss.mark()
+                        val toHelper = mode == DisplayMode.AppOwned.word && shell.wishMode() == DisplayMode.HelperOwned.word
+                        val hasApps = toHelper && runCatching { shell.topTaskId(dropped.displayId) }.getOrDefault(-1) >= 0
+                        val park = !ALWAYS_TRUSTED_SCREEN && parkedDisplay == null && toHelper
+                        if (ALWAYS_TRUSTED_SCREEN && hasApps && moveFrom == null) {
+                            moveFrom = dropped
+                            runCatching { GadgetLink.log("link: app screen kept to move its apps display_mode=helper_owned") }
+                            surfaceScope.launch { runCatching { slot.get() } }
+                        } else if (park) {
+                            parkedDisplay = dropped
+                            runCatching { GadgetLink.log("link: app screen parked display_mode=helper_owned") }
+                        } else {
+                            runCatching { dropped.release() }
+                        }
+                    },
+                ) {
+                    val parked = parkedDisplay?.takeIf { shell.wishMode() == DisplayMode.AppOwned.word }
+                    if (parked != null) {
+                        parkedDisplay = null
+                        runCatching { GadgetLink.log("link: app screen restored display_mode=app_owned") }
+                        parked
                     } else {
-                        runCatching { dropped.release() }
+                        val made = AgentDisplay(shell, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
+                            context.getSystemService(DisplayManager::class.java),
+                            // A window behind loses its surface on a screen the app made (build 60): nothing composed.
+                            surfaceSwitch = { id, surface -> inApp.setDisplaySurface(id, surface) })
+                        moveFrom?.let { old ->
+                            moveFrom = null
+                            val moved = moveApps(shell, old.displayId, made.displayId)
+                            runCatching { GadgetLink.log("link: app screen moved $moved apps to display_mode=${shell.displayMode(made.displayId) ?: "unknown"}") }
+                            runCatching { old.release() }
+                        }
+                        made
                     }
-                },
-            ) {
-                val parked = parkedDisplay?.takeIf { shell.wishMode() == DisplayMode.AppOwned.word }
-                if (parked != null) {
-                    parkedDisplay = null
-                    runCatching { GadgetLink.log("link: app screen restored display_mode=app_owned") }
-                    parked
-                } else {
-                    AgentDisplay(shell, metrics.widthPixels, metrics.heightPixels, metrics.densityDpi,
-                        context.getSystemService(DisplayManager::class.java),
-                        // A window behind loses its surface on a screen the app made (build 60): nothing composed.
-                        surfaceSwitch = { id, surface -> inApp.setDisplaySurface(id, surface) })
                 }
+                return slot
             }
             val display: AgentScreenSlot = if (main) {
                 val (w, h) = realScreenSize(metrics.widthPixels, metrics.heightPixels)
@@ -992,11 +1157,23 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 // Build 60: the Muse's own windows, a copy of the phone inside the agent; the principal one in front.
                 AgentWindows(AGENT_WINDOWS, metrics.widthPixels, metrics.heightPixels, ::window,
                     release = { runCatching { it.release() } }, log = { runCatching { GadgetLink.log(it) } },
-                    activate = { screen, on -> (screen as? AgentDisplay)?.setActive(on) })
+                    activate = { screen, on -> (screen as? AgentDisplay)?.setActive(on) },
+                    rebuiltInPlace = { ALWAYS_TRUSTED_SCREEN && it == DisplayHealth.MODE_CHANGED })
             } else window() // MCP bridge sessions keep their single screen
             var physical: AndroidScreen? = null
             val lazy = LazyPhoneScreen(metrics.widthPixels, metrics.heightPixels,
                 listApps = { withContext(Dispatchers.IO) { launchableApps(context.packageManager, context.packageName) } },
+                // Build 69 (field, 06/12 08:42): before the session's first opening builds the screen, the copies are asked
+                // of the helper directly. Without this the list was empty then, so the first opening of a copy in a session
+                // failed as copy_not_found before any screen was made (display=none), and the first phone.list_apps showed
+                // no copy; a later opening, once the screen existed, worked.
+                appCopies = {
+                    if (main) emptyList() else withContext(Dispatchers.IO) {
+                        runCatching {
+                            com.wangzan101.mika.cap.phone.a11y.AppCopyReader.read(shell, launchableApps(context.packageManager, context.packageName))
+                        }.getOrNull().orEmpty()
+                    }
+                },
             ) {
                 AndroidScreen(a11y, if (main) inApp else shell, display,
                     checkOtherTasks = true,
@@ -1014,10 +1191,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     },
                     appAccess = app.appAccess,
                     // Refused on the app's own screen: the helper's trusted screen is the fallback (display_mode in the log).
-                    launchRefused = { !main && shell.fallBackToHelperScreen() },
+                    launchRefused = { !main && trustedWanted("launch_refused") },
                     // Build 67: the app left the app's screen for the owner's by itself (its own next screen is refused on an
                     // untrusted display, see WindowEscape): the same fallback, named apart in the log.
-                    appLeftScreen = { !main && shell.fallBackToHelperScreen(APP_LEFT_SCREEN_CAUSE) },
+                    appLeftScreen = { !main && trustedWanted(APP_LEFT_SCREEN_CAUSE) },
                     escapeNote = { line -> if (link != null) runCatching { GadgetLink.log("link: $line") } },
                     // Keys and the clipboard are the helper's route; without it text goes in by ACTION_SET_TEXT only.
                     entryByKeys = {
@@ -1071,12 +1248,34 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             }
             val releaseBinding: () -> Unit = if (main) { { surfaceScope.cancel() } } else services.sharedShell::release
             return Session(owner, shell, link, { ScreenAccessibility.instance.value === a11y }, { physical }, display, safe, tools, executor, captureVirtualPng, releaseBinding, now,
-                releaseParked = { runCatching { parkedDisplay?.release() }; parkedDisplay = null }, main = main)
+                releaseParked = { runCatching { parkedDisplay?.release() }; parkedDisplay = null }, main = main, helperLoss = helperLoss)
         } catch (e: Exception) {
             surfaceScope.cancel()
             if (!main) services.sharedShell.release()
             throw e
         }
+    }
+
+    /** Review B, item 5: the agent's window died with its helper; the next action that needs the app says so once. */
+    private class HelperLoss {
+        @Volatile private var lost = false
+        fun mark() { lost = true }
+        /** True once after [mark]. */
+        fun take(): Boolean = lost.also { lost = false }
+    }
+
+    /** Moves the tasks of display [from] to [to], top first; how many moved. Bounded: a task that will not move ends it. */
+    private fun moveApps(shell: RoutedShell, from: Int, to: Int): Int {
+        var moved = 0
+        var last = -1
+        repeat(MOVE_APPS_MAX) {
+            val task = runCatching { shell.topTaskId(from) }.getOrDefault(-1)
+            if (task < 0 || task == last) return moved
+            last = task
+            if (!runCatching { shell.moveTask(task, to) }.getOrDefault(false)) return moved
+            moved++
+        }
+        return moved
     }
 
     /**
@@ -1346,8 +1545,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         }
     }
 
-    private suspend fun action(s: Session, external: String, args: JsonObject): GerIntentAttempt<JsonObject> {
+    private suspend fun action(s: Session, external: String, rawArgs: JsonObject, routed: Boolean = false): GerIntentAttempt<JsonObject> {
         val tool = ACTIONS[external] ?: return GerIntentAttempt.Done(fail("unknown_tool"))
+        // Build 68: a batch step opening an app reaches here without the single call's routing; a single call was routed
+        // already and is not read twice (review A, item 8).
+        val (routedArgs, copyRefusal) = if (routed) rawArgs to null else routeCopy(s, external, rawArgs)
+        if (copyRefusal != null || routedArgs == null) return GerIntentAttempt.Done(copyRefusal ?: fail("copy_not_found"))
+        val args = routedArgs
         // A batch step of volume or media (build 61): the phone's, like the single call, never a key on a screen.
         if (external in AUDIO_TOOLS) {
             if (!remoteEnabled(s.link) || !writesEnabled(s.link)) return GerIntentAttempt.Done(fail("write_disabled"))
@@ -1363,6 +1567,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // local authorization (also checked when a batch step reaches it).
             if (s.link == null) return GerIntentAttempt.Done(fail("invalid_target"))
             if ((args["cold"] as? JsonPrimitive)?.contentOrNull == "true") return GerIntentAttempt.Done(fail("cold_on_main_unsupported"))
+            // Build 68: the owner's screen opens the owner's own copy only; another copy (user) opens in the agent's window.
+            if ("user" in args) return GerIntentAttempt.Done(fail("copy_on_main_unsupported"))
             mainLaunchDenial(external, args)?.let { return GerIntentAttempt.Done(gateDenied(it)) }
         }
         if (!remoteEnabled(s.link) || !writesEnabled(s.link))
@@ -1405,7 +1611,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 // A package nothing can open (a wrong name) is refused before any window moves or is made.
                 if ("user" !in args && runCatching { context.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull() == null)
                     return GerIntentAttempt.Done(fail("app_not_found"))
-                (s.display as? AgentWindows<*>)?.prepareOpen(pkg)
+                (s.display as? AgentWindows<*>)?.prepareOpen(pkg, (args["user"] as? JsonPrimitive)?.intOrNull ?: (android.os.Process.myUid() / 100_000))
             }
             // No helper: refuse now and by name, before anything is built or journaled (see [openRefusal]).
             if (s.display.current == null) openRefusal(s)?.let { return GerIntentAttempt.Done(it) }
@@ -1525,6 +1731,17 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         return GerIntentAttempt.Done(result)
     }
 
+    /**
+     * Build 69 (diagnosis of 06/12): the request_id of an opening, for the link's log. A valid one is written as it is (it is
+     * the caller's own key: 8 to 64 of [A-Za-z0-9_-], never screen content); an invalid one only by its length and why, since
+     * it may hold anything.
+     */
+    private fun requestTag(args: JsonObject): String {
+        val raw = (args["request_id"] as? JsonPrimitive)?.contentOrNull ?: return "request_id=missing"
+        requestId(args)?.let { return "request_id=$it" }
+        return "request_id=invalid len=${raw.length}" + if (raw.matches(Regex("[A-Za-z0-9_-]*"))) "" else " chars=bad"
+    }
+
     private fun requestId(args: JsonObject): String? =
         (args["request_id"] as? JsonPrimitive)?.contentOrNull?.takeIf {
             it.length in 8..64 && it.matches(Regex("[A-Za-z0-9_-]+"))
@@ -1549,8 +1766,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     private val devicePortrait by lazy { AndroidDevicePortrait(context) }
 
     /** The apps held in the agent's windows for [owner]'s session, principal first. */
-    private fun agentApps(owner: String): List<String> =
-        (sessions[owner]?.display as? AgentWindows<*>)?.apps?.filterNotNull().orEmpty()
+    private fun agentApps(owner: String): List<Pair<String, Int?>> =
+        (sessions[owner]?.display as? AgentWindows<*>)?.held.orEmpty()
 
     /**
      * Build 61: volume and media through the AudioManager (see [PhoneAudio]). Same request_id contract as the actions: the
@@ -1776,6 +1993,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         s.androidScreen()?.clearNeedsUser()
         handedOver.add(pkg)
         runCatching { GadgetLink.log("link: handed $pkg over to the main screen") }
+        handedToOwner[pkg] = SystemClock.uptimeMillis()
         return true
     }
 
@@ -1801,6 +2019,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     com.wangzan101.mika.core.shell.BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN else null)
             delay(MAIN_VISIBLE_POLL_MS)
         }
+        handedToOwner[pkg] = SystemClock.uptimeMillis()
         buildJsonObject { put("ok", true) }
     }
 
@@ -1814,6 +2033,19 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         const val SCREEN_MAIN = "main"
         /** Build 67: the fallback cause when an app left the app's own screen for the owner's by itself (see WindowEscape). */
         const val APP_LEFT_SCREEN_CAUSE = "app_left_screen"
+        /**
+         * Build 68 (the owner's choice, 05/12): the agent's window is the helper's trusted screen whenever the helper is up,
+         * as in the old bridge. An app's own next screen is refused on the app's untrusted screen and lands on the owner's
+         * (build 67); on the trusted one it stays. The cost: the trusted screen dies with its helper, and the apps on it close.
+         */
+        const val ALWAYS_TRUSTED_SCREEN = true
+        /** Review B, item 3: how long an app handed to the owner's screen stays theirs for the agent's own window. */
+        const val HANDED_HOLD_MS = 5 * 60_000L
+        /** Build 68: the helper's note of one opening, in the link's log (stages and exceptions of a copy's start). */
+        const val NOTE_LOG_MAX = 1_200
+        private const val MOVE_APPS_MAX = 8
+        /** Review B, item 5: the app closed because the agent's window died with its helper; open it again. */
+        const val APP_CLOSED_HELPER_LOST = "app_closed_helper_lost"
         /**
          * Build 60: how long an opening may take before its caller hears `start_app_timeout`. An opening in a new window
          * (make the screen, the helper takes it, the app starts, settles and draws) passed the old 10 s on the device;

@@ -28,7 +28,7 @@ internal class AndroidDevicePortrait(context: Context) {
     private val context = context.applicationContext
     private val audio by lazy { this.context.getSystemService(AudioManager::class.java) }
 
-    fun read(helper: IMikaShell?, agentApps: List<String>): JsonObject = buildJsonObject {
+    fun read(helper: IMikaShell?, agentApps: List<Pair<String, Int?>>): JsonObject = buildJsonObject {
         val power = context.getSystemService(PowerManager::class.java)
         val keyguard = context.getSystemService(KeyguardManager::class.java)
         put("screen", if (power?.isInteractive == true) "on" else "off")
@@ -38,7 +38,19 @@ internal class AndroidDevicePortrait(context: Context) {
             val front = frontPackage(helper)
             if (front != null) put("inFrontOfUser", app(front)) else put("inFrontOfUser", "unknown")
         } else put("inFrontOfUser", "needs_helper")
-        put("agentWindows", buildJsonArray { agentApps.forEach { add(app(it)) } })
+        // Build 68 (owner, 06/12): which version of each app the agent's windows hold (user 0 normal, another user the copy).
+        put("agentWindows", buildJsonArray {
+            val own = android.os.Process.myUid() / 100_000
+            agentApps.forEach { (pkg, user) ->
+                add(buildJsonObject {
+                    app(pkg).forEach { (k, v) -> put(k, v) }
+                    if (user != null) {
+                        put("user", user)
+                        put("profile", if (user == own) "normal" else "copy")
+                    }
+                })
+            }
+        })
         val sessions = sessions(helper)
         if (sessions != null) put("media", PhoneMedia.json(sessions, ::label)) else put("media", "needs_helper")
         runCatching { put("musicActive", audio.isMusicActive) }

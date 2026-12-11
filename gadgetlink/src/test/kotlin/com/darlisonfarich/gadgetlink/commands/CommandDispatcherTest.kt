@@ -382,7 +382,7 @@ class CommandDispatcherTest {
         d.onInvoke(invoke("y", "test.stale"), r.sink)
         d.onInvoke(invoke("z", "test.busy"), r.sink)
         val got = r.await(3).associateBy { it["id"]!!.jsonPrimitive.content }
-        assertEquals(obj("method" to "link.result", "id" to "x", "ok" to false, "error" to "executor_error", "detail" to "IllegalStateException"), got["x"])
+        assertEquals(obj("method" to "link.result", "id" to "x", "ok" to false, "error" to "executor_error", "detail" to "IllegalStateException: ${CommandDispatcher.UNEXPECTED_EXPLANATION}"), got["x"])
         assertFalse(got["x"].toString().contains("SEGREDO"))
         assertEquals("stale_snapshot", got["y"]!!.error())
         assertEquals("app_in_use_by_user", got["z"]!!.error())

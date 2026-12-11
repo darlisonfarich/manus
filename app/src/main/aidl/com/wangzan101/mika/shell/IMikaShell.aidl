@@ -158,6 +158,14 @@ interface IMikaShell {
     byte[] loadAdbKeyCopy() = 61;
     boolean clearAdbKeyCopy() = 62;
 
+    // Build 68 (review A, item 5): one line on what the helper's last app opening did (background tasks closed or moved on
+    // the owner's screen, which way another copy opened), so the app can put it in the link's log. null when there is none
+    // (or an older helper).
+    String lastStartNote() = 63;
+    // Build 68 (review A item 6, review B item 10): whether the helper's screen displayId came out trusted: 1 = yes,
+    // 0 = no (made without the trusted flags because the shell lacks ADD_TRUSTED_DISPLAY), -1 = not the helper's screen.
+    int displayTrusted(int displayId) = 64;
+
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
 }

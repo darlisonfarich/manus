@@ -2,6 +2,8 @@ package com.wangzan101.mika.gadget
 
 import android.content.Context
 import com.wangzan101.mika.MikaApp
+import com.wangzan101.mika.mcp.AgentAppVersion
+import com.wangzan101.mika.mcp.AgentAppVersions
 
 /**
  * Os interruptores PRÓPRIOS do Gadget Link para os comandos phone.* ("link sem burocracia",
@@ -38,6 +40,44 @@ object GadgetPhoneAccess {
 
     /** @return true somente se gravou de verdade (a UI só mostra sucesso com true). */
     fun setWritesEnabled(context: Context, on: Boolean): Boolean = core(context).setWritesEnabled(on)
+
+    /**
+     * Build 68 (dono, 06/12): qual versão de cada app o agente usa quando o app existe duas vezes no celular (Apps duplos,
+     * perfil de trabalho): a normal do dono ou a cópia. Escolha por app em "Qual versão o agente usa"; WhatsApp começa
+     * na cópia, o resto na normal. Só a UI local grava; leitura que falha vira "sem escolha" (vale o padrão).
+     * Quem tinha ligado o interruptor antigo "o agente usa só a cópia" fica com os apps já vistos com cópia na cópia.
+     * Ver [com.wangzan101.mika.mcp.DirectPhoneCopyRouting].
+     */
+    internal fun agentVersion(context: Context, pkg: String): AgentAppVersion =
+        AgentAppVersions.versionFor(pkg, agentVersionChoices(context), legacyAgentUsesCopy(context), knownCopyPackages(context))
+
+    internal fun agentVersionChoices(context: Context): Map<String, AgentAppVersion> =
+        runCatching { AgentAppVersions.parse(prefs(context).getStringSet(KEY_AGENT_VERSIONS, null)) }.getOrDefault(emptyMap())
+
+    /** @return true somente se gravou de verdade. */
+    internal fun setAgentVersion(context: Context, pkg: String, version: AgentAppVersion): Boolean = runCatching {
+        prefs(context).edit().putStringSet(KEY_AGENT_VERSIONS, AgentAppVersions.encode(agentVersionChoices(context) + (pkg to version))).commit()
+    }.getOrDefault(false)
+
+    /** O interruptor da primeira build 68 (um só para todos os apps); só lido, para quem já o tinha ligado. */
+    private fun legacyAgentUsesCopy(context: Context): Boolean =
+        runCatching { prefs(context).getBoolean(KEY_AGENT_USES_COPY, false) }.getOrDefault(false)
+
+    /** Pacotes já vistos com outra cópia: sem o ajudante a lista de cópias não é lida, e isso não pode virar "não tem cópia". */
+    fun knownCopyPackages(context: Context): Set<String> =
+        runCatching { prefs(context).getStringSet(KEY_COPY_PACKAGES, null)?.toSet() }.getOrNull().orEmpty()
+
+    fun rememberCopyPackages(context: Context, packages: Collection<String>) {
+        if (packages.isEmpty()) return
+        val known = knownCopyPackages(context)
+        if (known.containsAll(packages)) return
+        runCatching { prefs(context).edit().putStringSet(KEY_COPY_PACKAGES, known + packages).apply() }
+    }
+
+    private fun prefs(context: Context) = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+    private const val KEY_AGENT_USES_COPY = "link_agent_uses_copy"
+    private const val KEY_COPY_PACKAGES = "link_copy_packages"
+    private const val KEY_AGENT_VERSIONS = "link_agent_versions"
 
     private fun core(context: Context): GadgetPhoneAccessCore {
         val app = context.applicationContext
