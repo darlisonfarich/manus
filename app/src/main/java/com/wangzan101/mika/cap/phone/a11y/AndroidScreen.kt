@@ -12,7 +12,6 @@ import android.content.res.Resources
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.Bitmap
-import java.io.ByteArrayOutputStream
 import android.os.Bundle
 import android.os.SystemClock
 import android.util.Log
@@ -310,9 +309,9 @@ class AndroidScreen(
             if (areas != previous) return@withContext VirtualScreenshot.Stale
             val safe = SecretBitmap.redact(raw, areas) ?: return@withContext VirtualScreenshot.Failed
             try {
-                val out = ByteArrayOutputStream()
-                if (!safe.compress(Bitmap.CompressFormat.PNG, 100, out)) return@withContext VirtualScreenshot.Failed
-                VirtualScreenshot.Png(out.toByteArray())
+                // Build 75: encoder PNG nativo (C++/zlib rápido); fallback Bitmap.compress dentro do FastPngEncoder.
+                val pngBytes = FastPngEncoder.encode(safe) ?: return@withContext VirtualScreenshot.Failed
+                VirtualScreenshot.Png(pngBytes)
             } finally {
                 if (safe !== raw) safe.recycle()
             }
@@ -2705,3 +2704,4 @@ fun launchableApps(pm: android.content.pm.PackageManager, ownPackage: String): L
         .distinctBy { it.first }
         .sortedBy { it.second }
 }
+
