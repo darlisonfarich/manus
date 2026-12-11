@@ -6,6 +6,7 @@ import android.hardware.display.DisplayManager
 import android.os.PowerManager
 import com.darlisonfarich.gadgetlink.commands.CommandException
 import com.darlisonfarich.gadgetlink.commands.ErrorCode
+import com.darlisonfarich.gadgetlink.commands.NowPlaying
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.PhoneServices
 import com.wangzan101.mika.cap.phone.a11y.AndroidScreen
@@ -65,6 +66,7 @@ import com.wangzan101.mika.core.uistate.ScreenJson
 import com.wangzan101.mika.core.uistate.ScreenPort
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
 import com.wangzan101.mika.gadget.GadgetLink
+import com.wangzan101.mika.gadget.GadgetNowPlaying
 import com.wangzan101.mika.gadget.GadgetPhoneAccess
 import com.wangzan101.mika.settings.McpSettings
 import com.wangzan101.mika.task.GerIntentAttempt
@@ -343,6 +345,54 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val session = gadgetSession(link) ?: return null
         val access = app.appAccess.current()
         return "${session.readScope}:${access.revision}:${access.available}:${app.appAccess.sensitiveUi}"
+    }
+
+    /**
+     * Build 70 (phone.now_playing): the replay scope without a virtual session — a media session does not
+     * live in a window, so requiring one (gadgetReadScope) would refuse exactly when nothing is open.
+     * Live lease + the link switches + AppAccess revision/availability + the sensitive-UI guard; any of
+     * them moving revokes a queued or replayed answer, same as the screen reads.
+     */
+    internal fun nowPlayingScope(link: GadgetPhoneLease): String? {
+        val lease = link.scope() ?: return null
+        if (!remoteEnabled(link) || FeatureFlags.get(context).quitRequested()) return null
+        val access = app.appAccess.current()
+        return "$lease:${access.revision}:${access.available}:${app.appAccess.sensitiveUi}"
+    }
+
+    /**
+     * Build 70: what is playing, through the helper's media-session route (the phone.status route), with
+     * the accessibility fallback on the agent's window when there is a session to peek at. No AUDIO_TOOLS
+     * routing and no request_id: this is a read, gated like the other reads, and it never opens a player.
+     */
+    internal suspend fun nowPlayingForGadget(link: GadgetPhoneLease): NowPlaying.Reading {
+        if (!remoteEnabled(link) || FeatureFlags.get(context).quitRequested())
+            throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "remote_access_disabled")
+        val access = app.appAccess.current()
+        val guarded = app.appAccess.sensitiveUi
+        val helper = PhoneServices.of(context).hub.shell.value
+        val raw = withContext(Dispatchers.IO) {
+            GadgetNowPlaying.fromBundle(helper?.let { runCatching { it.mediaSessions() }.getOrNull() })
+        }
+        val agentPackages = agentApps(link.owner).map { it.first }.toSet()
+        val session = sessions[link.owner]?.takeIf { it.link === link && !it.main && it.sourcesCurrent() }
+        val reading = try {
+            GadgetNowPlaying.resolve(raw, agentPackages, access, labelFor = { GadgetNowPlaying.label(context, it) }) {
+                // One checked peek, extracted on the phone; no session, no fallback (and no invented none).
+                session?.let { s -> reader(s).peekOnce { snapshot -> GadgetNowPlaying.fromSnapshot(snapshot, access) { GadgetNowPlaying.label(context, it) } } }
+            }
+        } catch (e: CommandException) {
+            throw e
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Fixed code only: a source exception can carry the title in its message, and it must not
+            // reach the wire or the link log through ExceptionLine.
+            throw CommandException(ErrorCode.EXECUTOR_ERROR, "now_playing_failed")
+        }
+        if (!link.connected || app.appAccess.current() != access || app.appAccess.sensitiveUi != guarded)
+            throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "app_access_changed")
+        return reading
     }
 
     /**
