@@ -47,10 +47,10 @@ número do Teste C é opcional (sem ele, C é pulado) e o recomendado é o núme
 ### Hoje, sem rebuild (adb, mesma identidade shell do ajudante)
 
 ```sh
-tools/lease-diag/lease-diag.sh                 # só Teste A + lista as telas
-tools/lease-diag/lease-diag.sh --display <id-da-tela-do-agente> --reps 5
-tools/lease-diag/lease-diag.sh --display <id> --phone 55DDDNUMERO --reps 5   # inclui Teste C
-tools/lease-diag/lease-diag.sh --dry-run --display <id>                        # só imprime
+bash tools/lease-diag/lease-diag.sh                 # só Teste A + lista as telas
+bash tools/lease-diag/lease-diag.sh --display <id-da-tela-do-agente> --reps 5
+bash tools/lease-diag/lease-diag.sh --display <id> --phone 55DDDNUMERO --reps 5   # inclui Teste C
+bash tools/lease-diag/lease-diag.sh --dry-run --display <id>                        # só imprime
 ```
 
 Pré-condição: WhatsApp aberto uma vez e dono fora dele (task dormindo), tela do agente criada
