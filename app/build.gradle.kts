@@ -18,12 +18,30 @@ android {
         applicationId = "com.darlisonfarich.musemanus"
         minSdk = 30
         targetSdk = 35
-        versionCode = providers.gradleProperty("museManusVersionCode").orNull?.toInt() ?: 74
-        versionName = "0.1.73"
+        versionCode = providers.gradleProperty("museManusVersionCode").orNull?.toInt() ?: 75
+        versionName = "0.1.74"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
         // 关于页版本号后的 Beta 标记;出正式版时改成 false
         buildConfigField("boolean", "BETA", "true")
+
+        // Build 75: encoder PNG nativo (screen_encoder), todas as ABIs (sem abiFilters:
+        // o APK universal segue instalável fora do arm64, como hoje).
+        externalNativeBuild {
+            cmake {
+                cppFlags("-std=c++17", "-O3")
+                targets("mika_screen_encoder")
+            }
+        }
+    }
+
+    // Build 75: primeira lib nativa compilada no build (mikarun segue pré-compilado em jniLibs).
+    ndkVersion = "27.2.12479018"
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     // 沙箱程序只有 arm64 版本(jniLibs/arm64-v8a);APK 不限 ABI,别的设备照常安装、显示「此设备不支持沙箱」。
@@ -150,3 +168,4 @@ dependencies {
 tasks.withType<Test>().configureEach {
     inputs.file(rootProject.file("licenses/THIRD_PARTY_NOTICES.md")).withPropertyName("thirdPartyNotices")
 }
+
