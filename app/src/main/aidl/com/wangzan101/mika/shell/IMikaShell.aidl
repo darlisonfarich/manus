@@ -135,11 +135,13 @@ interface IMikaShell {
     // 助手进程死了屏不受影响,新的助手来了再交一次
     boolean adoptDisplay(int displayId) = 54;
 
-    // Build 64: every media session of the phone, in the system's order (the first gets the media keys), read as shell
-    // (MEDIA_CONTENT_CONTROL). Parallel arrays: "packages" String[], "states" int[] (PlaybackState.STATE_*), "actions"
+    // Build 64: every media session of the phone, in the system's order (the first gets the media keys), read as shell.
+    // Parallel arrays: "packages" String[], "states" int[] (PlaybackState.STATE_*), "actions"
     // long[], "titles"/"artists"/"errors" String[] (null entries allowed). Build 70 adds "positions"/"durations"/
     // "positionUpdatedAts" long[] (ms; -1/0 = unknown; positionUpdatedAts is elapsedRealtime) and "speeds" float[] —
     // an older helper omits them and the app must read them defensively. null when they cannot be read.
+    // Build 71: on this phone the shell lacks MEDIA_CONTENT_CONTROL, so getActiveSessions(null) throws
+    // SecurityException; the helper then reads the same sessions from `dumpsys media_session` instead.
     Bundle mediaSessions() = 55;
     // Build 64: asks packageName's media session to play what query finds (MediaController playFromSearch), with no
     // screen. 0=sent, 1=that app has no session, 2=no helper (the app alone cannot reach other apps' sessions), 3=error.
