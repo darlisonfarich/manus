@@ -226,9 +226,16 @@ object Diagnostics {
             PairingDiscovery.Idle -> "not found / not searching"
         })
         line("connect service", p.connect?.let { c ->
+            // Host rotulado, nunca o IP literal: o sanitize do render apagaria o IP e a linha perderia o sentido.
             fun eps(list: List<com.wangzan101.mika.core.adb.AdbEndpoint>): String =
-                if (list.isEmpty()) "none" else list.take(12).joinToString(",") { "${it.host}:${it.port}" } +
-                    if (list.size > 12) ",+${list.size - 12}" else ""
+                if (list.isEmpty()) "none" else list.take(12).joinToString(",") {
+                    val label = when {
+                        it.host == "127.0.0.1" || it.host == "::1" -> "loopback"
+                        ':' in it.host -> "wifi6"
+                        else -> "wifi"
+                    }
+                    "$label:${it.port}"
+                } + if (list.size > 12) ",+${list.size - 12}" else ""
             "cached ${c.cache}, property ${c.property}, mDNS ${c.mdns}, screen ${c.screen} candidates; " +
                 (if (c.scanned) "scan: ${c.scanOpen} open [${eps(c.scanOpenEndpoints)}], ${c.scanAdb} adb; " else "scan: not run; ") +
                 "manual: " + (c.manualPort?.toString() ?: "no") + "; " +

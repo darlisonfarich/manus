@@ -148,7 +148,7 @@ class DiagnosticsTest {
         val c = ConnectCandidates(0, 0, 0, connected = true, scanned = true, scanOpen = 2, scanAdb = 1,
             manual = true, manualPort = 43000, screen = 1, tried = listOf(wifi, loop), scanOpenEndpoints = listOf(wifi))
         val t = Diagnostics.render(snapshot(connect = c))
-        assertTrue(t, t.contains("connect service: cached 0, property 0, mDNS 0, screen 1 candidates; scan: 2 open [192.168.1.23:43000], 1 adb; manual: 43000; tried: 192.168.1.23:43000,127.0.0.1:43000; connected"))
+        assertTrue(t, t.contains("connect service: cached 0, property 0, mDNS 0, screen 1 candidates; scan: 2 open [wifi:43000], 1 adb; manual: 43000; tried: wifi:43000,loopback:43000; connected"))
         assertTrue(t, Diagnostics.render(snapshot(connect = null)).contains("connect service: not tried in this session"))
     }
 
