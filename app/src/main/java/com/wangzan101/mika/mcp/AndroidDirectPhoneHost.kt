@@ -39,6 +39,7 @@ import com.wangzan101.mika.core.shell.ShellOwner
 import com.wangzan101.mika.core.shell.PhoneAudio
 import com.wangzan101.mika.core.shell.PhoneMedia
 import com.wangzan101.mika.core.shell.TouchOverlays
+import com.wangzan101.mika.core.cap.phone.GesturePacing
 import com.wangzan101.mika.core.uistate.PressKeys
 import com.wangzan101.mika.core.action.ActionRecorder
 import com.wangzan101.mika.core.action.ApprovalSettings
@@ -1295,6 +1296,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     // untrusted display, see WindowEscape): the same fallback, named apart in the log.
                     appLeftScreen = { !main && trustedWanted(APP_LEFT_SCREEN_CAUSE) },
                     escapeNote = { line -> if (link != null) runCatching { GadgetLink.log("link: $line") } },
+                    // Build 78 (velocidade): comando direto do dono (phone.*/macro) sem ritmo humano
+                    // deliberado e com saída cedo da espera pós-toque; tarefa autônoma (TaskRun)
+                    // mantém ritmo humano + espera quieta. Portões (gate/confirmação/tela
+                    // protegida) ficam onde estavam: isto só tira espera, não prova.
+                    pacing = GesturePacing.Instant,
+                    fastDirect = true,
+                    stepTiming = { line -> if (link != null) runCatching { GadgetLink.log("link: $line") } },
                     // Keys and the clipboard are the helper's route; without it text goes in by ACTION_SET_TEXT only.
                     entryByKeys = {
                         !main && (display.current?.displayId?.let { id -> shell.hands(id) == Hands.Complete } ?: shell.helperUp())

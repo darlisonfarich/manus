@@ -14,6 +14,14 @@ import com.wangzan101.mika.cap.phone.display.FrameMath
  *
  * 只差事件安静时按剩余的安静时间睡,普通页面在最后一个事件之后约 [QUIET_MS] 就能返回。
  * 时钟、等待、取帧都由调用方注入,便于在 JVM 上测。
+ *
+ * Build 78 (velocidade, comando direto do dono): com [awaitStableChange] `earlyExit`, mudança da
+ * árvore PROVADA e estável por [EARLY_STABLE_MS] dispensa os [QUIET_MS] de silêncio — a espera
+ * quieta era a maior fatia fixa de cada toque (~400 ms mesmo com a tela já mudada). Só o veredito
+ * "mudou" sai cedo; "não mudou" nunca sai cedo (página lenta pode começar a desenhar depois, e
+ * sair cedo aí faria o chamador repetir o toque às cegas), e mudança só de frame (interface
+ * desenhada à mão) segue a regra clássica. Enquanto a árvore já mudou, nem o frame é amostrado:
+ * a prova é o fingerprint da árvore, não a árvore cheia nem a imagem.
  */
 internal object ChangeWait {
     const val POLL_MS = 150L
@@ -21,11 +29,24 @@ internal object ChangeWait {
     const val CAP_MS = 2_500L
     private const val MIN_SLEEP_MS = 10L
 
+    /** Build 78: de quanto em quanto tempo a saída cedo confere o fingerprint da árvore. */
+    const val EARLY_POLL_MS = 40L
+
+    /** Build 78: fingerprint mudado precisa ficar igual por este tempo pra saída cedo valer. */
+    const val EARLY_STABLE_MS = 80L
+
+    /** Build 78: janela em que a saída cedo procura a mudança da árvore a cada [EARLY_POLL_MS]; depois, ritmo clássico. */
+    const val EARLY_WINDOW_MS = 400L
+
     /**
      * @param frame 当前预览帧的亮度格子,没有画面时为 null(此时只靠控件树和事件安静)
      * @param quietForMs 距最近一次界面事件过了多久
      * @param treeChanged 控件树指纹是否与动作前不同
      * @param beforeFrame 动作前的亮度格子
+     * @param earlyExit Build 78: saída cedo com mudança da árvore provada e estável (comando direto)
+     * @param treeFingerprint fingerprint atual da árvore; obrigatório pra saída cedo valer
+     * @param beforeFingerprint fingerprint da árvore antes da ação
+     * @param onDone chamado uma vez no fim com (espera em ms, saiu cedo?) — tempos por passo pro log
      */
     suspend fun awaitStableChange(
         now: () -> Long,
@@ -34,21 +55,53 @@ internal object ChangeWait {
         quietForMs: () -> Long,
         treeChanged: () -> Boolean,
         beforeFrame: IntArray?,
+        earlyExit: Boolean = false,
+        treeFingerprint: (() -> Long)? = null,
+        beforeFingerprint: Long = 0L,
+        onDone: ((waitedMs: Long, early: Boolean) -> Unit)? = null,
     ): Boolean {
-        val deadline = now() + CAP_MS
+        val start = now()
+        val deadline = start + CAP_MS
+        val early = earlyExit && treeFingerprint != null
         var prev = frame()
-        var wait = POLL_MS
+        var wait = if (early) EARLY_POLL_MS else POLL_MS
+        var changedFp: Long? = null
+        var changedSince = 0L
+        fun done(changed: Boolean, earlyOut: Boolean): Boolean {
+            onDone?.invoke(now() - start, earlyOut)
+            return changed
+        }
         while (true) {
             sleep(minOf(wait, (deadline - now()).coerceAtLeast(0)))
+            if (early) {
+                val fp = treeFingerprint!!()
+                if (fp != beforeFingerprint) {
+                    if (fp == changedFp) {
+                        if (now() - changedSince >= EARLY_STABLE_MS) return done(true, true)
+                    } else {
+                        changedFp = fp
+                        changedSince = now()
+                    }
+                    // Árvore já mudou e ainda assentando: só fingerprint, sem amostrar frame.
+                    if (now() >= deadline) return done(true, false)
+                    wait = EARLY_POLL_MS
+                    continue
+                }
+                changedFp = null
+            }
             val cur = frame()
             val quietFor = quietForMs()
             val quiet = quietFor >= QUIET_MS
-            if (quiet && treeChanged()) return true
+            if (quiet && treeChanged()) return done(true, false)
             val stable = if (prev == null || cur == null) prev == null && cur == null else !FrameMath.differs(prev, cur)
             val frameChanged = FrameMath.differs(beforeFrame, cur)
-            if (quiet && stable && frameChanged) return true
-            if (now() >= deadline) return frameChanged || treeChanged()
-            wait = if (quiet) POLL_MS else minOf(POLL_MS, QUIET_MS - quietFor).coerceAtLeast(MIN_SLEEP_MS)
+            if (quiet && stable && frameChanged) return done(true, false)
+            if (now() >= deadline) return done(frameChanged || treeChanged(), false)
+            wait = when {
+                early && now() - start < EARLY_WINDOW_MS -> EARLY_POLL_MS
+                quiet -> POLL_MS
+                else -> minOf(POLL_MS, QUIET_MS - quietFor).coerceAtLeast(MIN_SLEEP_MS)
+            }
             prev = cur
         }
     }

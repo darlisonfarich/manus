@@ -151,6 +151,15 @@ class AndroidScreen(
     private val appLeftScreen: () -> Boolean = { false },
     /** Build 67: where an escape and what came of it is written (the link's own log in the Muse's session). */
     private val escapeNote: (String) -> Unit = {},
+    /**
+     * Build 78 (velocidade): comando direto do dono (phone.* / phone.macro pelo link), não tarefa
+     * autônoma. Liga a saída cedo do [ChangeWait] (mudança da árvore provada e estável dispensa os
+     * 400 ms de tela quieta); o ritmo do gesto vem em [pacing] (Instant no host direto). Tarefa
+     * autônoma mantém o padrão: espera quieta cheia e ritmo humano.
+     */
+    private val fastDirect: Boolean = false,
+    /** Build 78: uma linha de tempos por passo verificado (ação/espera/saída cedo), pro log do link. */
+    private val stepTiming: (String) -> Unit = {},
 ) : ScreenPort {
     /** 屏还没建时为 -1;只在确认屏已建好之后用。 */
     private val displayId get() = display.current?.displayId ?: -1
@@ -1674,10 +1683,18 @@ class AndroidScreen(
         val escapeFrom = if (parkNeedsUser) _target.value?.takeIf { it.packageName == foregroundTaskPackage() } else null
         val mainBefore = if (escapeFrom != null) mainTopTask() else -1
         val w = armSpillWatch()
+        val stepStart = SystemClock.uptimeMillis()
+        var actionMs = -1L
         val changed = withEventClock { clock ->
             clock.mark()
-            if (action()) awaitChange(clock, beforeTree, beforeFrame) else null
+            val acted = action()
+            actionMs = SystemClock.uptimeMillis() - stepStart
+            if (acted) awaitChange(clock, beforeTree, beforeFrame) else null
         } ?: return ActionResult.Failed("action_failed")
+        // Build 78: tempos do passo no log (ação + espera da prova de mudança), sem conteúdo de tela.
+        if (fastDirect) runCatching {
+            stepTiming("step: action_ms=$actionMs wait_ms=${lastWaitMs} early=$lastWaitEarly changed=$changed total_ms=${SystemClock.uptimeMillis() - stepStart}")
+        }
         // 从挪回来的任务里又打开了一个的,一并算进来
         val profile = adoptFromAdopted(w)
         val spill = takeSpill(w)
@@ -2154,6 +2171,10 @@ class AndroidScreen(
         }
     }
 
+    /** Build 78: espera e saída cedo do último [awaitChange], pra linha de tempos do passo. */
+    @Volatile private var lastWaitMs = -1L
+    @Volatile private var lastWaitEarly = false
+
     /** 等界面稳定后比对指纹(规则见 [ChangeWait]);确认变了立即返回 true。 */
     private suspend fun awaitChange(clock: EventClock, beforeTree: Long, beforeFrame: IntArray?): Boolean =
         ChangeWait.awaitStableChange(
@@ -2163,6 +2184,11 @@ class AndroidScreen(
             quietForMs = clock::quietForMs,
             treeChanged = { treeHash() != beforeTree },
             beforeFrame = beforeFrame,
+            // Build 78: só comando direto sai cedo, e só com fingerprint mudado e estável.
+            earlyExit = fastDirect,
+            treeFingerprint = ::treeHash,
+            beforeFingerprint = beforeTree,
+            onDone = { waitedMs, early -> lastWaitMs = waitedMs; lastWaitEarly = early },
         )
 
     /** 前台不是目标 App、也不是它调起的系统页面或系统选择器时,返回当前前台包名及是否由目标 App 打开。 */
