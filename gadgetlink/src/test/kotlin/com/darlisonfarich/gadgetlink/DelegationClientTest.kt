@@ -693,4 +693,111 @@ class DelegationClientTest {
         assertEquals(Delegation.FailureStage.RESPOSTA_HTTP, t.failureStage)
         assertTrue(t.error!!, t.error!!.contains("HTTP 404"))
     }
+
+    // ---- replay de status sem vínculo (furo do crítico, build 79) ---------------
+    // Status sem pai/message_id/task_id contava sempre: idle/failed do turno anterior,
+    // replayado no subscribe do turno novo, fechava o turno recém-aberto. Agora só conta
+    // depois de atividade vinculada (nossa message.user/reply), e nossa mensagem zera
+    // sawIdle/busy ao abrir o turno.
+
+    @Test fun replayDeStatusSemVinculoAntesDaNossaMensagemNaoFechaTurnoNovo() {
+        startExisting()
+        // Replay do turno anterior, antes da nossa message.user descer.
+        subBody(ev("agent.status", payload = """"activity_code":"idle""""))
+        subBody(ev("task.status", payload = """"status":"failed","error":"turno velho""""))
+        subBody(ev("task.status", payload = """"status":"completed""""))
+        assertEquals(Delegation.State.RUNNING, client.current()!!.state)
+        subBody(note())
+        subBody(ev("delta.message_done", payload = """"message_id":"r1","display_text":"15""""))
+        // O idle de replay não arma o quiet: resposta pronta sozinha não fecha.
+        assertFalse(scheduler.pendingDelays().contains(3_000L))
+        assertEquals(Delegation.State.RUNNING, client.current()!!.state)
+        // Idle DEPOIS da atividade vinculada conta e fecha.
+        subBody(ev("agent.status", payload = """"activity_code":"idle""""))
+        scheduler.fire(3_000)
+        assertEquals(Delegation.State.DONE, client.current()!!.state)
+        assertEquals("15", client.current()!!.answer)
+    }
+
+    @Test fun nossaMensagemZeraBusyDeReplayAoAbrirTurno() {
+        startExisting()
+        // Busy de replay antes da nossa mensagem não pode travar o fechamento depois.
+        subBody(ev("agent.status", payload = """"activity_code":"working","activity_text":"turno velho""""))
+        subBody(note())
+        subBody(ev("delta.message_done", payload = """"message_id":"r1","display_text":"15""""))
+        subBody(ev("agent.status", payload = """"activity_code":"idle""""))
+        scheduler.fire(3_000)
+        assertEquals(Delegation.State.DONE, client.current()!!.state)
+        assertEquals("15", client.current()!!.answer)
+    }
+
+    @Test fun statusSemVinculoSeguradoPreAckTambemNaoFecha() {
+        client.start("quanto é 2+2?")
+        subHead(200)
+        // Replay desce antes do ACK e fica segurado; ao rotear, ainda não há vínculo.
+        subBody(ev("agent.status", payload = """"activity_code":"idle""""))
+        subBody(ev("task.status", payload = """"status":"failed","error":"turno velho""""))
+        subBody(answerEvents("4"))
+        ack()
+        assertEquals(Delegation.State.RUNNING, client.current()!!.state)
+        assertEquals("4", client.current()!!.answer)
+        assertFalse(scheduler.pendingDelays().contains(3_000L))
+        subBody(ev("agent.status", payload = """"activity_code":"idle""""))
+        scheduler.fire(3_000)
+        assertEquals(Delegation.State.DONE, client.current()!!.state)
+        assertEquals("4", client.current()!!.answer)
+    }
+
+    @Test fun statusComPaiEstrangeiroNuncaContaMesmoComTurnoVinculado() {
+        startExisting()
+        subBody(note())
+        subBody(ev("delta.message_done", payload = """"message_id":"r1","display_text":"15""""))
+        subBody(ev("agent.status", payload = """"activity_code":"idle","parent_message_id":"outra""""))
+        subBody(ev("task.status", payload = """"status":"failed","parent_message_id":"outra""""))
+        assertEquals(Delegation.State.RUNNING, client.current()!!.state)
+        assertFalse(scheduler.pendingDelays().contains(3_000L))
+        subBody(ev("agent.status", payload = """"activity_code":"idle""""))
+        scheduler.fire(3_000)
+        assertEquals(Delegation.State.DONE, client.current()!!.state)
+    }
+
+    // ---- held pré-ACK cheio: descarta progresso, nunca falha o turno -------------
+
+    @Test fun heldPreAckCheioDescartaProgressoENaoFalhaTurno() {
+        client.start("quanto é 2+2?")
+        subHead(200)
+        // 100 status de progresso antes do ACK: passa do teto de 64 segurados.
+        repeat(100) {
+            subBody(ev("agent.status", payload = """"activity_code":"working","activity_text":"passo $it""""))
+        }
+        assertEquals(Delegation.State.SENT, client.current()!!.state)
+        // A resposta essencial expulsa progresso segurado e entra.
+        subBody(answerEvents("4"))
+        ack()
+        assertEquals(Delegation.State.RUNNING, client.current()!!.state)
+        assertEquals("4", client.current()!!.answer)
+        subBody(ev("agent.status", payload = """"activity_code":"idle""""))
+        scheduler.fire(3_000)
+        assertEquals(Delegation.State.DONE, client.current()!!.state)
+        assertEquals("4", client.current()!!.answer)
+    }
+
+    @Test fun heldPreAckComTextoDemaisNaoFalhaTurno() {
+        client.start("conta até muito")
+        subHead(200)
+        subBody(note())
+        // Deltas segurados além do teto de texto: os velhos caem, o turno não.
+        val chunk = "x".repeat(4_096)
+        repeat(40) {
+            subBody(ev("delta.text_append", payload = """"message_id":"r1","parent_message_id":"r1","text":"$chunk""""))
+        }
+        subBody(ev("delta.message_done", payload = """"message_id":"r1","display_text":"fim""""))
+        ack()
+        assertEquals(Delegation.State.RUNNING, client.current()!!.state)
+        assertEquals("fim", client.current()!!.answer)
+        subBody(ev("agent.status", payload = """"activity_code":"idle""""))
+        scheduler.fire(3_000)
+        assertEquals(Delegation.State.DONE, client.current()!!.state)
+        assertEquals("fim", client.current()!!.answer)
+    }
 }

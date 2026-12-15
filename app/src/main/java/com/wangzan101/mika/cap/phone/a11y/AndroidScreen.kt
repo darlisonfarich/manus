@@ -178,6 +178,11 @@ class AndroidScreen(
     private val watcherScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var watcherJob: Job? = null
     @Volatile private var watcherDisplayId = -1
+    /** Portão da vigia: carimbo só guarda/serve com assinatura confirmada (ver WatcherGate). */
+    private val watcherGate = WatcherGate()
+    /** Token da vigia vigente; só sob synchronized(this). */
+    private var watcherToken = 0L
+    @Volatile private var watcherIdleJob: Job? = null
     // Contadores do passo, drenados na linha de tempos (capturas cheias × hits, custo do hash).
     private val captureCount = AtomicLong(0)
     private val cacheHitCount = AtomicLong(0)
@@ -193,31 +198,71 @@ class AndroidScreen(
      */
     @Volatile private var watcherLastUseMs = 0L
 
+    /** A vigia está confirmadamente assinada nesta tela (portão aberto e coleta viva)? */
+    private fun watcherConfirmed(id: Int): Boolean =
+        watcherGate.confirmedFor(id) && watcherJob?.isActive == true
+
     private fun ensureEventWatcher(id: Int) {
         if (!fastDirect || id < 0) return
         watcherLastUseMs = SystemClock.uptimeMillis()
-        if (watcherDisplayId == id) return
+        if (watcherDisplayId == id && watcherConfirmed(id)) return
         synchronized(this) {
-            if (watcherDisplayId == id) return
+            if (watcherDisplayId == id && watcherConfirmed(id)) return
+            // Troca de tela, religada pós-idle ou vigia morta: o portão fecha e o eventSeq anda
+            // ANTES de cancelar a antiga — captura no vão nem guarda nem reusa carimbo.
+            val token = watcherGate.begin()
+            watcherToken = token
             watcherJob?.cancel()
+            watcherIdleJob?.cancel()
             watcherDisplayId = id
             eventSeq.incrementAndGet() // a troca em si invalida qualquer captura anterior
-            watcherJob = watcherScope.launch {
-                // Sem uso por um tempo, a vigia se encerra sozinha (sessão acabou, ninguém fecha o
-                // AndroidScreen): a assinatura de eventos não fica viva pra sempre, e a próxima
-                // captura religa a vigia — o eventSeq anda na religada e invalida o cache velho.
-                while (true) {
-                    val alive = withTimeoutOrNull(WATCHER_IDLE_MS) {
-                        a11y.eventsFor(id).collect {
-                            if (it.eventType and IGNORED_EVENTS == 0) eventSeq.incrementAndGet()
-                        }
-                        true
-                    }
-                    if (alive == null && SystemClock.uptimeMillis() - watcherLastUseMs >= WATCHER_IDLE_MS) break
-                    if (alive != null) break
+            // UNDISPATCHED (padrão do withEventClock): o collect assina na hora, nesta thread,
+            // e só suspende esperando evento — quando o launch volta, a assinatura já existe.
+            // Antes era launch assíncrono: carimbo guardado antes da assinatura perdia a
+            // mudança sem troca de janela que caísse no vão (furo do crítico, build 79).
+            val job = watcherScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                a11y.eventsFor(id).collect {
+                    if (it.eventType and IGNORED_EVENTS == 0) eventSeq.incrementAndGet()
                 }
+            }
+            watcherJob = job
+            job.invokeOnCompletion {
                 synchronized(this@AndroidScreen) {
-                    if (watcherDisplayId == id) watcherDisplayId = -1
+                    if (watcherToken == token && watcherGate.end(token)) {
+                        eventSeq.incrementAndGet()
+                        if (watcherDisplayId == id) watcherDisplayId = -1
+                        watcherIdleJob?.cancel()
+                    }
+                }
+            }
+            if (job.isActive && watcherGate.confirm(token, id)) {
+                // A confirmação também invalida: captura lida durante o vão não guarda carimbo
+                // (o eventSeq andou desde o seqBefore dela) e carimbo velho não serve.
+                eventSeq.incrementAndGet()
+            }
+            if (!job.isActive) return
+            // Sem uso por um tempo, a vigia se encerra sozinha (sessão acabou, ninguém fecha o
+            // AndroidScreen): a assinatura de eventos não fica viva pra sempre, e a próxima
+            // captura religa a vigia pelo mesmo caminho confirmado. O desligamento fecha o
+            // portão e invalida ANTES de cancelar a assinatura — sem vão sem vigia com o
+            // portão aberto (era o mesmo furo na religada após o idle).
+            watcherIdleJob = watcherScope.launch {
+                while (true) {
+                    delay(WATCHER_IDLE_MS)
+                    val stop = synchronized(this@AndroidScreen) {
+                        when {
+                            watcherToken != token -> true
+                            SystemClock.uptimeMillis() - watcherLastUseMs < WATCHER_IDLE_MS -> false
+                            else -> {
+                                watcherGate.end(token)
+                                eventSeq.incrementAndGet()
+                                if (watcherDisplayId == id) watcherDisplayId = -1
+                                watcherJob?.cancel()
+                                true
+                            }
+                        }
+                    }
+                    if (stop) break
                 }
             }
         }
@@ -313,6 +358,7 @@ class AndroidScreen(
         if (!register && fastDirect) {
             val stamp = captureCache.reusable(
                 displayId, ScreenAccessibility.windowGeneration(), eventSeq.get(), SystemClock.uptimeMillis(),
+                watcherConfirmed(displayId),
             )
             val hit = cachedSnapshot
             if (stamp != null && hit != null) {
@@ -355,20 +401,27 @@ class AndroidScreen(
         captureCount.incrementAndGet()
         captureMsTotal.addAndGet(SystemClock.uptimeMillis() - captureStart)
         // Só captura estável, sem frame preto e sem relato de abertura de uma vez só entra no
-        // cache; e só se nenhum evento chegou durante a leitura (senão ela já nasceu velha).
+        // cache; só se nenhum evento chegou durante a leitura (senão ela já nasceu velha); e só
+        // com a vigia confirmadamente assinada — carimbo guardado antes da assinatura perdia a
+        // mudança do vão e servia tela velha como nova (furo do crítico, build 79).
         if (fastDirect && !result.changedDuringRead && result.captureError == null &&
             result.opened == null && eventSeq.get() == seqBefore
         ) {
-            cachedSnapshot = result
-            cachedEntries = r.entries
-            captureCache.store(CaptureCache.Stamp(
-                displayId = displayId,
-                generation = ScreenAccessibility.windowGeneration(),
-                hash = r.hash,
-                eventSeq = eventSeq.get(),
-                atMs = SystemClock.uptimeMillis(),
-                frameAtNs = display.current?.lastFrameAt(),
-            ))
+            val stored = captureCache.store(
+                CaptureCache.Stamp(
+                    displayId = displayId,
+                    generation = ScreenAccessibility.windowGeneration(),
+                    hash = r.hash,
+                    eventSeq = eventSeq.get(),
+                    atMs = SystemClock.uptimeMillis(),
+                    frameAtNs = display.current?.lastFrameAt(),
+                ),
+                watcherConfirmed(displayId),
+            )
+            if (stored) {
+                cachedSnapshot = result
+                cachedEntries = r.entries
+            }
         }
         result
     }
@@ -1789,6 +1842,7 @@ class AndroidScreen(
             ensureEventWatcher(displayId)
             captureCache.reusable(
                 displayId, ScreenAccessibility.windowGeneration(), eventSeq.get(), SystemClock.uptimeMillis(),
+                watcherConfirmed(displayId),
             )?.hash ?: treeHash()
         } else treeHash()
         val beforeFrame = frameSignature()

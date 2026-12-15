@@ -22,7 +22,8 @@ import java.util.UUID
  *    progresso (agent.status) e fecham em task.status terminal ou
  *    idle + quiet ([quietMs] sem evento após a resposta pronta). Replay
  *    (seq repetido, turno anterior aposentado, outra session_id, resposta
- *    de outra mensagem) é descartado.
+ *    de outra mensagem) é descartado; status sem vínculo nenhum só conta
+ *    depois de atividade vinculada do turno (nossa message.user/reply).
  * 4. Não existe evento question: WAITING_OWNER só pelo marcador explícito
  *    [Delegation.QUESTION_MARKER] no texto ou portão local. Resposta do dono
  *    é um novo send_chat na mesma side chat (subscribe antes, de novo).
@@ -128,6 +129,13 @@ class DelegationClient(
     // Turno no subscribe.
     private var freshChat = false
     private var afterNote = false
+    /**
+     * Atividade vinculada deste turno já desceu (nossa message.user ou reply nossa): só depois
+     * dela um status sem vínculo nenhum (sem pai/message_id/task_id) conta como nosso. Antes,
+     * é replay do turno anterior (ou estado inicial) e não fecha o turno novo — era o furo do
+     * crítico: idle/failed de replay contava sempre e fechava o turno recém-aberto.
+     */
+    private var turnLinked = false
     private var busy = false
     private var sawIdle = false
     private var taskFinished = false
@@ -221,7 +229,7 @@ class DelegationClient(
         chatOpened = false; pendingChatBody = null
         ackStatus = null; ackEnded = false; ackDone = false
         ackBody.reset(); ackedIds = emptySet()
-        freshChat = false; afterNote = false
+        freshChat = false; afterNote = false; turnLinked = false
         busy = false; sawIdle = false; taskFinished = false
         replies.clear(); ignoredMessageIds.clear()
         runningTaskIds.clear(); observedTaskIds.clear()
@@ -617,23 +625,44 @@ class DelegationClient(
         if (event.taskId != null && event.taskId in retiredIds) return
         if (!ackDone) {
             // Antes do ACK não dá pra vincular: segura (limitado) e roteia
-            // quando o ACK nomear a nossa mensagem.
-            heldTextChars += (event.text?.length ?: 0) + (event.finalText?.length ?: 0)
-            if (held.size >= MAX_HELD_EVENTS || heldTextChars > MAX_ANSWER_CHARS) {
-                subscribePhase = SubscribePhase.CLOSED
-                fail(
-                    current.copy(
-                        state = Delegation.State.FAILED, question = null, gate = null,
-                        failureStage = Delegation.FailureStage.EVENTO_INVALIDO,
-                        error = "eventos demais no subscribe antes do ACK do envio: turno abandonado",
-                    ),
-                )
-                return
-            }
-            held += event
+            // quando o ACK nomear a nossa mensagem. Cheio, descarta progresso
+            // (status/início) — nunca falha o turno por excesso pré-ACK: a
+            // resposta essencial expulsa progresso segurado pra caber.
+            holdBeforeAck(event)
             return
         }
         route(event)
+    }
+
+    /** Progresso descartável no held pré-ACK: status e início de mensagem, nunca a resposta. */
+    private fun isHeldProgress(event: Delegation.ChatEvent): Boolean =
+        event.name == "agent.status" || event.name == "delta.message_start" ||
+            (event.name == "task.status" && event.status == "running")
+
+    private fun heldChars(event: Delegation.ChatEvent): Int =
+        (event.text?.length ?: 0) + (event.finalText?.length ?: 0)
+
+    /**
+     * Segura evento pré-ACK com teto ([MAX_HELD_EVENTS]/[MAX_ANSWER_CHARS]) sem nunca falhar o
+     * turno: progresso que chega com o held cheio cai; evento essencial expulsa o progresso mais
+     * antigo (depois o não-essencial mais antigo, preservando a nossa message.user, que abre o
+     * turno) até caber; se mesmo assim não couber, o próprio evento cai. Sob o monitor.
+     */
+    private fun holdBeforeAck(event: Delegation.ChatEvent) {
+        val chars = heldChars(event)
+        fun fits() = held.size < MAX_HELD_EVENTS && heldTextChars + chars <= MAX_ANSWER_CHARS
+        if (!fits()) {
+            if (isHeldProgress(event)) return
+            while (!fits()) {
+                val evictAt = held.indexOfFirst { isHeldProgress(it) }
+                    .takeIf { it >= 0 }
+                    ?: held.indexOfFirst { it.name != "message.user" }.takeIf { it >= 0 }
+                    ?: return // só sobrou a nossa mensagem: o evento novo cai, o turno não
+                heldTextChars -= heldChars(held.removeAt(evictAt))
+            }
+        }
+        held += event
+        heldTextChars += chars
     }
 
     /** Roteia um evento já vinculado ao ACK: só o que segue a nossa mensagem conta. Sob o monitor. */
@@ -642,18 +671,37 @@ class DelegationClient(
         if (current.terminal || current.state == Delegation.State.WAITING_OWNER) return
         if (event.name == "message.user") {
             // A nossa mensagem abre a resposta; outra mensagem do usuário fecha.
-            afterNote = event.messageId != null && event.messageId in ackedIds
+            val ours = event.messageId != null && event.messageId in ackedIds
+            if (ours) {
+                if (!afterNote) {
+                    // Abertura do turno: idle/busy de replay ou de estado inicial não valem
+                    // pra este turno — zeram aqui, só contam os que descerem daqui pra frente.
+                    sawIdle = false
+                    busy = false
+                }
+                turnLinked = true
+            } else {
+                // Turno de outro usuário no meio: status sem vínculo volta a não contar até
+                // atividade vinculada nossa (reply com pai nosso) reabrir o vínculo.
+                turnLinked = false
+            }
+            afterNote = ours
             return
         }
         val parent = event.parentMessageId
-        // Status sem vínculo nenhum, no subscribe dedicado da side chat, é
-        // do nosso turno (idle/task terminal); status com pai estrangeiro, não.
-        val parentlessStatus = (event.name == "agent.status" || event.name == "task.status") &&
-            parent == null && event.messageId == null
-        val counts = afterNote || parentlessStatus ||
-            (parent != null && parent in ackedIds) ||
+        val linked = (parent != null && (parent in ackedIds || parent in replies)) ||
             (event.messageId != null && event.messageId in replies) ||
-            (parent != null && parent in replies)
+            (event.taskId != null && event.taskId in runningTaskIds)
+        val counts = if (event.name == "agent.status" || event.name == "task.status") {
+            // Status vinculado conta pelo vínculo. Status sem vínculo nenhum (sem
+            // pai/message_id; task_id novo é a tarefa se anunciando) só conta depois de
+            // atividade vinculada do turno (nossa message.user/reply): antes disso é replay
+            // do turno anterior e não fecha o turno novo (furo do crítico, build 79).
+            // Status com pai ou message_id estrangeiro nunca conta.
+            linked || (turnLinked && parent == null && event.messageId == null)
+        } else {
+            afterNote || linked
+        }
         if (!counts) return
         when (event.name) {
             "delta.message_start", "delta.text_append", "delta.message_done", "message.assistant" ->
@@ -694,6 +742,9 @@ class DelegationClient(
             }
             Reply().also { replies[messageId] = it }
         }
+        // Reply nossa é atividade vinculada do turno: daqui pra frente, status sem vínculo
+        // (idle/terminal) conta como nosso.
+        turnLinked = true
         cancelQuiet()
         when (event.name) {
             "delta.text_append" -> {
@@ -978,6 +1029,9 @@ class DelegationClient(
         }
         ackDone = true
         ackedIds = ack.userMessageIds
+        // Chat nova: a reply conta pela posição (afterNote), mas status sem vínculo continua
+        // esperando atividade vinculada (message.user/reply) — idle inicial do subscribe
+        // reaberto não fecha o turno antes da resposta.
         if (freshChat) afterNote = true
         publishRunning("Shaun recebeu a tarefa…")
         // Eventos segurados de antes do ACK, agora vinculados.
