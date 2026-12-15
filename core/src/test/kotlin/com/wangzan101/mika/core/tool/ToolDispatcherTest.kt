@@ -391,8 +391,26 @@ class ToolDispatcherTest {
     }
 
     @Test fun portExceptionBecomesOperationFailed() = runTest {
-        val s = object : ScreenPort by FakeScreen() { override suspend fun back(): ActionResult = throw IllegalStateException("boom") }
-        assertEquals("operation_failed", toolDispatcher(s).execute(call("phone_back")).content.s("error"))
+        // Build 80: a exceção sai nomeada pelo tipo (fio operation_failed:<Classe> + cause), sem a mensagem.
+        val s = object : ScreenPort by FakeScreen() {
+            override suspend fun back(): ActionResult =
+                throw IllegalStateException("boom token=sk-1234567890abcdef alguem@exemplo.com")
+        }
+        val content = toolDispatcher(s).execute(call("phone_back")).content
+        assertEquals("operation_failed:IllegalStateException", content.s("error"))
+        assertEquals("IllegalStateException", content.s("cause"))
+        assertFalse(content.toString(), "sk-" in content.toString())
+        assertFalse(content.toString(), "@" in content.toString())
+        assertFalse(content.toString(), "boom" in content.toString())
+    }
+
+    @Test fun portExceptionOutsideTheAllowlistIsNamedOnlyAsException() = runTest {
+        class SegredoDoDonoException : RuntimeException("nao vaza")
+        val s = object : ScreenPort by FakeScreen() { override suspend fun back(): ActionResult = throw SegredoDoDonoException() }
+        val content = toolDispatcher(s).execute(call("phone_back")).content
+        assertEquals("operation_failed:Exception", content.s("error"))
+        assertEquals("Exception", content.s("cause"))
+        assertFalse(content.toString(), "Segredo" in content.toString())
     }
 
     @Test fun waitClearTextScrollXYAndScreenshot() = runTest {

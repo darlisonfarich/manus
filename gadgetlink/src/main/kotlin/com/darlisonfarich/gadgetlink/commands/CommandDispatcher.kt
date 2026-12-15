@@ -65,7 +65,11 @@ fun interface LocalGate {
     }
 }
 
-/** Uma linha da auditoria local. Nunca leva parâmetros, payload nem detail (podem ecoar conteúdo). */
+/**
+ * Uma linha da auditoria local. Nunca leva parâmetros, payload nem o detail inteiro (podem ecoar conteúdo);
+ * build 80: leva o [detailCode], o token inicial do detail quando ele é um código fixo seguro
+ * (ex.: `window_check_failed`, `IllegalStateException`), para a auditoria não dizer só o código da taxonomia.
+ */
 class InvokeAuditEntry(
     /** id da invocação, só caracteres imprimíveis e no máximo 64. */
     val id: String,
@@ -81,9 +85,12 @@ class InvokeAuditEntry(
     val resultBytes: Int,
     /** Parte de [durationMs] esperando vaga, antes de o handler começar (build 63: a prova mede onde o tempo vai). */
     val waitMs: Long = 0,
+    /** Token seguro do detail (ver [CommandDispatcher.detailCodeOf]); null quando o detail não é um código fixo. */
+    val detailCode: String? = null,
 ) {
     /** O formato das linhas de auditoria do app (campos separados por |, uma linha por evento). */
-    fun line(): String = "$receivedAtMs|$id|$command|$outcome|${durationMs}ms|${resultBytes}B" + if (deduplicated) "|dedup" else ""
+    fun line(): String = "$receivedAtMs|$id|$command|$outcome|${durationMs}ms|${resultBytes}B" +
+        (detailCode?.let { "|detail=$it" } ?: "") + if (deduplicated) "|dedup" else ""
 }
 
 class CommandDispatcher(
@@ -148,6 +155,25 @@ class CommandDispatcher(
                 if (detail != null) put("detail", JsonPrimitive(detail.take(200)))
             },
         )
+
+        /**
+         * Build 80: o código que a auditoria pode guardar do detail — só o token antes de ":" quando ele tem
+         * forma de código fixo nosso (`window_check_failed`, `operation_failed`) ou de tipo de exceção
+         * (`IllegalStateException`). Frase, e-mail, token solto ou texto de tela não têm essa forma e viram null:
+         * a auditoria continua sem conteúdo, mas deixa de ser muda sobre qual falha foi.
+         */
+        fun detailCodeOf(result: JsonObject): String? {
+            val detail = (result["detail"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return null
+            // `operation_failed:<Classe>` inteiro é tipo, não texto: a classe é o diagnóstico.
+            if (OPERATION_FAILED_DETAIL.matches(detail)) return detail
+            val token = detail.substringBefore(':').trim()
+            return token.takeIf { SAFE_DETAIL_CODE.matches(it) || SAFE_EXCEPTION_NAME.matches(it) }
+        }
+
+        private val OPERATION_FAILED_DETAIL = Regex("operation_failed:[A-Z][A-Za-z0-9]{0,63}")
+
+        private val SAFE_DETAIL_CODE = Regex("[a-z][a-z0-9_]{2,63}")
+        private val SAFE_EXCEPTION_NAME = Regex("[A-Z][A-Za-z0-9]{2,63}(Exception|Error)")
 
         /** ASCII imprimível sem o separador "|" (não forja linha nem campo de auditoria) e curto. */
         fun printable(text: String, max: Int = MAX_LOGGED_ID): String =
@@ -334,7 +360,7 @@ class CommandDispatcher(
             if (shut) return answer(reply, id, shownCommand, receivedAt, receivedWall, error(ErrorCode.UNAVAILABLE, "dispatcher closed"))
             if (collision) {
                 rejectedCollisions.incrementAndGet()
-                record(id, shownCommand, receivedWall, nowMs() - receivedAt, ErrorCode.EXECUTOR_ERROR.wire, false, 0)
+                record(id, shownCommand, receivedWall, nowMs() - receivedAt, ErrorCode.EXECUTOR_ERROR.wire, false, 0, detailCode = "id_collision")
                 return
             }
             if (hit != null && spec.replayScope != null) {
@@ -345,7 +371,7 @@ class CommandDispatcher(
                 // Resposta e auditoria sempre fora do lock (o envio cifra). A linha de auditoria só é
                 // enfileirada (não espera nada), e entra antes da resposta para a ordem das linhas seguir a
                 // ordem dos desfechos.
-                record(id, shownCommand, receivedWall, 0, outcomeOf(it.result), true, it.resultBytes)
+                record(id, shownCommand, receivedWall, 0, outcomeOf(it.result), true, it.resultBytes, detailCode = detailCodeOf(it.result))
                 deliver(listOf(reply), id, it.result)
                 return
             }
@@ -369,7 +395,7 @@ class CommandDispatcher(
                 }
                 if (collisionOnJoin) {
                     rejectedCollisions.incrementAndGet()
-                    record(id, shownCommand, receivedWall, nowMs() - receivedAt, ErrorCode.EXECUTOR_ERROR.wire, false, 0)
+                    record(id, shownCommand, receivedWall, nowMs() - receivedAt, ErrorCode.EXECUTOR_ERROR.wire, false, 0, detailCode = "id_collision")
                     return
                 }
                 if (refused) return answer(reply, id, shownCommand, receivedAt, receivedWall, error(ErrorCode.UNAVAILABLE, "too many resends of this id"))
@@ -561,16 +587,16 @@ class CommandDispatcher(
         val ms = nowMs() - invocation.receivedAt
         // Sem vaga até o fim (prazo vencido ou portão negado na fila): todo o tempo foi espera.
         val waitMs = invocation.startedAt.let { if (it >= 0) it - invocation.receivedAt else ms }.coerceIn(0, ms.coerceAtLeast(0))
-        record(invocation.id, invocation.command, invocation.receivedWall, ms, outcome, false, bytes, waitMs)
+        record(invocation.id, invocation.command, invocation.receivedWall, ms, outcome, false, bytes, waitMs, detailCodeOf(final))
         // Cada reenvio que esperou esta execução também é uma invocação auditada (dedup: nada rodou de novo).
-        repeat(replies.size - 1) { record(invocation.id, invocation.command, invocation.receivedWall, ms, outcome, true, bytes, waitMs) }
+        repeat(replies.size - 1) { record(invocation.id, invocation.command, invocation.receivedWall, ms, outcome, true, bytes, waitMs, detailCodeOf(final)) }
         deliver(replies, invocation.id, final)
     }
 
     /** Resposta direta, sem execução e sem cache (recusa antes de qualquer decisão). */
     private fun answer(reply: (JsonObject) -> Boolean, id: JsonElement, command: String, at: Long, wall: Long, result: JsonObject) {
         val bytes = encodedSize(id, result)
-        record(id, command, wall, nowMs() - at, outcomeOf(result), false, bytes)
+        record(id, command, wall, nowMs() - at, outcomeOf(result), false, bytes, detailCode = detailCodeOf(result))
         // Um id gigante faria a própria recusa estourar o orçamento: nesse caso não há resposta possível.
         if (bytes <= maxResultBytes) deliver(listOf(reply), id, result)
     }
@@ -596,9 +622,9 @@ class CommandDispatcher(
     }
 
     /** Enfileira a linha para o executor da auditoria; nunca espera, nunca lança. */
-    private fun record(id: JsonElement, command: String, at: Long, ms: Long, outcome: String, dedup: Boolean, bytes: Int, waitMs: Long = 0) {
+    private fun record(id: JsonElement, command: String, at: Long, ms: Long, outcome: String, dedup: Boolean, bytes: Int, waitMs: Long = 0, detailCode: String? = null) {
         val shown = if (id is JsonPrimitive && id.isString) id.content else id.toString()
-        val entry = InvokeAuditEntry(printable(shown), printable(command), at, ms, outcome, dedup, bytes, waitMs)
+        val entry = InvokeAuditEntry(printable(shown), printable(command), at, ms, outcome, dedup, bytes, waitMs, detailCode)
         try {
             auditor.execute {
                 try {

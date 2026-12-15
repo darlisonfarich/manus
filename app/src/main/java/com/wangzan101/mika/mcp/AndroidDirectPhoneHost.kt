@@ -4,6 +4,7 @@ import android.app.KeyguardManager
 import android.content.Context
 import android.hardware.display.DisplayManager
 import android.os.PowerManager
+import com.darlisonfarich.gadgetlink.DelegationLog
 import com.darlisonfarich.gadgetlink.commands.CommandException
 import com.darlisonfarich.gadgetlink.commands.ErrorCode
 import com.darlisonfarich.gadgetlink.commands.NowPlaying
@@ -1536,7 +1537,29 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val results = mutableListOf<JsonObject>()
     }
 
+    /**
+     * Build 80 (crítico B1): o journal da ação que está repetindo por stale-de-prova. A chave
+     * original (a do request_id do chamador, a que o reconcile lê) só recebe o `completed` no
+     * desfecho final — uma vez só, como a inspeção do journal exige; cada tentativa de retry
+     * tem chave própria derivada. [closed] marca que esse completed já saiu.
+     */
+    private class ProofJournal(val originalKey: String) {
+        var closed = false
+    }
+
     private suspend fun batch(
+        s: Session, args: JsonObject, progress: BatchProgress, cancelled: () -> Boolean,
+    ): GerIntentAttempt<JsonObject> {
+        val outcome = batchInner(s, args, progress, cancelled)
+        // Build 80 (FAILED nunca mudo): a failed batch leaves etapa/motivo in the log. On the gadget link
+        // GadgetPhoneActions.failureLine already writes that line for phone.run_batch; here is the MCP path,
+        // which had none. Blocked is not a failure (nothing ran, the caller retries).
+        if (s.link == null && outcome is GerIntentAttempt.Done && outcome.result["ok"] != JsonPrimitive(true))
+            runCatching { GadgetLink.log(DirectPhoneFailure.line("batch", outcome.result)) }
+        return outcome
+    }
+
+    private suspend fun batchInner(
         s: Session, args: JsonObject, progress: BatchProgress, cancelled: () -> Boolean,
     ): GerIntentAttempt<JsonObject> {
         val id = requestId(args) ?: return GerIntentAttempt.Done(fail("request_id_required"))
@@ -1639,7 +1662,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         return GerIntentAttempt.Done(buildJsonObject {
             put("ok", progress.index == commands.size && progress.results.all { it["ok"] == JsonPrimitive(true) })
             put("results", buildJsonArray { progress.results.forEach { add(it) } })
-            put("completed", progress.index)
+            // Build 80: completed is successes only — progress.index also counts the failed step that
+            // stopped the batch, and that inflated count forced a reconcile where nothing had run.
+            put("completed", DirectPhoneFailure.batchCompleted(progress.results))
         })
     }
 
@@ -1678,13 +1703,22 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // Build 79: uma linha de tempos por passo no log do link (leitura + ação), drenada no fim
         // aconteça o que acontecer — sucesso, recusa ou exceção.
         try {
-            return actionInner(s, external, rawArgs, routed)
+            val outcome = actionInner(s, external, rawArgs, routed)
+            // Build 80 (FAILED nunca mudo): a failed tap/action on the MCP path leaves etapa/motivo too.
+            // On the gadget link GadgetPhoneActions.failureLine writes it (tap, macro step and batch alike),
+            // so logging here as well would only duplicate the line and push older events out of the log.
+            if (s.link == null && outcome is GerIntentAttempt.Done && outcome.result["ok"] != JsonPrimitive(true))
+                runCatching { GadgetLink.log(DirectPhoneFailure.line(external.removePrefix("phone_"), outcome.result)) }
+            return outcome
         } finally {
             s.stepTiming?.drain(external)?.let { line -> runCatching { GadgetLink.log("link: $line") } }
         }
     }
 
-    private suspend fun actionInner(s: Session, external: String, rawArgs: JsonObject, routed: Boolean = false): GerIntentAttempt<JsonObject> {
+    private suspend fun actionInner(
+        s: Session, external: String, rawArgs: JsonObject, routed: Boolean = false,
+        proofAttempt: Int = 0, proofJournal: ProofJournal? = null,
+    ): GerIntentAttempt<JsonObject> {
         val tool = ACTIONS[external] ?: return GerIntentAttempt.Done(fail("unknown_tool"))
         // Build 68: a batch step opening an app reaches here without the single call's routing; a single call was routed
         // already and is not read twice (review A, item 8).
@@ -1714,7 +1748,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             return GerIntentAttempt.Done(fail("write_disabled"))
         // No app-only route for this key and no helper: refuse now, before anything is journaled, and say what is missing.
         if (keyNeedsMissingHelper(s, external, args)) return GerIntentAttempt.Done(fail("helper_required"))
-        if (busy() || !app.resources.ger.canUseSlot(directOwner(s.owner)))
+        // B1: um retry de stale-de-prova é a MESMA ação já comprometida no journal; bloquear
+        // aqui a deixaria pendente sem gesto. As checagens de tela/portão abaixo refazem todas.
+        if (proofAttempt == 0 && (busy() || !app.resources.ger.canUseSlot(directOwner(s.owner))))
             return GerIntentAttempt.Blocked("task_running")
         // Phone, then helper, then screen (see [DirectPhonePreflight]); the opening check is repeated below once
         // the screen exists.
@@ -1771,7 +1807,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             if (s.display.current == null) openRefusal(s)?.let { return GerIntentAttempt.Done(it) }
             try { s.display.get() }
             catch (e: CancellationException) { throw e }
-            catch (_: Exception) { return GerIntentAttempt.Done(displayCreateFailure(s)) }
+            catch (e: Exception) {
+                runCatching { GadgetLink.log(DirectPhoneFailure.threwLine("create", external, e)) }
+                return GerIntentAttempt.Done(displayCreateFailure(s))
+            }
             openRefusal(s)?.let { return GerIntentAttempt.Done(it) }
         }
         // GER PR-6: a presented chat approval token is gate input, not an
@@ -1807,7 +1846,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         if (launchBoundary.isInFlight() || closeAfterLaunch)
             return GerIntentAttempt.Done(fail("launch_in_flight"))
         if (s.link != null && !isLiveGadget(s)) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
-        val key = digest(s.owner + "|" + request)
+        // B1: tentativa inicial na chave do request_id; retry em chave derivada própria, pra
+        // cada tentativa ter seu PENDING/completed sem duplicar marcador na chave original.
+        val key = if (proofAttempt == 0) digest(s.owner + "|" + request)
+            else digest(s.owner + "|" + request + "|proof-retry-" + proofAttempt)
+        val originalKey = proofJournal?.originalKey ?: key
         // The PENDING marker records where an opening went, next to the argument names it always kept. (The
         // completion record keeps its fixed vocabulary: the journal inspection reads it strictly.)
         val audited = clean.keys.sorted().joinToString(",") +
@@ -1863,7 +1906,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     actual
                 }
             } catch (e: CancellationException) { throw e }
-            catch (_: Exception) {
+            catch (e: Exception) {
+                runCatching { GadgetLink.log(DirectPhoneFailure.threwLine("launch", external, e)) }
                 return GerIntentAttempt.Done(uncertain("launch_boundary_exception"))
             }
             return GerIntentAttempt.Done(when (result) {
@@ -1877,22 +1921,58 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             try {
                 // Build 79: execução inteira (juiz + gesto + prova de mudança) como um trecho;
                 // o detalhe interno dela vai na linha "step:" do AndroidScreen.
+                val callId = if (proofAttempt == 0) request else "$request#proof$proofAttempt"
                 if (s.stepTiming != null) s.stepTiming.measure("exec") {
-                    s.executor.run(Part.ToolCall(request, actualTool, executorTool.toString()), Origin.McpTool(sequence))
+                    s.executor.run(Part.ToolCall(callId, actualTool, executorTool.toString()), Origin.McpTool(sequence))
                         .execution().content
-                } else s.executor.run(Part.ToolCall(request, actualTool, executorTool.toString()), Origin.McpTool(sequence))
+                } else s.executor.run(Part.ToolCall(callId, actualTool, executorTool.toString()), Origin.McpTool(sequence))
                     .execution().content
             } finally { chatApprovalSlot.token = null }
         } catch (e: CancellationException) { throw e }
-        catch (_: Exception) { fail("delivery_unknown") }
+        catch (e: Exception) {
+            // Build 80: delivery_unknown was mute — the exception that escaped the executor is named
+            // (etapa + class only, B4) in the log before the answer goes out.
+            runCatching { GadgetLink.log(DirectPhoneFailure.threwLine("executor", external, e)) }
+            fail("delivery_unknown")
+        }
+        // Build 80 (crítico B1): stale-de-prova é não-executado distinguível (executed=false) —
+        // numa tela volátil ele recusava sempre e ainda queimava o request_id no journal. Repete
+        // por dentro, limitado, refazendo preflight + superfície + bind + juiz (a recursão é a
+        // ação inteira) antes de qualquer gesto; tap_xy/key de macro e passo de batch passam
+        // por aqui igual ao toque avulso. Token de aprovação apresentado não repete (uso único).
+        if (DirectPhoneFailure.canRetryProofStale(result, proofAttempt, presentedToken != null)) {
+            if (proofAttempt > 0) audit(key, "completed", "not_applied")
+            val journal = proofJournal ?: ProofJournal(originalKey)
+            runCatching { GadgetLink.log("link: $external proof_stale retry=${proofAttempt + 1}") }
+            delay(DirectPhoneStaleRetry.SETTLE_MS)
+            val outcome = actionInner(s, external, args, routed = true, proofAttempt + 1, journal)
+            if (!journal.closed) {
+                // O retry parou antes do journal dele (superfície/portão/preflight): nada
+                // executou em tentativa nenhuma, e a chave original fecha uma vez só.
+                val done = (outcome as? GerIntentAttempt.Done)?.result
+                audit(originalKey, "completed", when {
+                    done?.get("ok") == JsonPrimitive(true) -> "ok"
+                    done?.get("error") == JsonPrimitive("delivery_unknown") ||
+                        done?.get("executionUnknown") == JsonPrimitive(true) -> "unknown"
+                    else -> "not_applied"
+                })
+                journal.closed = true
+            }
+            return outcome
+        }
         val guardCauseDigest = directPhoneGuardCauseDigest(result, ::digest)
         val completion = buildString {
             append(if (result["ok"] == JsonPrimitive(true)) "ok" else "not_applied")
             guardCauseDigest?.let { append("|guardCauseSha256=").append(it) }
         }
-        if (s.stepTiming != null) s.stepTiming.measureSync("fsync") { audit(key, "completed", completion) }
-        else audit(key, "completed", completion)
-        return GerIntentAttempt.Done(result)
+        if (proofAttempt > 0) audit(key, "completed", completion)
+        if (s.stepTiming != null) s.stepTiming.measureSync("fsync") { audit(originalKey, "completed", completion) }
+        else audit(originalKey, "completed", completion)
+        proofJournal?.closed = true
+        // B1: stale que sobreviveu aos retries internos diz quantos foram (o Gadget lê staleRetries).
+        val finalResult = if (proofAttempt > 0 && DirectPhoneFailure.isProofStale(result))
+            JsonObject(result + ("staleRetries" to JsonPrimitive(proofAttempt))) else result
+        return GerIntentAttempt.Done(finalResult)
     }
 
     /**
@@ -2177,18 +2257,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         put("executionUnknown", true); put("retryable", false)
     }
 
-    private fun surfaceRefusal(e: CommandException): JsonObject = when (e.code) {
-        ErrorCode.APP_IN_USE_BY_USER -> fail("app_in_use_by_user")
-        ErrorCode.STALE_SNAPSHOT -> buildJsonObject {
-            put("ok", false); put("error", "stale_snapshot"); put("executed", false)
-            e.detail?.removePrefix("retries_")?.toIntOrNull()?.takeIf { it > 0 }?.let { put("staleRetries", it) }
-        }
-        ErrorCode.LOCAL_GATE_DENIED -> buildJsonObject {
-            put("ok", false); put("error", e.detail ?: "needs_user"); put("gateDenied", true)
-        }
-        ErrorCode.UNAVAILABLE -> fail("phone_unavailable")
-        else -> fail("surface_check_failed")
-    }
+    private fun surfaceRefusal(e: CommandException): JsonObject = DirectPhoneFailure.surfaceRefusal(e)
 
     private fun fail(code: String, cause: String? = null) = buildJsonObject {
         put("ok", false); put("error", code); put("executed", false)
@@ -2395,5 +2464,92 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             "phone_media" to "phone_press_key",
             "phone_back" to "phone_back",
         )
+    }
+}
+
+/**
+ * Build 80 (FAILED nunca mudo): as traduções e linhas de falha do host, puras e testáveis sem Android.
+ * Motivo só de código fixo ou de tipo de exceção, sanitizado por [DelegationLog]; texto de tela,
+ * argumento, token ou e-mail nunca entra — sem código utilizável, a linha diz `sem_motivo_registrado`.
+ */
+internal object DirectPhoneFailure {
+    private val SAFE_CODE = Regex("[a-z][a-z0-9_]{0,39}")
+    private val OPERATION_FAILED = Regex("operation_failed:[A-Z][A-Za-z0-9]{0,63}")
+
+    /** Sucessos de um batch: o passo que falhou não conta como completed. */
+    fun batchCompleted(results: List<JsonObject>): Int =
+        results.count { it["ok"] == JsonPrimitive(true) }
+
+    /** `link: etapa=<etapa> motivo=<código fixo ou sem_motivo_registrado>` (+ completed quando o resultado traz). */
+    fun line(etapa: String, result: JsonObject): String {
+        // Um batch que parou num passo traz o erro dentro de results, não no topo.
+        val failedStep = ((result["results"] as? JsonArray)?.lastOrNull() as? JsonObject)
+            ?.takeIf { it["ok"] != JsonPrimitive(true) }
+        val source = failedStep ?: result
+        val error = (source["error"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: (result["error"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val cause = (source["cause"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?: (result["cause"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        val motivo = (error?.takeIf { SAFE_CODE.matches(it) || OPERATION_FAILED.matches(it) }
+            ?: cause?.takeIf { SAFE_CODE.matches(it) })
+            ?.let { DelegationLog.safe(it) }?.takeIf { it.isNotBlank() } ?: "sem_motivo_registrado"
+        val completed = (result["completed"] as? JsonPrimitive)?.content?.toIntOrNull()
+        return "link: etapa=${etapa.takeIf { SAFE_CODE.matches(it) } ?: "desconhecida"} motivo=$motivo" +
+            (completed?.let { " completed=$it" } ?: "")
+    }
+
+    /**
+     * Exceção que escapou de uma etapa: etapa + classe, antes da resposta de falha.
+     * Crítico B4: o motivo é SÓ a classe — exceptionSummary levaria a mensagem (que pode ecoar
+     * tela, argumento ou token) pra linha nova, mesmo sanitizada.
+     */
+    fun threwLine(etapa: String, name: String, e: Throwable): String {
+        val cls = e.javaClass.simpleName.ifBlank { "Throwable" }
+        return "link: $name etapa=$etapa threw $cls motivo=$cls"
+    }
+
+    /** Retries internos do stale-de-prova (B1), além da tentativa inicial. */
+    const val MAX_PROOF_RETRIES = 2
+
+    /**
+     * Build 80 (crítico B1): o stale da prova pré-gesto, distinguível e comprovadamente
+     * não-executado (`error=stale_snapshot` + `executed=false`, ver ScreenContext). Qualquer
+     * outro stale/falha — ou stale sem a prova de não-execução — não é isto.
+     */
+    fun isProofStale(result: JsonObject): Boolean =
+        result["ok"] != JsonPrimitive(true) &&
+            (result["error"] as? JsonPrimitive)?.takeIf { it.isString }?.content == "stale_snapshot" &&
+            result["executed"] == JsonPrimitive(false)
+
+    /**
+     * Se o host pode repetir a ação por dentro depois de um stale-de-prova: limitado a
+     * [MAX_PROOF_RETRIES] e nunca com token de aprovação apresentado — o token é de uso único
+     * e a primeira tentativa já pode tê-lo consumido no juiz; repetir recusaria no gate ou,
+     * pior, gastaria uma aprovação que não foi dada pra segunda tentativa. Sem token, cada
+     * retry refaz superfície + bind + juiz antes do gesto, com journal próprio por tentativa.
+     */
+    fun canRetryProofStale(result: JsonObject, attempt: Int, approvalPresented: Boolean): Boolean =
+        isProofStale(result) && attempt < MAX_PROOF_RETRIES && !approvalPresented
+
+    /**
+     * A recusa da checagem de superfície traduzida pro vocabulário do host. Build 80: `window_check_failed`
+     * (a janela não pôde ser conferida) sobrevive com o próprio nome em vez de virar `surface_check_failed`.
+     */
+    fun surfaceRefusal(e: CommandException): JsonObject = when {
+        e.detail == DirectPhoneReads.WINDOW_CHECK_FAILED -> fail(DirectPhoneReads.WINDOW_CHECK_FAILED)
+        e.code == ErrorCode.APP_IN_USE_BY_USER -> fail("app_in_use_by_user")
+        e.code == ErrorCode.STALE_SNAPSHOT -> buildJsonObject {
+            put("ok", false); put("error", "stale_snapshot"); put("executed", false)
+            e.detail?.removePrefix("retries_")?.toIntOrNull()?.takeIf { it > 0 }?.let { put("staleRetries", it) }
+        }
+        e.code == ErrorCode.LOCAL_GATE_DENIED -> buildJsonObject {
+            put("ok", false); put("error", e.detail ?: "needs_user"); put("gateDenied", true)
+        }
+        e.code == ErrorCode.UNAVAILABLE -> fail("phone_unavailable")
+        else -> fail("surface_check_failed")
+    }
+
+    private fun fail(code: String) = buildJsonObject {
+        put("ok", false); put("error", code); put("executed", false)
     }
 }

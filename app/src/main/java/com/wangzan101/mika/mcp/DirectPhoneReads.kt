@@ -145,8 +145,14 @@ internal class DirectPhoneReads(
             (snapshot.hasWindow || snapshot.unreadableApp != null || snapshot.windows.isNotEmpty())
         ) throw CommandException(ErrorCode.STALE_SNAPSHOT)
         // Only a permissive verdict is stored; every refusal above leaves the cache untouched,
-        // so a refusal is always rechecked fresh and never sticks.
-        cache?.store(revision, CheckedVerdictCache.fingerprint(snapshot), protection, nowMs())
+        // so a refusal is always rechecked fresh and never sticks. Build 80 (TOCTOU, same shape
+        // as the capture store): the verdict is stored under the generation from BEFORE the
+        // dumpsys/peek only if it is still the generation after them — a window change during
+        // the check means protection and snapshot may describe different screens, and that
+        // composition must not be cached as one checked verdict.
+        if (generation() == revision) {
+            cache?.store(revision, CheckedVerdictCache.fingerprint(snapshot), protection, nowMs())
+        }
         return snapshot to protection
     }
 

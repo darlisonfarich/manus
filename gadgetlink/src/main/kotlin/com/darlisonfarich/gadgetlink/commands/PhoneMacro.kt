@@ -54,7 +54,9 @@ object PhoneMacro {
     private const val MAX_ROW = 4
     private const val MAX_REPORT = 3
 
-    val OPS = setOf("open_app", "tap_text", "tap_desc", "type_text", "wait_text", "media", "volume", "key", "wait_ms")
+    val OPS = setOf("open_app", "tap_text", "tap_desc", "tap_xy", "type_text", "wait_text", "media", "volume", "key", "wait_ms")
+    /** "tap" é apelido de tap_xy no parse (mesmos campos estritos); o passo guarda o nome canônico. */
+    private val OP_ALIASES = mapOf("tap" to "tap_xy")
     private val MEDIA = setOf("next", "previous", "play_pause")
     private val KEYS = setOf("back", "home", "enter")
     private val MATCHES = setOf("exact", "contains", "prefix")
@@ -82,6 +84,8 @@ object PhoneMacro {
     sealed class Step(val op: String) {
         class OpenApp(val pkg: String, val cold: Boolean?, val target: String?) : Step("open_app")
         class Tap(op: String, val selector: Selector, val timeoutMs: Long) : Step(op)
+        /** Build 80: toque por coordenada normalizada 0–999, sem leitura de árvore (o phone.tap avulso). */
+        class TapXy(val x: Int, val y: Int) : Step("tap_xy")
         class Type(val text: String, val field: Selector?, val enter: Boolean, val timeoutMs: Long) : Step("type_text")
         class WaitText(val selector: Selector, val timeoutMs: Long) : Step("wait_text")
         class Media(val action: String) : Step("media")
@@ -106,11 +110,14 @@ object PhoneMacro {
             "each through the same checked read and gated action path as the single phone.* commands (no round trip " +
             "between steps). Ops: open_app{package,cold?,target?}, tap_text/tap_desc{text|any,match?,role?,index?,timeout_ms?}, " +
             "type_text{text,field?,field_match?,enter?,timeout_ms?}, wait_text{text|any,match?,role?,timeout_ms?}, " +
+            "tap_xy{x,y} (alias tap; normalized 0-999 coordinates, no tree read), " +
             "media{action: next|previous|play_pause}, volume{level: 0-100}, key{key: back|home|enter}, wait_ms{ms}. match: exact (default), " +
             "contains or prefix, case-insensitive; matches are ordered topmost first and contains/prefix take the topmost. " +
-            "An exact-match tap whose text appears on more than one element stops with reason=ambiguous_match unless index " +
-            "picks the occurrence (index=0 is the topmost). " +
-            "Repeating the same tap on an unchanged screen stops with reason=repeated_tap_no_change. \"{{name}}\" in any text is " +
+            "An exact-match tap whose text appears on more than one element taps the single actionable one (a display " +
+            "showing the same text as its button is not ambiguity); with zero or several actionable matches it stops " +
+            "with reason=ambiguous_match unless index picks the occurrence (index=0 is the topmost). " +
+            "Steps are an explicit finite sequence: repeating a tap (same text or same tap_xy point) always executes; " +
+            "a repeat on an unchanged screen is flagged warning=repeated_tap_no_change in that step's result, never blocked. \"{{name}}\" in any text is " +
             "replaced by vars.name. Stops at the first failing step; the error detail names the step, op, completed " +
             "count and reason. Success returns per-step results, the last tapped element and its row, and the optional report.",
         required = linkedMapOf(
@@ -179,7 +186,8 @@ object PhoneMacro {
 
     private fun parseStep(n: Int, o: JsonObject, vars: Map<String, String>): Step {
         val where = "step=$n"
-        val op = str(where, o, "op") ?: throw Invalid("invalid_macro $where field=op")
+        val rawOp = str(where, o, "op") ?: throw Invalid("invalid_macro $where field=op")
+        val op = OP_ALIASES[rawOp] ?: rawOp
         if (op !in OPS) throw Invalid("invalid_macro $where reason=unknown_op")
         return when (op) {
             "open_app" -> {
@@ -191,6 +199,10 @@ object PhoneMacro {
             "tap_text", "tap_desc" -> {
                 checkKeys(where, o, setOf("op", "text", "any", "match", "role", "index", "timeout_ms"))
                 Step.Tap(op, selector(where, o, vars, includeResourceId = op == "tap_desc"), timeout(where, o, DEFAULT_STEP_TIMEOUT_MS))
+            }
+            "tap_xy" -> {
+                checkKeys(where, o, setOf("op", "x", "y"))
+                Step.TapXy(coord(where, o, "x"), coord(where, o, "y"))
             }
             "wait_text" -> {
                 checkKeys(where, o, setOf("op", "text", "any", "match", "role", "index", "timeout_ms"))
@@ -227,6 +239,11 @@ object PhoneMacro {
             }
         }
     }
+
+    /** Coordenada normalizada: inteiro JSON (não string, não fração) em 0–999, como o phone.tap avulso. */
+    private fun coord(where: String, o: JsonObject, key: String): Int =
+        (o[key] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull?.takeIf { it in 0..999 }
+            ?: throw Invalid("invalid_macro $where field=$key")
 
     private fun checkKeys(where: String, o: JsonObject, allowed: Set<String>) {
         if (o.keys.any { it !in allowed }) throw Invalid("invalid_macro $where reason=unknown_field")
@@ -279,7 +296,12 @@ object PhoneMacro {
     // ---------------------------------------------------------------- árvore
 
     /** Um elemento da leitura passiva: só o que a macro precisa. */
-    class Element(val ref: String, val role: String, val name: String, val resourceId: String?, val bounds: List<Int>?, val cx: Int, val cy: Int) {
+    class Element(
+        val ref: String, val role: String, val name: String, val resourceId: String?, val bounds: List<Int>?,
+        val cx: Int, val cy: Int,
+        /** Build 80: clicável/editável e não desabilitado, calculado no core; árvore antiga sem o campo = false. */
+        val actionable: Boolean = false,
+    ) {
         val top get() = bounds?.getOrNull(1) ?: cy
         val bottom get() = bounds?.getOrNull(3) ?: cy
         val left get() = bounds?.getOrNull(0) ?: cx
@@ -323,7 +345,8 @@ object PhoneMacro {
             val center = o["center"] as? JsonObject
             val bounds = (o["bounds"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.intOrNull }?.takeIf { it.size == 4 }
             Element(ref, s(o, "role").orEmpty(), s(o, "name").orEmpty(), s(o, "resourceId"), bounds,
-                (center?.get("x") as? JsonPrimitive)?.intOrNull ?: 0, (center?.get("y") as? JsonPrimitive)?.intOrNull ?: 0)
+                (center?.get("x") as? JsonPrimitive)?.intOrNull ?: 0, (center?.get("y") as? JsonPrimitive)?.intOrNull ?: 0,
+                actionable = (o["actionable"] as? JsonPrimitive)?.booleanOrNull == true)
         }
         val changed = (tree["screenChangedDuringRead"] as? JsonPrimitive)?.booleanOrNull == true
         val hasWindow = (tree["hasWindow"] as? JsonPrimitive)?.booleanOrNull != false
@@ -432,9 +455,30 @@ object PhoneMacro {
                 } catch (f: StepFailed) {
                     trace += step.op to (clock.now() - t0)
                     elapsedMs = clock.now() - start
-                    val reason = f.reason.takeIf { SAFE.matches(it) } ?: f.code.wire
                     return CommandResult.Err(f.code,
-                        "failed_step=${i + 1} op=${step.op} completed=$i/${macro.steps.size} reason=$reason")
+                        "failed_step=${i + 1} op=${step.op} completed=$i/${macro.steps.size} reason=${reasonOf(f)}")
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    throw e
+                } catch (e: java.util.concurrent.CancellationException) {
+                    throw e
+                } catch (e: CommandException) {
+                    // Build 80 (crítico B3): recusa da taxonomia (portão, stale, indisponível) não é
+                    // exceção inesperada — relança com código e detail pro despachante, em vez de
+                    // rebaixar pra macro_exception/executor_error e perder a recusa nomeada.
+                    throw e
+                } catch (e: Error) {
+                    // Error (OOM, linkage) não vira falha de passo: relança, como qualquer handler.
+                    throw e
+                } catch (e: Exception) {
+                    // Build 80: exceção inesperada vira falha nomeada do passo (classe, nunca a mensagem,
+                    // que pode carregar conteúdo de tela) em vez de derrubar o handler sem progresso.
+                    trace += step.op to (clock.now() - t0)
+                    elapsedMs = clock.now() - start
+                    val cls = e.javaClass.simpleName.ifEmpty { e.javaClass.name.substringAfterLast('.') }
+                        .filter { it.isLetterOrDigit() || it == '_' || it == '$' }.ifEmpty { "Unknown" }
+                    return CommandResult.Err(ErrorCode.EXECUTOR_ERROR,
+                        "failed_step=${i + 1} op=${step.op} completed=$i/${macro.steps.size} reason=macro_exception:$cls")
                 }
             }
             elapsedMs = clock.now() - start
@@ -458,6 +502,15 @@ object PhoneMacro {
             return CommandResult.Ok(JsonObject(out))
         }
 
+        /**
+         * Build 80: o código do motivo sobrevive ao detalhe do host ("guard_warning: …", "no_effect; …"):
+         * corta no primeiro ':'/';' ANTES do filtro SAFE, senão todo detalhe com separador virava
+         * reason=executor_error e o código real se perdia. Sem código aproveitável, o wire do erro.
+         */
+        private fun reasonOf(f: StepFailed): String =
+            f.reason.substringBefore(':').substringBefore(';').trim()
+                .takeIf { SAFE.matches(it) } ?: f.code.wire
+
         private fun runStep(step: Step): Map<String, JsonElement> = when (step) {
             is Step.OpenApp -> {
                 lastTapKey = null // outra tela/contexto: o guard de repetição recomeça
@@ -469,11 +522,27 @@ object PhoneMacro {
                 emptyMap()
             }
             is Step.Tap -> {
-                val (el, scr) = tapUntil(step.selector, step.timeoutMs)
+                val (el, scr, repeated) = tapUntil(step.selector, step.timeoutMs)
                 lastTapped = el; lastTappedScreen = scr
-                mapOf("tapped" to JsonPrimitive(clip(el.name)))
+                buildMap {
+                    put("tapped", JsonPrimitive(clip(el.name)))
+                    if (repeated) put("warning", JsonPrimitive("repeated_tap_no_change"))
+                }
+            }
+            is Step.TapXy -> {
+                // Sem readTree: a coordenada vai direto pelo mesmo actRaw/gates do phone.tap avulso.
+                val key = "xy:${step.x},${step.y}"
+                val repeated = key == lastTapKey
+                act("phone.tap", mapOf("x" to JsonPrimitive(step.x), "y" to JsonPrimitive(step.y)))
+                lastTapKey = key
+                lastTapFingerprint = null
+                buildMap {
+                    put("x", JsonPrimitive(step.x)); put("y", JsonPrimitive(step.y))
+                    if (repeated) put("warning", JsonPrimitive("repeated_tap_no_change"))
+                }
             }
             is Step.WaitText -> {
+                lastTapKey = null
                 val el = waitFor(step.selector, step.timeoutMs, "text_not_found")
                 mapOf("found" to JsonPrimitive(clip(el.name)))
             }
@@ -483,7 +552,7 @@ object PhoneMacro {
                 emptyMap()
             }
             is Step.Media -> { lastTapKey = null; act("phone.media", mapOf("action" to JsonPrimitive(step.action))); emptyMap() }
-            is Step.Volume -> { act("phone.volume", mapOf("level" to JsonPrimitive(step.level))); emptyMap() }
+            is Step.Volume -> { lastTapKey = null; act("phone.volume", mapOf("level" to JsonPrimitive(step.level))); emptyMap() }
             is Step.Key -> {
                 lastTapKey = null
                 when (step.key) {
@@ -493,7 +562,7 @@ object PhoneMacro {
                 }
                 emptyMap()
             }
-            is Step.WaitMs -> { sleep(minOf(step.ms, (budgetEnd - clock.now()).coerceAtLeast(0))); emptyMap() }
+            is Step.WaitMs -> { lastTapKey = null; sleep(minOf(step.ms, (budgetEnd - clock.now()).coerceAtLeast(0))); emptyMap() }
         }
 
         /** Cada tentativa de ação tem request_id próprio, derivado do da macro (reenvio idêntico do invoke = mesmos ids). */
@@ -562,10 +631,15 @@ object PhoneMacro {
         }
 
         /**
-         * Build 79, guard de repetição: o último toque que deu certo (alvo + fingerprint da tela
-         * em que ele caiu). Repetir o mesmo toque na mesma tela inalterada é o toque sem efeito
-         * sendo tentado de novo às cegas — para com motivo nomeado em vez de tocar. Tela mudou
-         * (ex.: o dígito entrou na calculadora) = outro fingerprint = toque legítimo, passa.
+         * Build 79/80, repetição: o último toque que deu certo (alvo + fingerprint da tela em que
+         * ele caiu). Build 79 bloqueava repetir o mesmo toque na tela inalterada; build 80 rebaixou
+         * a aviso (warning=repeated_tap_no_change no resultado do passo), nunca bloqueio: a macro é
+         * uma sequência explícita e finita (≤ MAX_STEPS, dentro do orçamento) escrita por quem
+         * chamou — repetir é intenção declarada (7,7,7 na calculadora, mesmo ponto 10×), e o
+         * fingerprint não carrega estados (checked/pressed) nem é leitura pós-toque, então bloquear
+         * gerava falso positivo provado. Loop infinito continua impossível pelo teto de passos e
+         * pelo orçamento; cada ação segue pelos gates do host. Tela mudou = outro fingerprint =
+         * nem aviso. wait_ms/wait_text/volume (e os demais passos não-toque) zeram a marca.
          */
         private var lastTapKey: String? = null
         private var lastTapFingerprint: Long? = null
@@ -574,8 +648,11 @@ object PhoneMacro {
             (selector.texts.joinToString("|") + "#" + selector.match + "#" + (selector.role ?: "") +
                 "#" + selector.index + "#" + el.ref + "#" + el.bounds.toString())
 
-        /** Acha e toca; se a tela mudou entre a leitura e o toque (stale), lê de novo e repete dentro do prazo do passo. */
-        private fun tapUntil(selector: Selector, timeoutMs: Long): Pair<Element, Screen> {
+        /**
+         * Acha e toca; se a tela mudou entre a leitura e o toque (stale), lê de novo e repete dentro
+         * do prazo do passo. O terceiro valor marca repetição na tela inalterada (aviso, não bloqueio).
+         */
+        private fun tapUntil(selector: Selector, timeoutMs: Long): Triple<Element, Screen, Boolean> {
             val end = deadline(timeoutMs)
             lastFailure = null
             while (true) {
@@ -584,13 +661,23 @@ object PhoneMacro {
                 if (s != null) {
                     val all = findAll(selector, s)
                     when {
-                        // Build 79: texto EXATO repetido sem index escolhido não toca no primeiro em
-                        // silêncio — são elementos idênticos pro seletor, escolher um é chute.
-                        // Espera dentro do prazo (a tela pode assentar e desempatar); persistindo, o
-                        // passo para nomeando a ambiguidade. Contains/prefix são multi-match por
-                        // desenho ("a primeira música da lista") e seguem pegando o de cima.
-                        all.size > 1 && !selector.indexGiven && selector.match == Match.EXACT ->
-                            lastFailure = StepFailed(ErrorCode.EXECUTOR_ERROR, "ambiguous_match")
+                        // Build 79/80: texto EXATO repetido sem index escolhido não toca no primeiro em
+                        // silêncio — são elementos idênticos pro seletor, escolher um é chute. Exceção
+                        // build 80: exatamente UM acionável entre os duplicados desempata (o visor "7"
+                        // não-clicável ao lado do botão "7" não é ambiguidade). Zero ou vários
+                        // acionáveis = ambiguidade nomeada como antes: espera dentro do prazo (a tela
+                        // pode assentar e desempatar); persistindo, o passo para nomeando. Contains/
+                        // prefix são multi-match por desenho ("a primeira música da lista") e seguem
+                        // pegando o de cima; index explícito segue mandando na ocorrência.
+                        all.size > 1 && !selector.indexGiven && selector.match == Match.EXACT -> {
+                            val actionable = all.filter { it.actionable }
+                            if (actionable.size == 1) {
+                                lastFailure = null
+                                el = actionable.single()
+                            } else {
+                                lastFailure = StepFailed(ErrorCode.EXECUTOR_ERROR, "ambiguous_match")
+                            }
+                        }
                         else -> {
                             lastFailure = null
                             el = all.getOrNull(selector.index)
@@ -599,13 +686,12 @@ object PhoneMacro {
                 }
                 if (s != null && el != null) {
                     val key = tapKey(selector, el)
-                    if (key == lastTapKey && s.fingerprint == lastTapFingerprint)
-                        throw StepFailed(ErrorCode.EXECUTOR_ERROR, "repeated_tap_no_change")
+                    val repeated = key == lastTapKey && s.fingerprint == lastTapFingerprint
                     when (val r = actRaw("phone.tap", mapOf("ref" to JsonPrimitive(el.ref), "snapshotId" to JsonPrimitive(s.snapshotId!!)))) {
                         is CommandResult.Ok -> {
                             lastTapKey = key
                             lastTapFingerprint = s.fingerprint
-                            return el to s
+                            return Triple(el, s, repeated)
                         }
                         is CommandResult.Err ->
                             if (r.code == ErrorCode.STALE_SNAPSHOT) lastFailure = StepFailed(r.code, r.detail ?: r.code.wire)

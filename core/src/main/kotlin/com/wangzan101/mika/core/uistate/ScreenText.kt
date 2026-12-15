@@ -71,6 +71,9 @@ object ScreenJson {
                 put("name", e.name)
                 put("center", buildJsonObject { put("x", normalize(e.centerX, s.width)); put("y", normalize(e.centerY, s.height)) })
                 put("bounds", JsonArray(e.bounds.map { JsonPrimitive(it) }))
+                // Build 80: can this element actually be acted on (clickable/editable and not disabled)?
+                // Lets a consumer tell a display showing "7" apart from the "7" button next to it.
+                put("actionable", (e.clickable || e.editable) && UiStates.DISABLED !in e.states)
                 e.resourceId?.let { put("resourceId", it) }
                 if (e.hint) put("hint", true)
             })

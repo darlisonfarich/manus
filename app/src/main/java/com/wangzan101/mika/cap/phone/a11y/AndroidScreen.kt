@@ -171,10 +171,36 @@ class AndroidScreen(
 
     // ---- Build 79 (velocidade): cache de captura do comando direto (ver CaptureCache) ----
     private val captureCache = CaptureCache()
-    @Volatile private var cachedSnapshot: ScreenSnapshot? = null
-    @Volatile private var cachedEntries: List<NodeEntry> = emptyList()
-    /** Eventos relevantes desta tela desde que a sessão direta começou a vigiar; andou = relê. */
-    private val eventSeq = AtomicLong(0)
+
+    /**
+     * Build 80: carimbo + snapshot + nós num holder só, trocado atomicamente. Antes eram três
+     * campos voláteis separados: peek concorrente podia ver o carimbo novo com o snapshot velho
+     * e servir a composição como se fosse a mesma captura. Hit só vale se o carimbo do holder
+     * for o MESMO objeto que o cache declarou reusável.
+     */
+    private class CachedCapture(
+        val stamp: CaptureCache.Stamp, val snapshot: ScreenSnapshot, val entries: List<NodeEntry>,
+    )
+    @Volatile private var cachedCapture: CachedCapture? = null
+
+    /**
+     * Limpa carimbo e captura guardada juntos; toda ação executada passa por aqui (build 80).
+     * Crítico B2: as escritas que não passam pelo [verified] (digitar/colar/limpar/abrir app/
+     * share/view/comando de sistema/foco) limpam em `finally` nas suas entradas — sucesso, falha
+     * nomeada e exceção inclusive — senão a captura pré-escrita servia o passo seguinte como atual.
+     */
+    private fun clearCaptureCache() {
+        captureCache.clear()
+        cachedCapture = null
+    }
+
+    /**
+     * Build 80: a última rota de toque tentada (click_action|gesture|inject_stroke|inject_tap|
+     * scroll_action|inject_key), pra falha nomear a rota: `action_failed_<rota>` em vez do
+     * `action_failed` pelado que virava executor_error sem dizer onde quebrou. Ações desta tela
+     * são sequenciais (mutex do host / tarefa única); volátil basta.
+     */
+    @Volatile private var lastActionRoute: String? = null
     private val watcherScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var watcherJob: Job? = null
     @Volatile private var watcherDisplayId = -1
@@ -191,10 +217,12 @@ class AndroidScreen(
     private val hashMsTotal = AtomicLong(0)
 
     /**
-     * Vigia permanente dos eventos desta tela (só no caminho direto): é ela que invalida o cache
-     * de captura no instante em que algo mexe, sem andar a árvore pra conferir. Tela trocou
-     * (display refeito) = vigia nova; o carimbo do cache também guarda o display, então captura
-     * da tela antiga nunca serve na nova.
+     * Vigia permanente dos eventos desta tela (só no caminho direto): o portão dela decide se
+     * carimbo guarda/serve. Quem invalida é o seq SÍNCRONO do callback
+     * ([ScreenAccessibility.eventSeq], build 80) — o coletor daqui não anda contador nenhum,
+     * então atraso/descarte dele não segura tela velha. Tela trocou (display refeito) = vigia
+     * nova; o carimbo do cache também guarda o display, então captura da tela antiga nunca
+     * serve na nova.
      */
     @Volatile private var watcherLastUseMs = 0L
 
@@ -208,38 +236,36 @@ class AndroidScreen(
         if (watcherDisplayId == id && watcherConfirmed(id)) return
         synchronized(this) {
             if (watcherDisplayId == id && watcherConfirmed(id)) return
-            // Troca de tela, religada pós-idle ou vigia morta: o portão fecha e o eventSeq anda
-            // ANTES de cancelar a antiga — captura no vão nem guarda nem reusa carimbo.
+            // Troca de tela, religada pós-idle ou vigia morta: o portão fecha ANTES de cancelar
+            // a antiga — captura no vão nem guarda nem reusa carimbo. (Build 80: sem incremento
+            // artificial de seq; o contador síncrono do callback contou o vão inteiro, e o
+            // carimbo velho só volta a servir se nenhum evento relevante caiu nele.)
             val token = watcherGate.begin()
             watcherToken = token
             watcherJob?.cancel()
             watcherIdleJob?.cancel()
             watcherDisplayId = id
-            eventSeq.incrementAndGet() // a troca em si invalida qualquer captura anterior
             // UNDISPATCHED (padrão do withEventClock): o collect assina na hora, nesta thread,
             // e só suspende esperando evento — quando o launch volta, a assinatura já existe.
             // Antes era launch assíncrono: carimbo guardado antes da assinatura perdia a
             // mudança sem troca de janela que caísse no vão (furo do crítico, build 79).
+            // A assinatura continua existindo (é ela que o portão confirma); o coletor não
+            // invalida nada — build 80, quem conta é o callback síncrono.
             val job = watcherScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                a11y.eventsFor(id).collect {
-                    if (it.eventType and IGNORED_EVENTS == 0) eventSeq.incrementAndGet()
-                }
+                a11y.eventsFor(id).collect { }
             }
             watcherJob = job
             job.invokeOnCompletion {
                 synchronized(this@AndroidScreen) {
                     if (watcherToken == token && watcherGate.end(token)) {
-                        eventSeq.incrementAndGet()
                         if (watcherDisplayId == id) watcherDisplayId = -1
                         watcherIdleJob?.cancel()
                     }
                 }
             }
-            if (job.isActive && watcherGate.confirm(token, id)) {
-                // A confirmação também invalida: captura lida durante o vão não guarda carimbo
-                // (o eventSeq andou desde o seqBefore dela) e carimbo velho não serve.
-                eventSeq.incrementAndGet()
-            }
+            // Confirmação abre o portão; captura lida durante o vão não guardou carimbo (portão
+            // fechado no store) e carimbo anterior só serve se o seq síncrono não andou no vão.
+            if (job.isActive) watcherGate.confirm(token, id)
             if (!job.isActive) return
             // Sem uso por um tempo, a vigia se encerra sozinha (sessão acabou, ninguém fecha o
             // AndroidScreen): a assinatura de eventos não fica viva pra sempre, e a próxima
@@ -255,7 +281,6 @@ class AndroidScreen(
                             SystemClock.uptimeMillis() - watcherLastUseMs < WATCHER_IDLE_MS -> false
                             else -> {
                                 watcherGate.end(token)
-                                eventSeq.incrementAndGet()
                                 if (watcherDisplayId == id) watcherDisplayId = -1
                                 watcherJob?.cancel()
                                 true
@@ -357,26 +382,32 @@ class AndroidScreen(
         // registro de nós fica exatamente a de uma captura nova, só a andada na árvore é pulada.
         if (!register && fastDirect) {
             val stamp = captureCache.reusable(
-                displayId, ScreenAccessibility.windowGeneration(), eventSeq.get(), SystemClock.uptimeMillis(),
-                watcherConfirmed(displayId),
+                displayId, ScreenAccessibility.windowGeneration(), ScreenAccessibility.eventSeq(),
+                SystemClock.uptimeMillis(), watcherConfirmed(displayId),
             )
-            val hit = cachedSnapshot
+            // Só o holder do MESMO carimbo serve (build 80): carimbo novo + snapshot velho de
+            // um store concorrente não compõem uma captura que nunca existiu.
+            val hit = cachedCapture?.takeIf { it.stamp === stamp }
             if (stamp != null && hit != null) {
                 // Frame novo desde a captura: o preto é reconferido (frame igual = veredito igual).
                 val frameNow = display.current?.lastFrameAt()
                 if (frameNow == stamp.frameAtNs || !frameServable() || frameBlack() != true) {
                     cacheHitCount.incrementAndGet()
-                    val snap = NodeSnapshot(snapshotId(), cachedEntries)
+                    val snap = NodeSnapshot(snapshotId(), hit.entries)
                     candidate(snap)
-                    return@withContext hit.copy(snapshotId = snap.id)
+                    return@withContext hit.snapshot.copy(snapshotId = snap.id)
                 }
-                captureCache.clear()
+                clearCaptureCache()
             }
         }
         val captureStart = SystemClock.uptimeMillis()
         // 上一个动作过了一会儿才开到用户主屏上的:先挪回来再读(只在模型要读的这一屏上做,不在判效果的那一眼里做)
         val late = if (register) lateSpill() else null
-        val seqBefore = eventSeq.get()
+        // Build 80 (TOCTOU): tela/generation/seq de ANTES da leitura; o store exige os mesmos
+        // depois e carimba estes, nunca os valores novos sobre a árvore velha.
+        val displayBefore = displayId
+        val generationBefore = ScreenAccessibility.windowGeneration()
+        val seqBefore = ScreenAccessibility.eventSeq()
         val r = read()
         val after = treeHash()
         val foreground = if (r.topPackage == null) foregroundTaskPackage() else null
@@ -401,27 +432,22 @@ class AndroidScreen(
         captureCount.incrementAndGet()
         captureMsTotal.addAndGet(SystemClock.uptimeMillis() - captureStart)
         // Só captura estável, sem frame preto e sem relato de abertura de uma vez só entra no
-        // cache; só se nenhum evento chegou durante a leitura (senão ela já nasceu velha); e só
+        // cache; só se tela/generation/seq forem os mesmos de antes da leitura (build 80,
+        // TOCTOU — evento durante a leitura faz a captura nascer velha e ela não entra); e só
         // com a vigia confirmadamente assinada — carimbo guardado antes da assinatura perdia a
         // mudança do vão e servia tela velha como nova (furo do crítico, build 79).
-        if (fastDirect && !result.changedDuringRead && result.captureError == null &&
-            result.opened == null && eventSeq.get() == seqBefore
-        ) {
-            val stored = captureCache.store(
-                CaptureCache.Stamp(
-                    displayId = displayId,
-                    generation = ScreenAccessibility.windowGeneration(),
-                    hash = r.hash,
-                    eventSeq = eventSeq.get(),
-                    atMs = SystemClock.uptimeMillis(),
-                    frameAtNs = display.current?.lastFrameAt(),
-                ),
-                watcherConfirmed(displayId),
+        if (fastDirect && !result.changedDuringRead && result.captureError == null && result.opened == null) {
+            val stored = captureCache.storeChecked(
+                displayBefore = displayBefore, displayAfter = displayId,
+                generationBefore = generationBefore,
+                generationAfter = ScreenAccessibility.windowGeneration(),
+                hash = r.hash,
+                seqBefore = seqBefore, seqAfter = ScreenAccessibility.eventSeq(),
+                atMs = SystemClock.uptimeMillis(),
+                frameAtNs = display.current?.lastFrameAt(),
+                watcherConfirmed = watcherConfirmed(displayBefore),
             )
-            if (stored) {
-                cachedSnapshot = result
-                cachedEntries = r.entries
-            }
+            if (stored != null) cachedCapture = CachedCapture(stored, result, r.entries)
         }
         result
     }
@@ -664,7 +690,10 @@ class AndroidScreen(
         collected
     }
 
-    override suspend fun systemCommand(command: String): SystemCommandResult? = withContext(Dispatchers.IO) {
+    override suspend fun systemCommand(command: String): SystemCommandResult? =
+        try { systemCommandInner(command) } finally { clearCaptureCache() }
+
+    private suspend fun systemCommandInner(command: String): SystemCommandResult? = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext null
         val result = shell.runSystemCommand(displayId, command)
         SystemCommandResult(result.getInt("exitCode", -1), result.getString("output").orEmpty())
@@ -699,8 +728,11 @@ class AndroidScreen(
 
     // 双击只能是一次手势里的两笔:分两次下发,中间的回调延迟可能超过系统认双击的时限
     private suspend fun doubleTapAt(at: Pair<Int, Int>): Boolean {
-        delay(pacing.approach())
-        return a11y.taps(displayId, at.first.toFloat(), at.second.toFloat(), 2, pacing.doublePress(), pacing.doubleGap())
+        lastActionRoute = "gesture"
+        try {
+            delay(pacing.approach())
+            return a11y.taps(displayId, at.first.toFloat(), at.second.toFloat(), 2, pacing.doublePress(), pacing.doubleGap())
+        } finally { clearCaptureCache() }
     }
 
     override suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): ActionResult = withContext(Dispatchers.IO) {
@@ -714,6 +746,7 @@ class AndroidScreen(
         verified {
             // 一根手指照着画好的路径走,按节奏排快慢;几根手指一起动的只让时长浮动一点
             if (paths.size == 1) return@verified drag(paths.single(), durationMs, bow = false)
+            lastActionRoute = "gesture"
             delay(pacing.approach())
             a11y.gesture(displayId, paths.map(::pathOf), pacing.duration(durationMs))
         }
@@ -738,7 +771,7 @@ class AndroidScreen(
             return@withContext if (r is ActionResult.Ok && relocatedTo != null) r.copy(relocated = true, relocatedTo = relocatedTo) else r
         }
         val action = if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-        verified(relocatedTo = relocatedTo) { node.performAction(action) }
+        verified(relocatedTo = relocatedTo) { lastActionRoute = "scroll_action"; node.performAction(action) }
     }
 
     /**
@@ -763,7 +796,7 @@ class AndroidScreen(
 
     override suspend fun back(): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
-        verified { shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
+        verified { lastActionRoute = "inject_key"; shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
     }
 
     override suspend fun pressKey(keyCode: Int): ActionResult = withContext(Dispatchers.IO) {
@@ -772,7 +805,7 @@ class AndroidScreen(
             pressScopedKey(keyCode)
         } else {
             var injected: Boolean? = null
-            val result = verified { shell.injectKey(displayId, keyCode).also { injected = it } }
+            val result = verified { lastActionRoute = "inject_key"; shell.injectKey(displayId, keyCode).also { injected = it } }
             if (injected == false) ActionResult.Failed(PressKeys.keyFailure(false, false)!!) else result
         }
     }
@@ -785,7 +818,8 @@ class AndroidScreen(
         val beforePackage = foregroundTaskPackage()
         val beforeVolume = musicVolumeState()
         val w = armSpillWatch()
-        if (!shell.injectKey(displayId, keyCode)) return ActionResult.Failed(PressKeys.keyFailure(false, false)!!)
+        val injected = try { shell.injectKey(displayId, keyCode) } finally { clearCaptureCache() }
+        if (!injected) return ActionResult.Failed(PressKeys.keyFailure(false, false)!!)
         delay(SCOPED_KEY_SETTLE_MS)
         waitStable(SCOPED_KEY_SETTLE_MS)
         val afterTask = runCatching { shell.topTaskId(displayId) }.getOrDefault(-1)
@@ -815,7 +849,10 @@ class AndroidScreen(
             ?.takeIf { it.current >= 0 && it.max >= 0 }
     }.getOrNull()
 
-    override suspend fun typeText(ref: String?, snapshotId: String?, text: String): ActionResult = withContext(Dispatchers.IO) {
+    override suspend fun typeText(ref: String?, snapshotId: String?, text: String): ActionResult =
+        try { typeTextInner(ref, snapshotId, text) } finally { clearCaptureCache() }
+
+    private suspend fun typeTextInner(ref: String?, snapshotId: String?, text: String): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
         val found = when (val f = findField(ref, snapshotId)) {
             is Field.Found -> f
@@ -831,7 +868,7 @@ class AndroidScreen(
         val original = FieldShape.of(field)
         var focusUncertain = false
         if (!field.isFocused) {
-            field.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            try { field.performAction(AccessibilityNodeInfo.ACTION_FOCUS) } finally { clearCaptureCache() }
             field.refresh()
             // ACTION_FOCUS 的返回值和焦点标志都可能不可靠:没确认拿到焦点时,再按普通输入框点一下。
             if (!field.isFocused) {
@@ -897,6 +934,7 @@ class AndroidScreen(
             },
             secret = field.isPassword,
         )
+        clearCaptureCache() // escrita executada limpa o cache, como qualquer ação (build 80)
         val hint = listOfNotNull(
             HINT_TAPPED_TO_FOCUS.takeIf { found.tapped },
             HINT_FOCUS_UNCONFIRMED.takeIf { focusUncertain },
@@ -908,7 +946,10 @@ class AndroidScreen(
         ok(verification = reported, hint = hint, secret = field.isPassword, relocatedTo = found.relocatedTo)
     }
 
-    override suspend fun clearText(ref: String?, snapshotId: String?): ActionResult = withContext(Dispatchers.IO) {
+    override suspend fun clearText(ref: String?, snapshotId: String?): ActionResult =
+        try { clearTextInner(ref, snapshotId) } finally { clearCaptureCache() }
+
+    private suspend fun clearTextInner(ref: String?, snapshotId: String?): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
         val found = when (val f = findField(ref, snapshotId, tapToFocus = false)) {
             is Field.Found -> f
@@ -926,7 +967,7 @@ class AndroidScreen(
             null -> ActionResult.Failed(PASTE_UNAVAILABLE, HINT_PASTE_BLOCKED)
             AsciiTextKeys.NOT_SENT -> ActionResult.Failed("action_failed")
             else -> {
-                val result = verified(relocatedTo = found.relocatedTo) { true }
+                val result = verified(relocatedTo = found.relocatedTo, proof = false) { true }
                 if (cleared == AsciiTextKeys.UNCONFIRMED && result is ActionResult.Ok) result.copy(
                     verification = Verification.UNKNOWN,
                     hint = "The clear action did not confirm delivery. Read the field before trying again.",
@@ -984,6 +1025,10 @@ class AndroidScreen(
 
     /** 显式点中的自绘编辑器的硬件按键降级:先确认全选已投递,再输入 ASCII,不在粘贴之后重放。 */
     private suspend fun typeWithKeys(
+        anchor: AccessibilityNodeInfo, original: FieldShape, taskId: Int, text: String,
+    ): ActionResult? = try { typeWithKeysInner(anchor, original, taskId, text) } finally { clearCaptureCache() }
+
+    private suspend fun typeWithKeysInner(
         anchor: AccessibilityNodeInfo, original: FieldShape, taskId: Int, text: String,
     ): ActionResult? {
         if (imeBounds() != null || focusedEditable() != null || !pointEditorHasFocus(anchor, original)) return null
@@ -1047,7 +1092,10 @@ class AndroidScreen(
      * 核对([UnseenField.typed])。不要求弹着输入法:按键发到这块屏拿着焦点的窗口,框不经输入法也收得到;
      * 没弹输入法而前后一点没变,就请模型先点输入框。弹着输入法时键盘上的字不算屏上的字。
      */
-    private suspend fun typeUnseen(text: String, atPoint: Boolean = false): ActionResult {
+    private suspend fun typeUnseen(text: String, atPoint: Boolean = false): ActionResult =
+        try { typeUnseenInner(text, atPoint) } finally { clearCaptureCache() }
+
+    private suspend fun typeUnseenInner(text: String, atPoint: Boolean = false): ActionResult {
         val ime = imeBox()
         val before = readVisibleText()?.let { UnseenField.outside(it, ime) }
         val beforeTree = treeHash()
@@ -1080,7 +1128,10 @@ class AndroidScreen(
      * 什么都没动。按键结果沿用 [AsciiTextKeys] 三态;只有正文按下确定没投递才是 NOT_SENT。
      * 标准粘贴动作存在时只调它一次,返回 false 也按不确定处理,不再补发 Ctrl+V。
      */
-    private fun pasteUnseen(text: String): Int? = imeCommit(null, text) ?: withClipboardText(text) {
+    private fun pasteUnseen(text: String): Int? =
+        try { pasteUnseenInner(text) } finally { clearCaptureCache() }
+
+    private fun pasteUnseenInner(text: String): Int? = imeCommit(null, text) ?: withClipboardText(text) {
             when (ctrlKey(KeyEvent.KEYCODE_A)) {
                 AsciiTextKeys.NOT_SENT -> return@withClipboardText AsciiTextKeys.NOT_SENT
                 AsciiTextKeys.UNCONFIRMED -> return@withClipboardText AsciiTextKeys.UNCONFIRMED
@@ -1140,7 +1191,10 @@ class AndroidScreen(
     }
 
     /** 只在粘贴键确定没发出后尝试编辑器自己刚弹出的菜单;点击 Paste 的结果不确定时不再走其他输入路径。 */
-    private suspend fun pasteFromContextMenu(anchor: AccessibilityNodeInfo, text: String): ActionResult? {
+    private suspend fun pasteFromContextMenu(anchor: AccessibilityNodeInfo, text: String): ActionResult? =
+        try { pasteFromContextMenuInner(anchor, text) } finally { clearCaptureCache() }
+
+    private suspend fun pasteFromContextMenuInner(anchor: AccessibilityNodeInfo, text: String): ActionResult? {
         if (!anchor.refresh()) return null
         val original = FieldShape.of(anchor)
         if (contextPasteScope(anchor, original) == null) return null
@@ -1218,10 +1272,13 @@ class AndroidScreen(
     }
 
     /** 和 [typeUnseen] 同样的前提;全选确认投递后才按删除,不确定时停止,不换路径重试。 */
-    private suspend fun clearUnseen(atPoint: Boolean = false): ActionResult {
+    private suspend fun clearUnseen(atPoint: Boolean = false): ActionResult =
+        try { clearUnseenInner(atPoint) } finally { clearCaptureCache() }
+
+    private suspend fun clearUnseenInner(atPoint: Boolean = false): ActionResult {
         val keyboardUp = imeBox() != null
         // Without the helper's keys: select all and commit nothing through the accessibility input method (build 58).
-        if (imeCommit(null, "") == AsciiTextKeys.DISPATCHED) return UnseenField.cleared(verified { true }, keyboardUp, atPoint)
+        if (imeCommit(null, "") == AsciiTextKeys.DISPATCHED) return UnseenField.cleared(verified(proof = false) { true }, keyboardUp, atPoint)
         when (ctrlKey(KeyEvent.KEYCODE_A)) {
             AsciiTextKeys.NOT_SENT -> return ActionResult.Failed(
                 INPUT_NOT_SENT, "The select-all key-down was not delivered; delete was not sent.",
@@ -1235,7 +1292,7 @@ class AndroidScreen(
             verification = Verification.UNKNOWN,
             hint = "Delete did not confirm delivery. Check the field before trying to clear it again.",
         )
-        return UnseenField.cleared(verified { true }, keyboardUp, atPoint)
+        return UnseenField.cleared(verified(proof = false) { true }, keyboardUp, atPoint)
     }
 
     private fun ctrlKey(keyCode: Int): Int =
@@ -1259,14 +1316,15 @@ class AndroidScreen(
      * 启动到虚拟屏;[cold] 时先结束进程,回到 App 的初始页面。用户正在主屏用这个 App 时不启动也不结束它,
      * 稍等后重试,仍不行就交给 Agent 去暂停或请用户接管。虚拟屏在这里第一次用到时才建。
      */
-    override suspend fun openApp(packageName: String, cold: Boolean): ActionResult = open(packageName, null, cold)
+    override suspend fun openApp(packageName: String, cold: Boolean): ActionResult =
+        try { open(packageName, null, cold) } finally { clearCaptureCache() }
 
     /**
      * 打开装在另一份用户 [userId] 里的那份(调用方先按 [appCopies] 核对过):内置助手启动前再按同一规则核一次那份用户能不能用,
      * 不能用为 copy_not_found;占用、冷启动都只看这一份。[userId] 就是 Mika 自己的用户时等于 [openApp]。
      */
     override suspend fun openAppCopy(packageName: String, userId: Int, cold: Boolean): ActionResult =
-        open(packageName, userId.takeIf { it != myUser }, cold)
+        try { open(packageName, userId.takeIf { it != myUser }, cold) } finally { clearCaptureCache() }
 
     /**
      * 等别的任务放开 [packageName](模型打开它时要了等):放开指别的屏上已经没有它、占用登记里也没有别的任务占着。
@@ -1364,7 +1422,10 @@ class AndroidScreen(
      * 把文字分享给 [packageName]:和 [openApp] 一样第一次用时才建屏、用户正在主屏用它时不打开,打开后同样等它到前台、
      * 认系统问打开哪一个。这个 App 不收文字分享为 cannot_share。只打开分享页,发不发由模型在那一页上点。
      */
-    override suspend fun shareText(packageName: String, text: String): ActionResult = withContext(Dispatchers.IO) {
+    override suspend fun shareText(packageName: String, text: String): ActionResult =
+        try { shareTextInner(packageName, text) } finally { clearCaptureCache() }
+
+    private suspend fun shareTextInner(packageName: String, text: String): ActionResult = withContext(Dispatchers.IO) {
         if (checkOtherTasks) {
             val other = runCatching { shell.displayOfPackage(packageName) }.getOrDefault(-1)
             if (other >= 0 && other != display.current?.displayId) return@withContext IN_USE_BY_OTHER
@@ -1398,7 +1459,10 @@ class AndroidScreen(
      * 交给内置助手以 shell 身份直接启动到这块屏(助手只认这一个组件);shell 启动不受后台启动页面的限制,Mika 在不在前台都一样。
      * 之后和 [openApp] 一样等它到 Mika 屏的最上面;第一次用时建屏。
      */
-    suspend fun openOwnPage(intent: Intent): ActionResult = withContext(Dispatchers.IO) {
+    suspend fun openOwnPage(intent: Intent): ActionResult =
+        try { openOwnPageInner(intent) } finally { clearCaptureCache() }
+
+    private suspend fun openOwnPageInner(intent: Intent): ActionResult = withContext(Dispatchers.IO) {
         val before = if (hasDisplay) topWindowPackage().takeIf { it != chooserPackage } else null
         val id = display.get().displayId
         val startedAt = System.nanoTime()
@@ -1540,7 +1604,10 @@ class AndroidScreen(
      * 打开链接或设置页。和 [openApp] 一样第一次用时才建屏;用户在主屏用着那个 App 时不打开。
      * 设置页预期落在系统设置所在的包,指定了 App 的落在那个 App;落到别处(系统选择器、跳转页)照样成功,带提示。
      */
-    override suspend fun openLink(action: String?, uri: String?, packageName: String?): ActionResult = withContext(Dispatchers.IO) {
+    override suspend fun openLink(action: String?, uri: String?, packageName: String?): ActionResult =
+        try { openLinkInner(action, uri, packageName) } finally { clearCaptureCache() }
+
+    private suspend fun openLinkInner(action: String?, uri: String?, packageName: String?): ActionResult = withContext(Dispatchers.IO) {
         // 指定了 App 的由应用访问边界看过;没指定的,名单非空时在这里挑一个没被禁用的接手
         val pinned = packageName ?: allowedLinkHandler(action, uri)
         var id = display.get().displayId
@@ -1646,7 +1713,10 @@ class AndroidScreen(
      * 有几个时按 [SystemIntents.choose] 直接指定一个。再交给内置助手启动到 Mika 的屏(第一次用时建屏),动作前后照常盯着主屏。
      * 闹钟、计时器本该悄悄设好:之后读系统的下一个闹钟核对;App 却开了界面时照实报。闹钟列表、新日程要等那个 App 到最上面。
      */
-    override suspend fun systemAction(action: SystemAction): SystemActionResult = withContext(Dispatchers.IO) {
+    override suspend fun systemAction(action: SystemAction): SystemActionResult =
+        try { systemActionInner(action) } finally { clearCaptureCache() }
+
+    private suspend fun systemActionInner(action: SystemAction): SystemActionResult = withContext(Dispatchers.IO) {
         val intent = SystemIntents.toIntent(SystemIntents.spec(action))
         val pm = a11y.packageManager
         val handlers = runCatching {
@@ -1833,18 +1903,27 @@ class AndroidScreen(
      * 执行动作,等界面安静后比对前后指纹;再看前台有没有被切走。动作前后盯着主屏:动作让 App 开到了用户主屏上就挪回来,
      * 结果里报 opened(见 [takeSpill])。上一个动作过了一会儿才开到主屏上的,这一个动作不做,先说屏幕变了。
      */
-    private suspend fun verified(relocatedTo: String? = null, action: suspend () -> Boolean): ActionResult {
+    private suspend fun verified(relocatedTo: String? = null, proof: Boolean = true, action: suspend () -> Boolean): ActionResult {
         lateSpill()?.let { return ActionResult.Failed("opened_elsewhere", hintLateSpill(it.opened)) }
-        // Build 79: o "antes" da prova de mudança vem do hash da captura checada do passo quando
-        // ela ainda é esta tela (sem evento desde então) — andar a árvore de novo só pra isso era
-        // mais uma captura por toque. Sem cache válido, hash fresco como antes.
-        val beforeTree = if (fastDirect) {
-            ensureEventWatcher(displayId)
-            captureCache.reusable(
-                displayId, ScreenAccessibility.windowGeneration(), eventSeq.get(), SystemClock.uptimeMillis(),
-                watcherConfirmed(displayId),
-            )?.hash ?: treeHash()
-        } else treeHash()
+        // Build 80: UMA prova independente no ponto de escrita. O "antes" é sempre um hash
+        // FRESCO (uma andada só de hash, sem montar elementos — não volta às ~8 capturas), e se
+        // há carimbo deste passo (mesma tela, dentro do TTL) ele tem que bater com o fresco:
+        // divergiu, a tela que baseou o passo (coordenada sem bind incluída) não é mais esta —
+        // limpa e devolve stale_snapshot SEM gesticular, pro retry do host/macro reler, em vez
+        // de tocar na tela errada e falhar action_failed/executor_error. Sem carimbo (sem
+        // observação prévia, TTL vencido, tarefa autônoma) não há base a provar: segue como
+        // antes, com o "antes" fresco servindo à prova de mudança.
+        if (fastDirect) ensureEventWatcher(displayId)
+        // [proof]=false é o verified{true} PÓS-escrita (limpar campo): a tela já mudou pela
+        // própria escrita, provar contra o carimbo pré-escrita daria stale falso e o retry
+        // repetiria a escrita. A prova é só pra gesto que ainda vai acontecer.
+        val proofStamp = if (fastDirect && proof) captureCache.proofStamp(displayId, SystemClock.uptimeMillis()) else null
+        val beforeTree = treeHash()
+        if (CaptureCache.writeVerdict(proofStamp, beforeTree) == CaptureCache.WriteVerdict.Stale) {
+            clearCaptureCache()
+            return ActionResult.Failed("stale_snapshot")
+        }
+        lastActionRoute = null
         val beforeFrame = frameSignature()
         // Build 67: o app em que o agente trabalha, e o que estava em cima na tela do dono, antes do passo ([WindowEscape])
         val escapeFrom = if (parkNeedsUser) _target.value?.takeIf { it.packageName == foregroundTaskPackage() } else null
@@ -1854,13 +1933,17 @@ class AndroidScreen(
         var actionMs = -1L
         val changed = withEventClock { clock ->
             clock.mark()
-            val acted = action()
+            // Build 80: QUALQUER ação executada limpa o cache — mudou ou não, falhou ou não,
+            // lançou ou não. Antes só `changed` limpava: toque que "não mudou" (ou falhou no
+            // meio, com efeito parcial calado) deixava a captura pré-toque servindo o passo
+            // seguinte como se fosse a tela atual.
+            val acted = try { action() } finally { clearCaptureCache() }
             actionMs = SystemClock.uptimeMillis() - stepStart
             if (acted) awaitChange(clock, beforeTree, beforeFrame) else null
-        } ?: return ActionResult.Failed("action_failed")
-        // Tela mudou: a captura guardada não é mais esta tela (o evento já invalidaria; isto cobre
-        // a mudança calada que só o frame viu).
-        if (changed) captureCache.clear()
+        } ?: return ActionResult.Failed(
+            // Build 80: a falha nomeia a última rota tentada (action_failed_gesture etc.).
+            lastActionRoute?.let { "action_failed_$it" } ?: "action_failed",
+        )
         // Build 78/79: tempos do passo no log (ação + espera da prova + capturas/hits/hash do
         // passo), sem conteúdo de tela. Contadores drenados aqui: cada linha é um passo.
         if (fastDirect) runCatching {
@@ -2551,22 +2634,32 @@ class AndroidScreen(
 
     /** 优先对节点(或最近的可点祖先)发点击;不行再在其中心做手势,最后注入触摸。 */
     private suspend fun click(node: AccessibilityNodeInfo): Boolean {
-        val target = ancestorOrSelf(node) { it.isClickable && it.isEnabled }
-        if (target != null && target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
-        val rect = android.graphics.Rect().also { node.getBoundsInScreen(it) }
-        return touch(pacing.within(rect.left, rect.top, rect.right, rect.bottom))
+        // Build 80: clique fora do verified (findField) também é ação executada: limpa o cache.
+        try {
+            val target = ancestorOrSelf(node) { it.isClickable && it.isEnabled }
+            if (target != null) {
+                lastActionRoute = "click_action"
+                if (target.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return true
+            }
+            val rect = android.graphics.Rect().also { node.getBoundsInScreen(it) }
+            return touch(pacing.within(rect.left, rect.top, rect.right, rect.bottom))
+        } finally { clearCaptureCache() }
     }
 
     private suspend fun tapAt(x: Int, y: Int): Boolean = touch(pacing.near(x, y))
 
     /** 在这一点上点一下:先停一会儿再落指,按住随机的一小会儿。无障碍手势不行时由内置助手注入触摸。 */
     private suspend fun touch(at: Pair<Int, Int>): Boolean {
-        val (x, y) = at
-        delay(pacing.approach())
-        val press = pacing.press()
-        if (a11y.gesture(displayId, Path().apply { moveTo(x.toFloat(), y.toFloat()) }, press)) return true
-        if (pacing.paced && injectStroke(listOf(GesturePacing.Point(x.toDouble(), y.toDouble(), 0), GesturePacing.Point(x.toDouble(), y.toDouble(), press)))) return true
-        return shell.injectTap(displayId, x, y)
+        try {
+            val (x, y) = at
+            delay(pacing.approach())
+            val press = pacing.press()
+            lastActionRoute = "gesture"
+            if (a11y.gesture(displayId, Path().apply { moveTo(x.toFloat(), y.toFloat()) }, press)) return true
+            if (pacing.paced && injectStroke(listOf(GesturePacing.Point(x.toDouble(), y.toDouble(), 0), GesturePacing.Point(x.toDouble(), y.toDouble(), press)))) return true
+            lastActionRoute = "inject_tap"
+            return shell.injectTap(displayId, x, y)
+        } finally { clearCaptureCache() }
     }
 
     /**
@@ -2574,7 +2667,16 @@ class AndroidScreen(
      * 助手注不了时退回无障碍手势沿同一条弧线走(系统按路径匀速走,只少了快慢)。不加节奏时和以前一样:无障碍手势按给定时长匀速走折线。
      */
     private suspend fun drag(points: List<Pair<Int, Int>>, durationMs: Long, bow: Boolean): Boolean {
-        if (!pacing.paced) return a11y.gesture(displayId, pathOf(points), durationMs)
+        try {
+            return dragInner(points, durationMs, bow)
+        } finally { clearCaptureCache() }
+    }
+
+    private suspend fun dragInner(points: List<Pair<Int, Int>>, durationMs: Long, bow: Boolean): Boolean {
+        if (!pacing.paced) {
+            lastActionRoute = "gesture"
+            return a11y.gesture(displayId, pathOf(points), durationMs)
+        }
         delay(pacing.approach())
         val stroke = pacing.stroke(points.map { it.first.toDouble() to it.second.toDouble() }, durationMs, bow, screenWidth to screenHeight)
         val path = pathOf(stroke.points.map { it.x.roundToInt() to it.y.roundToInt() })
@@ -2582,19 +2684,26 @@ class AndroidScreen(
         // answering "sent" (reported by another project, issue 48 of DIYgod/pinky; not measured here). The agent's window is
         // now the helper's screen, where injection would go first, so the accessibility gesture (the path proven on the
         // app's own screen) goes first there; injection is only the fallback.
-        if (DROPS_SHELL_INPUT_ON_BACKGROUND) return a11y.gesture(displayId, path, stroke.durationMs) || injectStroke(stroke.points)
+        if (DROPS_SHELL_INPUT_ON_BACKGROUND) {
+            lastActionRoute = "gesture"
+            return a11y.gesture(displayId, path, stroke.durationMs) || injectStroke(stroke.points)
+        }
         if (injectStroke(stroke.points)) return true
+        lastActionRoute = "gesture"
         return a11y.gesture(displayId, path, stroke.durationMs)
     }
 
-    private fun injectStroke(points: List<GesturePacing.Point>): Boolean = runCatching {
-        shell.injectStroke(
-            displayId,
-            IntArray(points.size) { points[it].x.roundToInt() },
-            IntArray(points.size) { points[it].y.roundToInt() },
-            LongArray(points.size) { points[it].t },
-        )
-    }.getOrDefault(false)
+    private fun injectStroke(points: List<GesturePacing.Point>): Boolean {
+        lastActionRoute = "inject_stroke"
+        return runCatching {
+            shell.injectStroke(
+                displayId,
+                IntArray(points.size) { points[it].x.roundToInt() },
+                IntArray(points.size) { points[it].y.roundToInt() },
+                LongArray(points.size) { points[it].t },
+            )
+        }.getOrDefault(false)
+    }
 
     private fun pathOf(points: List<Pair<Int, Int>>) = Path().apply {
         moveTo(points.first().first.toFloat(), points.first().second.toFloat())
@@ -2906,12 +3015,8 @@ class AndroidScreen(
         const val HINT_COLD_IGNORED = "coldIgnored: app has a task outside Mika's screen, so it was not restarted (that would wipe the user's state there). It was opened as-is; navigate back to its start screen yourself if needed."
         const val MAX_ANCESTORS = 8
 
-        // 悬停、触摸探索、手势识别、无障碍焦点这些不是界面内容的变化
-        const val IGNORED_EVENTS = AccessibilityEvent.TYPE_VIEW_HOVER_ENTER or AccessibilityEvent.TYPE_VIEW_HOVER_EXIT or
-            AccessibilityEvent.TYPE_TOUCH_EXPLORATION_GESTURE_START or AccessibilityEvent.TYPE_TOUCH_EXPLORATION_GESTURE_END or
-            AccessibilityEvent.TYPE_GESTURE_DETECTION_START or AccessibilityEvent.TYPE_GESTURE_DETECTION_END or
-            AccessibilityEvent.TYPE_TOUCH_INTERACTION_START or AccessibilityEvent.TYPE_TOUCH_INTERACTION_END or
-            AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED or AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED
+        // Definição única em ScreenAccessibility (o contador síncrono usa a mesma máscara).
+        const val IGNORED_EVENTS = ScreenAccessibility.IGNORED_EVENTS
     }
 }
 

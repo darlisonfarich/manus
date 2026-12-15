@@ -475,10 +475,18 @@ class PhoneMacroTest {
     /** Telefone mínimo com elementos dados; o toque pode trocar a tela (ou não, pro guard). */
     private class DupPhone(var elements: List<Triple<String, String, Int>>) {
         val taps = ArrayList<String>()
+        val xyTaps = ArrayList<Pair<Int, Int>>()
+        var reads = 0
         var snapshot = 0
         var onTap: (String) -> Unit = {}
+        /** Refs acionáveis (build 80): os demais saem com actionable=false, como o visor da calculadora. */
+        var actionable: Set<String> = emptySet()
+        /** Resposta forçada da próxima ação / exceção lançada pela próxima ação. */
+        var forcedResult: CommandResult? = null
+        var throwOnAct: Throwable? = null
         val device = object : MacroDevice {
             override fun readTree(): JsonObject {
+                reads++
                 snapshot++
                 return buildJsonObject {
                     put("ok", true)
@@ -490,6 +498,7 @@ class PhoneMacroTest {
                     put("elements", buildJsonArray {
                         for ((ref, name, top) in elements) add(buildJsonObject {
                             put("ref", ref); put("role", "Button"); put("name", name)
+                            put("actionable", ref in actionable)
                             put("center", buildJsonObject { put("x", 500); put("y", top + 25) })
                             put("bounds", JsonArray(listOf(100, top, 900, top + 50).map(::JsonPrimitive)))
                         })
@@ -497,10 +506,16 @@ class PhoneMacroTest {
                 }
             }
             override fun act(command: String, args: JsonObject): CommandResult {
+                throwOnAct?.let { throwOnAct = null; throw it }
+                forcedResult?.let { forcedResult = null; return it }
                 if (command == "phone.tap") {
-                    val ref = args["ref"]!!.jsonPrimitive.content
-                    taps += ref
-                    onTap(ref)
+                    val ref = args["ref"]?.jsonPrimitive?.content
+                    if (ref != null) {
+                        taps += ref
+                        onTap(ref)
+                    } else {
+                        xyTaps += args["x"]!!.jsonPrimitive.content.toInt() to args["y"]!!.jsonPrimitive.content.toInt()
+                    }
                 }
                 return CommandResult.Ok(buildJsonObject { put("ok", true) })
             }
@@ -512,6 +527,14 @@ class PhoneMacroTest {
         val (checked, problem) = spec.checkParams(params)
         assertEquals(null, problem)
         return spec.handler.run(checked!!)
+    }
+
+    private fun runDupLogged(phone: DupPhone, params: JsonObject): Pair<CommandResult, List<String>> {
+        val notes = ArrayList<String>()
+        val spec = PhoneMacro.spec({ phone.device }, note = { notes += it }, clock = FakeClock().clock)
+        val (checked, problem) = spec.checkParams(params)
+        assertEquals(null, problem)
+        return spec.handler.run(checked!!) to notes
     }
 
     @Test
@@ -546,14 +569,15 @@ class PhoneMacroTest {
     }
 
     @Test
-    fun repeatingTheSameTapOnAnUnchangedScreenStopsNamed() {
-        // O toque "deu certo" mas a tela não mexeu: repetir é tocar às cegas. Para nomeando.
+    fun repeatingTheSameTapOnAnUnchangedScreenExecutesWithAWarning() {
+        // Build 80: sequência explícita finita nunca bloqueia — repete e marca o aviso no passo.
         val phone = DupPhone(listOf(Triple("e1", "7", 100)))
-        val r = err(runDup(phone, json(
-            """{"request_id":"a5","steps":[{"op":"tap_text","text":"7"},{"op":"tap_text","text":"7"}]}""")))
-        assertTrue(r.detail, "reason=repeated_tap_no_change" in r.detail.orEmpty())
-        assertTrue(r.detail, "completed=1/2" in r.detail.orEmpty())
-        assertEquals("só o primeiro toque saiu", listOf("e1"), phone.taps)
+        val steps = (1..10).joinToString(",") { """{"op":"tap_text","text":"7"}""" }
+        val out = ok(runDup(phone, json("""{"request_id":"a5","steps":[$steps]}""")))
+        assertEquals("os 10 toques saíram", List(10) { "e1" }, phone.taps)
+        val results = out["steps"]!!.jsonArray.map { it.jsonObject }
+        assertFalse("primeiro toque sem aviso", "warning" in results[0])
+        assertTrue(results.drop(1).all { it["warning"]?.jsonPrimitive?.content == "repeated_tap_no_change" })
     }
 
     @Test
@@ -564,6 +588,130 @@ class PhoneMacroTest {
         ok(runDup(phone, json(
             """{"request_id":"a6","steps":[{"op":"tap_text","text":"7"},{"op":"tap_text","text":"7"}]}""")))
         assertEquals(listOf("e1", "e1"), phone.taps)
+    }
+
+    // ---- Build 80: acionável desempata, tap_xy, repetição explícita, reason, exceção ----
+
+    @Test
+    fun exactDuplicateWithOneActionableTapsItDisplayAndButton() {
+        // Calculadora: visor "7" (não acionável) + botão "7" (acionável) não é ambiguidade.
+        val phone = DupPhone(listOf(Triple("visor", "7", 0), Triple("btn7", "7", 100)))
+        phone.actionable = setOf("btn7")
+        phone.onTap = { phone.elements = listOf(Triple("visor", "77", 0), Triple("btn7", "7", 100)) }
+        ok(runDup(phone, json(
+            """{"request_id":"b1","steps":[{"op":"tap_text","text":"7"},{"op":"tap_text","text":"7"}]}""")))
+        assertEquals("7→7: os dois toques no botão, nunca no visor", listOf("btn7", "btn7"), phone.taps)
+    }
+
+    @Test
+    fun exactDuplicateWithTwoActionableStillStopsAmbiguous() {
+        val phone = DupPhone(listOf(Triple("e1", "Excluir", 100), Triple("e2", "Excluir", 300)))
+        phone.actionable = setOf("e1", "e2")
+        val r = err(runDup(phone, json(
+            """{"request_id":"b2","steps":[{"op":"tap_text","text":"Excluir","timeout_ms":400}]}""")))
+        assertTrue(r.detail, "reason=ambiguous_match" in r.detail.orEmpty())
+        assertTrue("nada foi tocado", phone.taps.isEmpty())
+        // Zero acionáveis entre duplicados segue ambíguo (exactDuplicateWithoutIndexStopsAmbiguous).
+    }
+
+    @Test
+    fun tapXyActsWithoutReadingTheTree() {
+        // 7+8 por coordenada: duas ações phone.tap com x/y, zero leituras de árvore.
+        val phone = DupPhone(listOf(Triple("e1", "7", 100)))
+        val out = ok(runDup(phone, json(
+            """{"request_id":"b3","steps":[{"op":"tap_xy","x":250,"y":600},{"op":"tap_xy","x":500,"y":600}]}""")))
+        assertEquals(listOf(250 to 600, 500 to 600), phone.xyTaps)
+        assertEquals("tap_xy não lê a árvore", 0, phone.reads)
+        assertEquals(2, out["completed"]!!.jsonPrimitive.content.toInt())
+        // Alias "tap" com os mesmos campos estritos, nome canônico no resultado.
+        val alias = DupPhone(emptyList())
+        val aliasOut = ok(runDup(alias, json(
+            """{"request_id":"b4","steps":[{"op":"tap","x":0,"y":999}]}""")))
+        assertEquals(listOf(0 to 999), alias.xyTaps)
+        assertEquals("tap_xy", aliasOut["steps"]!!.jsonArray[0].jsonObject["op"]!!.jsonPrimitive.content)
+    }
+
+    @Test
+    fun tapXyRejectsInvalidCoordinatesBeforeAnythingRuns() {
+        for (step in listOf(
+            """{"op":"tap_xy","x":1000,"y":0}""", """{"op":"tap_xy","x":-1,"y":0}""",
+            """{"op":"tap_xy","x":"7","y":0}""", """{"op":"tap_xy","x":7.5,"y":0}""",
+            """{"op":"tap_xy","x":7}""", """{"op":"tap_xy","y":7}""",
+            """{"op":"tap_xy","x":7,"y":8,"text":"7"}""", """{"op":"tap","x":7,"y":8,"ref":"e1"}""",
+        )) {
+            val phone = DupPhone(emptyList())
+            val r = err(runDup(phone, json("""{"request_id":"b5","steps":[$step]}""")))
+            assertTrue(step, r.detail.orEmpty().startsWith("invalid_macro step=1"))
+            assertTrue(step, phone.xyTaps.isEmpty() && phone.reads == 0)
+        }
+    }
+
+    @Test
+    fun repeatingTheSamePointTenTimesExecutesEveryTime() {
+        val phone = DupPhone(emptyList())
+        val steps = (1..10).joinToString(",") { """{"op":"tap_xy","x":250,"y":600}""" }
+        val out = ok(runDup(phone, json("""{"request_id":"b6","steps":[$steps]}""")))
+        assertEquals(10, phone.xyTaps.size)
+        assertEquals(0, phone.reads)
+        val results = out["steps"]!!.jsonArray.map { it.jsonObject }
+        assertFalse("warning" in results[0])
+        assertTrue(results.drop(1).all { it["warning"]?.jsonPrimitive?.content == "repeated_tap_no_change" })
+        // wait_ms zera a marca: depois da espera, mesmo ponto não é repetição avisada.
+        val waited = DupPhone(emptyList())
+        val waitedOut = ok(runDup(waited, json(
+            """{"request_id":"b7","steps":[{"op":"tap_xy","x":1,"y":2},{"op":"wait_ms","ms":10},{"op":"tap_xy","x":1,"y":2}]}""")))
+        assertFalse("warning" in waitedOut["steps"]!!.jsonArray[2].jsonObject)
+    }
+
+    @Test
+    fun reasonKeepsTheHostCodeBeforeTheSeparator() {
+        for ((detail, reason) in listOf(
+            "guard_warning: consequential tap" to "guard_warning",
+            "no_effect; screen unchanged" to "no_effect",
+        )) {
+            val phone = DupPhone(emptyList())
+            phone.forcedResult = CommandResult.Err(ErrorCode.EXECUTOR_ERROR, detail)
+            val r = err(runDup(phone, json(
+                """{"request_id":"b8","steps":[{"op":"tap_xy","x":1,"y":2}]}""")))
+            assertEquals(detail, "failed_step=1 op=tap_xy completed=0/1 reason=$reason", r.detail)
+        }
+    }
+
+    @Test
+    fun anUnexpectedExceptionBecomesANamedStepFailureAndIsLogged() {
+        val phone = DupPhone(emptyList())
+        phone.throwOnAct = IllegalStateException("boom with screen text")
+        val (result, notes) = runDupLogged(phone, json(
+            """{"request_id":"b9","steps":[{"op":"wait_ms","ms":10},{"op":"tap_xy","x":1,"y":2},{"op":"wait_ms","ms":10}]}"""))
+        val r = err(result)
+        assertEquals(ErrorCode.EXECUTOR_ERROR, r.code)
+        assertEquals("failed_step=2 op=tap_xy completed=1/3 reason=macro_exception:IllegalStateException", r.detail)
+        val line = notes.single()
+        assertTrue(line, "macro_exception:IllegalStateException" in line)
+        assertTrue(line, "boom" !in line)
+    }
+
+    @Test
+    fun commandExceptionAndErrorAreRethrownNotRebadgedAsMacroException() {
+        // Crítico B3: recusa da taxonomia relança com código/detail pro despachante.
+        val gate = DupPhone(emptyList())
+        gate.throwOnAct = CommandException(ErrorCode.LOCAL_GATE_DENIED, "password_requires_takeover")
+        try {
+            runDup(gate, json("""{"request_id":"b10","steps":[{"op":"tap_xy","x":1,"y":2}]}"""))
+            throw AssertionError("CommandException devia relançar")
+        } catch (e: CommandException) {
+            assertEquals(ErrorCode.LOCAL_GATE_DENIED, e.code)
+            assertEquals("password_requires_takeover", e.detail)
+        }
+        // Error também relança; só Exception inesperada vira macro_exception (teste acima).
+        val boom = DupPhone(emptyList())
+        boom.throwOnAct = OutOfMemoryError("boom")
+        try {
+            runDup(boom, json("""{"request_id":"b11","steps":[{"op":"tap_xy","x":1,"y":2}]}"""))
+            throw AssertionError("Error devia relançar")
+        } catch (e: OutOfMemoryError) {
+            assertEquals("boom", e.message)
+        }
     }
 
     @Test
