@@ -150,4 +150,82 @@ class ChangeWaitTest {
         assertTrue(f.run(before))
         assertTrue(f.now >= 1_000 + ChangeWait.QUIET_MS)
     }
+
+    // ---- Build 79: espera orientada a evento (acorda no evento, estabilidade de 80 ms mantida) ----
+
+    /**
+     * Relógio falso com eventos em instantes dados: `awaitEvent` avança até o próximo evento
+     * (acorda nele) ou até o timeout; `sleep` só avança. Conta quantas vezes o fingerprint foi
+     * lido — é o custo que o poll pagava à toa.
+     */
+    private class EventFake(val eventsAt: List<Long>, val fpAt: (Long) -> Long) {
+        var now = 0L
+        var fpReads = 0
+        var early = false
+        suspend fun run(before: IntArray?) = ChangeWait.awaitStableChange(
+            now = { now },
+            sleep = { now += it },
+            frame = { before },
+            quietForMs = { 0L },
+            treeChanged = { fpAt(now) != 1L },
+            beforeFrame = before,
+            earlyExit = true,
+            treeFingerprint = { fpReads++; fpAt(now) },
+            beforeFingerprint = 1L,
+            onDone = { _, e -> early = e },
+            awaitEvent = { timeout ->
+                val next = eventsAt.firstOrNull { it > now }
+                if (next != null && next <= now + timeout) {
+                    now = next
+                    true
+                } else {
+                    now += timeout
+                    false
+                }
+            },
+        )
+    }
+
+    @Test fun eventWakeSeesChangeWhenItHappens() = runTest {
+        // A árvore muda aos 55 ms com evento; o poll de 40 ms só veria aos 80. Com evento, a
+        // estabilidade de 80 ms corre de 55: sai aos 135, sem sondar no meio.
+        val f = EventFake(eventsAt = listOf(55)) { t -> if (t < 55) 1L else 2L }
+        assertTrue(f.run(before))
+        assertTrue(f.early)
+        assertEquals(55 + ChangeWait.EARLY_STABLE_MS, f.now)
+        assertTrue("poucas leituras de fingerprint: ${f.fpReads}", f.fpReads <= 3)
+    }
+
+    @Test fun eventDuringStabilityWindowRechecksAndRestartsOnNewChange() = runTest {
+        // Muda aos 50 (fp 2), mexe de novo aos 90 (fp 3): a janela de estabilidade recomeça aos
+        // 90, não vale a de 50. Sai aos 170.
+        val f = EventFake(eventsAt = listOf(50, 90)) { t -> when { t < 50 -> 1L; t < 90 -> 2L; else -> 3L } }
+        assertTrue(f.run(before))
+        assertTrue(f.early)
+        assertEquals(90 + ChangeWait.EARLY_STABLE_MS, f.now)
+    }
+
+    @Test fun eventDuringStabilityWindowWithSameTreeKeepsTheWindow() = runTest {
+        // Evento aos 90 sem mudar o fingerprint: reconfere, é o mesmo, a janela de 50 continua.
+        val f = EventFake(eventsAt = listOf(50, 90)) { t -> if (t < 50) 1L else 2L }
+        assertTrue(f.run(before))
+        assertTrue(f.early)
+        assertEquals(50 + ChangeWait.EARLY_STABLE_MS, f.now)
+    }
+
+    @Test fun silentChangeIsCaughtByTheSafetyNet() = runTest {
+        // Mudança sem evento nenhum: a rede de segurança reconfere o fingerprint e pega.
+        val f = EventFake(eventsAt = emptyList()) { t -> if (t < 30) 1L else 2L }
+        assertTrue(f.run(before))
+        assertTrue(f.early)
+        assertTrue("saiu cedo mesmo sem evento, aos ${f.now}", f.now <= ChangeWait.EVENT_SAFETY_MS + ChangeWait.EARLY_STABLE_MS)
+    }
+
+    @Test fun eventDrivenNeverJudgesUnchangedEarly() = runTest {
+        // Nada muda, eventos pingando: "não mudou" continua só no teto.
+        val f = EventFake(eventsAt = (100L..2_400L step 100).toList()) { 1L }
+        assertFalse(f.run(before))
+        assertFalse(f.early)
+        assertTrue(f.now >= ChangeWait.CAP_MS)
+    }
 }
