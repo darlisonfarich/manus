@@ -281,18 +281,24 @@ class GadgetConnectService : Service() {
                 GadgetLink.onAnnounced(GadgetLink.Announced(catalog.announced.size, catalog.announcedStubs, bytes))
                 GadgetLink.log("link: commands_v2 ${catalog.announced.size} commands (${catalog.announcedStubs} stubs), link.register $bytes bytes")
                 val device = DeviceDescription(identity.nodeId, displayName, BuildConfig.VERSION_NAME, catalog.commandsV2())
-                return OkHttpLinkLauncher(client, { device }, clock, log = { GadgetLink.log("link: $it") }, invokes = commands)
+                // Build 78: a delegação Mika -> Shaun sobe por ESTA sessão registrada (openRequest
+                // /chat/stream); o hub recebe o handle no registro e perde na queda (desfecho honesto).
+                lateinit var handle: SessionLauncher.Handle
+                handle = OkHttpLinkLauncher(client, { device }, clock, log = { GadgetLink.log("link: $it") }, invokes = commands)
                     .launch(vm, pairing, object : SessionLauncher.Events {
                         override fun onRegistered() {
+                            DelegationHub.attach(handle, identity.nodeId)
                             startControl(registration)
                             events.onRegistered()
                         }
 
                         override fun onEnded(outcome: LinkOutcome, lastedMs: Long) {
+                            DelegationHub.detach(handle)
                             stopControl(registration)
                             events.onEnded(outcome, lastedMs)
                         }
                     })
+                return handle
             }
         }
         val sup = LinkSupervisor(

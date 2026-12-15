@@ -28,6 +28,8 @@ import com.wangzan101.mika.cap.web.KeptPage
 import com.wangzan101.mika.core.cap.web.KeptPageClose
 import com.wangzan101.mika.i18n.tr
 import com.wangzan101.mika.chat.ConversationStore
+import com.darlisonfarich.gadgetlink.Delegation
+import com.wangzan101.mika.gadget.DelegationHub
 import java.util.UUID
 import kotlinx.coroutines.withContext
 import com.wangzan101.mika.MikaApp
@@ -675,6 +677,22 @@ class CapsuleController(
      * 空闲卡片也改成接着这个对话(新开的对话标题就是这句话)。
      */
     private fun startIn(conversationId: String, text: String) {
+        // Build 78 (delegação): sem modelo local e com o link registrado, a tarefa da cápsula sobe pro
+        // Shaun pelo /chat/stream em vez de morrer no "sem modelo"; estado no cartão da aba Conectar.
+        val app = context.applicationContext as? MikaApp
+        if (app != null && app.providers.roles.value.main == null && DelegationHub.available()) {
+            val sent = DelegationHub.start(text)
+            android.widget.Toast.makeText(
+                context,
+                when (sent.state) {
+                    Delegation.State.WAITING_OWNER -> "Objetivo de portão: não subiu pelo link. Veja Manus > Conectar."
+                    Delegation.State.FAILED -> sent.error ?: "Delegação não subiu."
+                    else -> "Delegado pro Shaun. Acompanhe em Manus > Conectar."
+                },
+                android.widget.Toast.LENGTH_LONG,
+            ).show()
+            return
+        }
         TaskService.start(context, text, conversationId)
         follow = conversationId
         idle = idle?.let { CardView.Chat(conversationId, title = if (it.target == conversationId) it.title else ScreenCopy.plain(text)) }

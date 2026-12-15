@@ -586,11 +586,17 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
 
     private val mainReturn = MainScreenReturn(MAIN_RETURN_IDLE_MS, SystemClock::uptimeMillis,
         front = {
+            // Build 78 (critic, hole C): the front app WITH its copy (userOfTask), so the return reopens the
+            // same version the owner was in — package alone brought back user 0.
             PhoneServices.of(context).hub.shell.value?.let { h ->
-                runCatching { h.topTaskId(android.view.Display.DEFAULT_DISPLAY).takeIf { it >= 0 }?.let(h::packageOfTask) }.getOrNull()
+                runCatching {
+                    val task = h.topTaskId(android.view.Display.DEFAULT_DISPLAY).takeIf { it >= 0 } ?: return@runCatching null
+                    val pkg = h.packageOfTask(task) ?: return@runCatching null
+                    MainScreenReturn.FrontApp(pkg, h.userOfTask(task).takeIf { it >= 0 })
+                }.getOrNull()
             }
         },
-        bringBack = { pkg -> bringBackOnMain(pkg) },
+        bringBack = { app -> bringBackOnMain(app) },
     )
     private val mainReturnScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var mainReturnJob: Job? = null
@@ -612,14 +618,22 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         }
     }
 
-    /** The owner's previous app back in front: its own entry, or the home screen when it was the launcher. */
-    private fun bringBackOnMain(pkg: String): Boolean {
+    /** The owner's previous app back in front, same copy (build 78, hole C): its own entry, or home for the launcher. */
+    private fun bringBackOnMain(app: MainScreenReturn.FrontApp): Boolean {
+        val pkg = app.pkg
         val shell = PhoneServices.of(context).hub.shell.value ?: return false
-        if (runCatching { shell.startAppOnMain(pkg) }.getOrDefault(-1) == ShellService.START_OK) return true
+        val ownUser = android.os.Process.myUid() / 100_000
+        val started = runCatching {
+            if (app.user == null || app.user == ownUser) shell.startAppOnMain(pkg)
+            else shell.startAppOnMainInUser(pkg, app.user)
+        }.getOrDefault(-1)
+        if (started == ShellService.START_OK) return true
         val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
         val homes = runCatching { context.packageManager.queryIntentActivities(home, 0).map { it.activityInfo.packageName } }.getOrDefault(emptyList())
+        // Build 78: HOME on display 0 is the accessibility global action (InAppShell), never the helper, which
+        // refuses scoped keys outside its own displays by design — this fallback was dead code.
         return pkg in homes && runCatching {
-            shell.injectKey(android.view.Display.DEFAULT_DISPLAY, android.view.KeyEvent.KEYCODE_HOME)
+            InAppShell(context).injectKey(android.view.Display.DEFAULT_DISPLAY, android.view.KeyEvent.KEYCODE_HOME)
         }.getOrDefault(false)
     }
 
@@ -972,24 +986,34 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     /**
      * Build 68 (pre-mortem of 05/12, item 1): the copy an opening in the agent's window uses, decided in code by
      * [DirectPhoneCopyRouting] (the owner's switch "o agente usa só a cópia"), never left to the Muse remembering `user`.
-     * Returns the arguments to run with, or a refusal code. Only the link's openings in the agent's window are routed.
+     * Returns the arguments to run with, or a refusal code. The link's openings are routed on both screens: the
+     * agent's window by [DirectPhoneCopyRouting.route], the owner's screen by [DirectPhoneCopyRouting.routeMain]
+     * (build 78: both versions work there, and no user means the agent's version, not always user 0).
      */
     private suspend fun routeCopy(s: Session, name: String, args: JsonObject): Pair<JsonObject?, JsonObject?> {
-        if (name != "phone_launch_app" || s.link == null || s.main) return args to null
-        if (DirectPhoneMainLaunch.target(args) != DirectPhoneMainLaunch.Target.Virtual) return args to null
+        if (name != "phone_launch_app" || s.link == null) return args to null
+        val target = DirectPhoneMainLaunch.target(args) ?: return args to null
+        // Build 78 (critic, hole B): the main-screen session routes a target-main opening too; unrouted, a
+        // launch with no user there opened user 0 (the other Muse) in front of the owner.
+        if (!DirectPhoneCopyRouting.routes(s.main, target == DirectPhoneMainLaunch.Target.Main)) return args to null
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() } ?: return args to null
         val user = (args["user"] as? JsonPrimitive)?.intOrNull
         val ownUser = android.os.Process.myUid() / 100_000
         // Build 68 (owner, 06/12): the owner chooses per app which version the agent uses.
         val version = GadgetPhoneAccess.agentVersion(context, pkg)
-        if (version == AgentAppVersion.Normal && (user == null || user == ownUser)) return JsonObject(args - "user") to null
+        if (target == DirectPhoneMainLaunch.Target.Virtual &&
+            version == AgentAppVersion.Normal && (user == null || user == ownUser)) return JsonObject(args - "user") to null
+        if (target == DirectPhoneMainLaunch.Target.Main &&
+            version == AgentAppVersion.Normal && (user == null || user == ownUser)) return JsonObject(args - "user") to null
         // Without the helper the app cannot see other users: unknown, not "no copy". A reading that fails is unknown too
         // (review A, item 1): never an empty list.
         val helperUp = s.shell.helperUp()
         val copies = if (!helperUp) null
             else runCatching { readCopies(s) }.getOrNull()?.filter { it.packageName == pkg }?.map { it.userId }
         if (!copies.isNullOrEmpty()) GadgetPhoneAccess.rememberCopyPackages(context, listOf(pkg))
-        val route = DirectPhoneCopyRouting.route(version, pkg, user, ownUser, copies, GadgetPhoneAccess.knownCopyPackages(context), helperUp)
+        val route = if (target == DirectPhoneMainLaunch.Target.Main)
+            DirectPhoneCopyRouting.routeMain(version, pkg, user, ownUser, copies, GadgetPhoneAccess.knownCopyPackages(context), helperUp)
+        else DirectPhoneCopyRouting.route(version, pkg, user, ownUser, copies, GadgetPhoneAccess.knownCopyPackages(context), helperUp)
         if (route is DirectPhoneCopyRouting.Route.Refuse) {
             val hint = DirectPhoneCopyRouting.hintUser(route.code, copies)
             runCatching {
@@ -1321,6 +1345,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                 safe.checkAppAccess()
                 result
             }
+            // Build 78: the main-screen twin is born built or fails by name, never silently empty (see
+            // LazyPhoneScreen.ensureBuilt). Its acquire only constructs the AndroidScreen over display 0 with
+            // the in-app shell: no helper is woken and no virtual window is made.
+            if (main && !lazy.ensureBuilt()) throw IllegalStateException("main screen unavailable")
             val releaseBinding: () -> Unit = if (main) { { surfaceScope.cancel() } } else services.sharedShell::release
             return Session(owner, shell, link, { ScreenAccessibility.instance.value === a11y }, { physical }, display, safe, tools, executor, captureVirtualPng, releaseBinding, now,
                 releaseParked = { runCatching { parkedDisplay?.release() }; parkedDisplay = null }, main = main, helperLoss = helperLoss)
@@ -1642,8 +1670,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // local authorization (also checked when a batch step reaches it).
             if (s.link == null) return GerIntentAttempt.Done(fail("invalid_target"))
             if ((args["cold"] as? JsonPrimitive)?.contentOrNull == "true") return GerIntentAttempt.Done(fail("cold_on_main_unsupported"))
-            // Build 68: the owner's screen opens the owner's own copy only; another copy (user) opens in the agent's window.
-            if ("user" in args) return GerIntentAttempt.Done(fail("copy_on_main_unsupported"))
+            // Build 78 (owner, 15/12): the owner's screen opens the copy asked for too (user) — "voltar pro nosso
+            // chat" is the copy of Muse (u999), and refusing it opened the normal one, which is Sam's.
             mainLaunchDenial(external, args)?.let { return GerIntentAttempt.Done(gateDenied(it)) }
         }
         if (!remoteEnabled(s.link) || !writesEnabled(s.link))
@@ -1744,7 +1772,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     // its eventual outcome even when the MCP caller timed out.
                     val actual = if (launchTarget == DirectPhoneMainLaunch.Target.Main) {
                         try {
-                            openOnMain(s, (args["package"] as? JsonPrimitive)?.contentOrNull.orEmpty())
+                            openOnMain(s, (args["package"] as? JsonPrimitive)?.contentOrNull.orEmpty(),
+                                (args["user"] as? JsonPrimitive)?.intOrNull)
                         } catch (e: CancellationException) { throw e }
                         catch (e: Exception) { auditLaunchException("main_launch_exception", e); uncertain("main_launch_exception") }
                     } else try {
@@ -2187,17 +2216,20 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * Opens [pkg] on the phone's main screen through the helper and only reports success once the app is really
      * visible there. A helper that predates this call answers with an error instead of the opening.
      */
-    private suspend fun openOnMain(s: Session, pkg: String): JsonObject = withContext(Dispatchers.IO) {
+    private suspend fun openOnMain(s: Session, pkg: String, userId: Int? = null): JsonObject = withContext(Dispatchers.IO) {
         val shell = s.shell
+        val ownUser = android.os.Process.myUid() / 100_000
         val started = try {
-            shell.startAppOnMain(pkg)
+            if (userId == null || userId == ownUser) shell.startAppOnMain(pkg) else shell.startAppOnMainInUser(pkg, userId)
         } catch (e: CancellationException) { throw e }
         catch (_: Throwable) { return@withContext fail("main_launch_unsupported") }
         // Build 64: the app is held in one of the agent's windows (a login kept there for the owner, see
         // AndroidScreen.parkPopup): the owner said yes, so that very task goes to their screen, as it is.
-        val handedOver = started == ShellService.START_IN_USE_BY_OTHER && handOverToMain(s, pkg)
+        // The hand-over moves the held task of the owner's own copy; another copy's task is never moved blind.
+        val handedOver = started == ShellService.START_IN_USE_BY_OTHER &&
+            (userId == null || userId == ownUser) && handOverToMain(s, pkg)
         if (started != ShellService.START_OK && !handedOver) return@withContext fail(DirectPhoneMainLaunch.startFailure(started))
-        val user = android.os.Process.myUid() / 100_000
+        val user = userId ?: ownUser
         val deadline = SystemClock.uptimeMillis() + MAIN_VISIBLE_WAIT_MS
         while (!runCatching { shell.visibleOnMainScreen(pkg, user) }.getOrDefault(false)) {
             if (SystemClock.uptimeMillis() >= deadline) return@withContext fail("main_launch_not_visible",

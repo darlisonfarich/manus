@@ -68,6 +68,13 @@ class OkHttpLinkLauncher(
         }) ?: return Done()
         return object : SessionLauncher.Handle {
             override fun stop() = session.stop()
+            override fun openChatStream(body: ByteArray, sink: StreamSink): Long? =
+                if (!session.isRegistered) null
+                else session.openRequest(
+                    "POST", com.darlisonfarich.gadgetlink.Delegation.CHAT_PATH,
+                    com.darlisonfarich.gadgetlink.DelegationClient.JSON_HEADERS, body, sink,
+                )
+            override fun resetChatStream(streamId: Long): Boolean = session.resetStream(streamId, "delegation")
         }
     }
 

@@ -4,9 +4,19 @@ import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class AgentAppVersionsTest {
-    @Test fun whatsAppStartsOnItsCopyAndEveryOtherAppOnItsNormalVersion() {
+    @Test fun whatsAppAndMuseStartOnTheirCopyAndEveryOtherAppOnItsNormalVersion() {
         assertEquals(AgentAppVersion.Copy, AgentAppVersions.versionFor("com.whatsapp", emptyMap()))
+        // Owner, 15/12: the normal Muse on his phone is Sam's, the copy (u999) is Shaun's.
+        assertEquals(AgentAppVersion.Copy, AgentAppVersions.versionFor("com.facebook.aura", emptyMap()))
         assertEquals(AgentAppVersion.Normal, AgentAppVersions.versionFor("com.android.chrome", emptyMap()))
+    }
+
+    @Test fun aSavedChoiceForMuseWinsOverTheCopyDefault() {
+        // DEFAULT_COPY (aura) is only the starting point: a choice the owner saved is the rule.
+        assertEquals(
+            AgentAppVersion.Normal,
+            AgentAppVersions.versionFor("com.facebook.aura", mapOf("com.facebook.aura" to AgentAppVersion.Normal)),
+        )
     }
 
     @Test fun theOwnersChoiceWins() {

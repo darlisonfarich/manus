@@ -69,6 +69,15 @@ interface LinkClock {
 interface SessionLauncher {
     interface Handle {
         fun stop()
+
+        /**
+         * Build 78 (delegação Mika -> Shaun): abre POST /chat/stream NA sessão registrada desta
+         * conexão (openRequest), sem canal novo. null = sessão não ativa / rota não suportada.
+         */
+        fun openChatStream(body: ByteArray, sink: StreamSink): Long? = null
+
+        /** resetStream de um stream aberto por [openChatStream] (cancelamento/timeout da delegação). */
+        fun resetChatStream(streamId: Long): Boolean = false
     }
 
     interface Events {

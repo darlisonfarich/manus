@@ -63,6 +63,41 @@ internal object DirectPhoneCopyRouting {
         }
     }
 
+    /**
+     * Build 78 (owner, 15/12): an opening on the owner's own screen. Both versions work there: an explicit [user]
+     * is respected as asked (the owner may want either Muse in front of him), and with no [user] the version the
+     * agent uses opens — for an app set to its copy that is the copy, never the owner's normal one by accident
+     * ("voltar pro nosso chat" opened Sam's Muse because main always meant user 0). Unknown copies fail closed
+     * only when the copy is what would open; the normal version needs no helper to be itself. A copy that was
+     * seen before ([known]) but is listed no more is [UNAVAILABLE], never a silent fall back to user 0 — on the
+     * owner's screen that fallback is exactly the other Muse (critic, build 78, hole A), same as [route].
+     */
+    fun routeMain(
+        version: AgentAppVersion, pkg: String, user: Int?, ownUser: Int, copies: List<Int>?,
+        known: Set<String> = emptySet(), helperUp: Boolean = false,
+    ): Route = when {
+        user != null && user != ownUser -> when {
+            copies == null -> Route.Refuse(if (helperUp) UNREADABLE else NEEDS_HELPER)
+            user in copies -> Route.Open(user)
+            else -> Route.Refuse(NOT_FOUND)
+        }
+        user == ownUser -> Route.Open(null)
+        version == AgentAppVersion.Normal -> Route.Open(null)
+        copies == null -> Route.Refuse(if (helperUp) UNREADABLE else NEEDS_HELPER)
+        copies.size == 1 -> Route.Open(copies.single())
+        copies.size > 1 -> Route.Refuse(CHOICE_REQUIRED)
+        pkg in known -> Route.Refuse(UNAVAILABLE)
+        else -> Route.Open(null)
+    }
+
+    /**
+     * Build 78 (critic, hole B): whether an opening is copy-routed at all. The virtual session routes every
+     * opening; the main-screen session (screen=main) routes an opening whose destination is the owner's
+     * screen (target main) too — before, it returned unrouted and a launch with no user opened user 0 there.
+     * Two named modes on the wire: target main = the owner's screen, target virtual = the agent's window.
+     */
+    fun routes(sessionMain: Boolean, targetMain: Boolean): Boolean = !sessionMain || targetMain
+
     /** The user to name in a refusal, so the Muse is told which version to open: the copy for [MAIN_RESERVED], none otherwise. */
     fun hintUser(code: String, copies: List<Int>?): Int? = if (code == MAIN_RESERVED) copies?.singleOrNull() else null
 }

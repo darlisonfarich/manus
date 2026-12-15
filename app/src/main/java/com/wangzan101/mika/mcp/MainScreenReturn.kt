@@ -10,11 +10,22 @@ package com.wangzan101.mika.mcp
 internal class MainScreenReturn(
     private val idleMs: Long,
     private val now: () -> Long,
-    /** O pacote na frente do dono agora; null quando não dá para saber. */
-    private val front: () -> String?,
-    private val bringBack: (String) -> Boolean,
+    /** O app na frente do dono agora, com a cópia dele; null quando não dá para saber. */
+    private val front: () -> FrontApp?,
+    private val bringBack: (FrontApp) -> Boolean,
 ) {
-    private class Episode(val before: String, var worked: String?, var stay: Boolean, var lastAt: Long)
+    /**
+     * Um app na tela do dono com a versão dele (build 78, crítico, furo C): pacote sozinho não diz qual
+     * cópia — voltar só pelo pacote abria o user 0 (o Muse da Sam) quando o dono estava na cópia (u999).
+     * [user] null = cópia desconhecida (só o pacote foi nomeado antes do trabalho); a leitura da frente
+     * em [end] troca pelo valor real.
+     */
+    data class FrontApp(val pkg: String, val user: Int? = null) {
+        /** Mesmo app e mesma cópia; cópia desconhecida de um lado casa só pelo pacote. */
+        fun sameAs(other: FrontApp): Boolean = pkg == other.pkg && (user == null || other.user == null || user == other.user)
+    }
+
+    private class Episode(val before: FrontApp, var worked: FrontApp?, var stay: Boolean, var lastAt: Long)
 
     private var episode: Episode? = null
     /** Trabalhos na tela principal em andamento (revisão do PR 52): enquanto houver um, nada volta. */
@@ -27,7 +38,7 @@ internal class MainScreenReturn(
     @Synchronized
     fun touch(worked: String?, stay: Boolean = false) {
         val e = episode ?: front()?.let { Episode(it, null, false, now()) }?.also { episode = it } ?: return
-        worked?.let { e.worked = it }
+        worked?.let { e.worked = FrontApp(it) }
         if (stay) e.stay = true
         e.lastAt = now()
     }
@@ -66,8 +77,8 @@ internal class MainScreenReturn(
         } ?: return null
         if (e.stay) return "stay"
         val current = front() ?: return "unknown"
-        if (current == e.before) return "already_back"
-        if (e.worked != null && current != e.worked) return "user_moved"
+        if (current.sameAs(e.before)) return "already_back"
+        if (e.worked != null && !current.sameAs(e.worked!!)) return "user_moved"
         return if (bringBack(e.before)) "returned" else "return_failed"
     }
 }

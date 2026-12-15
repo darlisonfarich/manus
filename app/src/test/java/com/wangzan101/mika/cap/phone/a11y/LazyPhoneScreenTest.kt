@@ -56,6 +56,18 @@ class LazyPhoneScreenTest {
         assertFalse(screen.acquired)
     }
 
+    @Test fun ensureBuiltBuildsOnceAndReadsAndKeysThenDelegate() = runTest {
+        // Build 78: the main-screen session is born built; before that, reads/keys stay empty/no_app_open.
+        assertFalse(screen.snapshot().hasWindow)
+        assertEquals(ActionResult.Failed("no_app_open"), screen.pressKey(3))
+        assertFalse(screen.ensureBuilt())
+        available = true
+        assertTrue(screen.ensureBuilt())
+        assertTrue(screen.ensureBuilt())
+        assertEquals(2, attempts)
+        assertTrue(screen.acquired)
+    }
+
     @Test fun launchingAnAppConnectsOrSaysWhy() = runTest {
         assertEquals(ActionResult.Failed(LazyPhoneScreen.PHONE_UNAVAILABLE, "手机操作助手没在运行"), screen.openApp("a.b"))
         assertFalse(screen.acquired)

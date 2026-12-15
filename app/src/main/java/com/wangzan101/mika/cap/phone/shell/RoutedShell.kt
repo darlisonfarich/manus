@@ -332,6 +332,8 @@ class RoutedShell(
     // ---- calls that name no display ----
 
     override fun startAppOnMain(packageName: String): Int = viaHelper("startAppOnMain") { it.startAppOnMain(packageName) }
+    override fun startAppOnMainInUser(packageName: String, userId: Int): Int =
+        viaHelper("startAppOnMainInUser") { it.startAppOnMainInUser(packageName, userId) }
     override fun visibleOnMainScreen(packageName: String, userId: Int): Boolean = viaHelper("visibleOnMainScreen") { it.visibleOnMainScreen(packageName, userId) }
     override fun watchMainScreen(windowMs: Int): Int = viaHelper("watchMainScreen") { it.watchMainScreen(windowMs) }
     override fun mainArrivals(sinceUptimeMs: Long): Bundle? = viaHelper("mainArrivals") { it.mainArrivals(sinceUptimeMs) }

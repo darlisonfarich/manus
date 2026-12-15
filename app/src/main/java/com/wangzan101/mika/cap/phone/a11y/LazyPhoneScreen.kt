@@ -42,6 +42,15 @@ class LazyPhoneScreen(
     /** 本任务用过手机(已接上)。 */
     val acquired: Boolean get() = port != null
 
+    /**
+     * Build 78 (owner, 15/12): build the real screen now, for a session whose screen is the phone's own main
+     * screen. There, reads and keys ARE the work (tree, screenshot, HOME, recents) and no open_app ever comes
+     * through the executor to build it (target=main launches directly), so a lazy main session stayed empty
+     * forever: tree empty, screenshot unavailable, every key no_app_open. The virtual window keeps the lazy
+     * rule untouched: reading it must never wake the helper.
+     */
+    suspend fun ensureBuilt(): Boolean = built() != null
+
     private suspend fun built(): ScreenPort? = lock.withLock {
         port ?: try {
             acquire().also { port = it }
