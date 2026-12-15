@@ -169,6 +169,105 @@ class AndroidScreen(
     private val screenHeight get() = display.current?.height ?: display.height
     private val ids = NodeIds()
 
+    // ---- Build 79 (velocidade): cache de captura do comando direto (ver CaptureCache) ----
+    private val captureCache = CaptureCache()
+    @Volatile private var cachedSnapshot: ScreenSnapshot? = null
+    @Volatile private var cachedEntries: List<NodeEntry> = emptyList()
+    /** Eventos relevantes desta tela desde que a sessão direta começou a vigiar; andou = relê. */
+    private val eventSeq = AtomicLong(0)
+    private val watcherScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile private var watcherJob: Job? = null
+    @Volatile private var watcherDisplayId = -1
+    /** Portão da vigia: carimbo só guarda/serve com assinatura confirmada (ver WatcherGate). */
+    private val watcherGate = WatcherGate()
+    /** Token da vigia vigente; só sob synchronized(this). */
+    private var watcherToken = 0L
+    @Volatile private var watcherIdleJob: Job? = null
+    // Contadores do passo, drenados na linha de tempos (capturas cheias × hits, custo do hash).
+    private val captureCount = AtomicLong(0)
+    private val cacheHitCount = AtomicLong(0)
+    private val captureMsTotal = AtomicLong(0)
+    private val hashWalkCount = AtomicLong(0)
+    private val hashMsTotal = AtomicLong(0)
+
+    /**
+     * Vigia permanente dos eventos desta tela (só no caminho direto): é ela que invalida o cache
+     * de captura no instante em que algo mexe, sem andar a árvore pra conferir. Tela trocou
+     * (display refeito) = vigia nova; o carimbo do cache também guarda o display, então captura
+     * da tela antiga nunca serve na nova.
+     */
+    @Volatile private var watcherLastUseMs = 0L
+
+    /** A vigia está confirmadamente assinada nesta tela (portão aberto e coleta viva)? */
+    private fun watcherConfirmed(id: Int): Boolean =
+        watcherGate.confirmedFor(id) && watcherJob?.isActive == true
+
+    private fun ensureEventWatcher(id: Int) {
+        if (!fastDirect || id < 0) return
+        watcherLastUseMs = SystemClock.uptimeMillis()
+        if (watcherDisplayId == id && watcherConfirmed(id)) return
+        synchronized(this) {
+            if (watcherDisplayId == id && watcherConfirmed(id)) return
+            // Troca de tela, religada pós-idle ou vigia morta: o portão fecha e o eventSeq anda
+            // ANTES de cancelar a antiga — captura no vão nem guarda nem reusa carimbo.
+            val token = watcherGate.begin()
+            watcherToken = token
+            watcherJob?.cancel()
+            watcherIdleJob?.cancel()
+            watcherDisplayId = id
+            eventSeq.incrementAndGet() // a troca em si invalida qualquer captura anterior
+            // UNDISPATCHED (padrão do withEventClock): o collect assina na hora, nesta thread,
+            // e só suspende esperando evento — quando o launch volta, a assinatura já existe.
+            // Antes era launch assíncrono: carimbo guardado antes da assinatura perdia a
+            // mudança sem troca de janela que caísse no vão (furo do crítico, build 79).
+            val job = watcherScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                a11y.eventsFor(id).collect {
+                    if (it.eventType and IGNORED_EVENTS == 0) eventSeq.incrementAndGet()
+                }
+            }
+            watcherJob = job
+            job.invokeOnCompletion {
+                synchronized(this@AndroidScreen) {
+                    if (watcherToken == token && watcherGate.end(token)) {
+                        eventSeq.incrementAndGet()
+                        if (watcherDisplayId == id) watcherDisplayId = -1
+                        watcherIdleJob?.cancel()
+                    }
+                }
+            }
+            if (job.isActive && watcherGate.confirm(token, id)) {
+                // A confirmação também invalida: captura lida durante o vão não guarda carimbo
+                // (o eventSeq andou desde o seqBefore dela) e carimbo velho não serve.
+                eventSeq.incrementAndGet()
+            }
+            if (!job.isActive) return
+            // Sem uso por um tempo, a vigia se encerra sozinha (sessão acabou, ninguém fecha o
+            // AndroidScreen): a assinatura de eventos não fica viva pra sempre, e a próxima
+            // captura religa a vigia pelo mesmo caminho confirmado. O desligamento fecha o
+            // portão e invalida ANTES de cancelar a assinatura — sem vão sem vigia com o
+            // portão aberto (era o mesmo furo na religada após o idle).
+            watcherIdleJob = watcherScope.launch {
+                while (true) {
+                    delay(WATCHER_IDLE_MS)
+                    val stop = synchronized(this@AndroidScreen) {
+                        when {
+                            watcherToken != token -> true
+                            SystemClock.uptimeMillis() - watcherLastUseMs < WATCHER_IDLE_MS -> false
+                            else -> {
+                                watcherGate.end(token)
+                                eventSeq.incrementAndGet()
+                                if (watcherDisplayId == id) watcherDisplayId = -1
+                                watcherJob?.cancel()
+                                true
+                            }
+                        }
+                    }
+                    if (stop) break
+                }
+            }
+        }
+    }
+
     /** 最近一次 launch_app 成功打开的包,用于判断是否被切走。 */
     @Volatile private var targetPackage: String? = null
 
@@ -219,7 +318,15 @@ class AndroidScreen(
     }
 
     private fun read() = ScreenReader.read(windows(), screenWidth, screenHeight)
-    private fun treeHash() = ScreenReader.hash(windows())
+
+    /** Hash da árvore (andar os nós sem montar elementos); contado pra linha de tempos do passo. */
+    private fun treeHash(): Long {
+        val start = SystemClock.uptimeMillis()
+        val hash = ScreenReader.hash(windows())
+        hashWalkCount.incrementAndGet()
+        hashMsTotal.addAndGet(SystemClock.uptimeMillis() - start)
+        return hash
+    }
 
     /** 显式使用系统命令或事件工具时按需建屏;普通任务等到第一次打开 App 才建。 */
     suspend fun ensureDisplay() { display.get() }
@@ -243,14 +350,39 @@ class AndroidScreen(
 
     private suspend fun capture(register: Boolean, candidate: (NodeSnapshot) -> Unit = {}): ScreenSnapshot = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext ScreenSnapshot(snapshotId(), null, emptyList(), screenWidth, screenHeight, hasWindow = false)
+        if (fastDirect) ensureEventWatcher(displayId)
+        // Build 79: captura passiva do comando direto reusa a captura checada do passo enquanto
+        // nada mexeu (mesma tela/geração, nenhum evento, recente — ver CaptureCache). A leitura
+        // registrada segue sempre fresca. SnapshotId novo a cada reuso: a semântica de ids e do
+        // registro de nós fica exatamente a de uma captura nova, só a andada na árvore é pulada.
+        if (!register && fastDirect) {
+            val stamp = captureCache.reusable(
+                displayId, ScreenAccessibility.windowGeneration(), eventSeq.get(), SystemClock.uptimeMillis(),
+                watcherConfirmed(displayId),
+            )
+            val hit = cachedSnapshot
+            if (stamp != null && hit != null) {
+                // Frame novo desde a captura: o preto é reconferido (frame igual = veredito igual).
+                val frameNow = display.current?.lastFrameAt()
+                if (frameNow == stamp.frameAtNs || !frameServable() || frameBlack() != true) {
+                    cacheHitCount.incrementAndGet()
+                    val snap = NodeSnapshot(snapshotId(), cachedEntries)
+                    candidate(snap)
+                    return@withContext hit.copy(snapshotId = snap.id)
+                }
+                captureCache.clear()
+            }
+        }
+        val captureStart = SystemClock.uptimeMillis()
         // 上一个动作过了一会儿才开到用户主屏上的:先挪回来再读(只在模型要读的这一屏上做,不在判效果的那一眼里做)
         val late = if (register) lateSpill() else null
+        val seqBefore = eventSeq.get()
         val r = read()
         val after = treeHash()
         val foreground = if (r.topPackage == null) foregroundTaskPackage() else null
         val snap = NodeSnapshot(snapshotId(), r.entries)
         if (register) ids.put(snap) else candidate(snap)
-        ScreenSnapshot(
+        val result = ScreenSnapshot(
             snapshotId = snap.id,
             packageName = r.topPackage,
             elements = r.entries.map { it.element },
@@ -266,6 +398,32 @@ class AndroidScreen(
             captureError = if ((r.anyAppWindow || foreground != null) && frameServable() && frameBlack() == true)
                 ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE else null,
         )
+        captureCount.incrementAndGet()
+        captureMsTotal.addAndGet(SystemClock.uptimeMillis() - captureStart)
+        // Só captura estável, sem frame preto e sem relato de abertura de uma vez só entra no
+        // cache; só se nenhum evento chegou durante a leitura (senão ela já nasceu velha); e só
+        // com a vigia confirmadamente assinada — carimbo guardado antes da assinatura perdia a
+        // mudança do vão e servia tela velha como nova (furo do crítico, build 79).
+        if (fastDirect && !result.changedDuringRead && result.captureError == null &&
+            result.opened == null && eventSeq.get() == seqBefore
+        ) {
+            val stored = captureCache.store(
+                CaptureCache.Stamp(
+                    displayId = displayId,
+                    generation = ScreenAccessibility.windowGeneration(),
+                    hash = r.hash,
+                    eventSeq = eventSeq.get(),
+                    atMs = SystemClock.uptimeMillis(),
+                    frameAtNs = display.current?.lastFrameAt(),
+                ),
+                watcherConfirmed(displayId),
+            )
+            if (stored) {
+                cachedSnapshot = result
+                cachedEntries = r.entries
+            }
+        }
+        result
     }
 
     /**
@@ -1677,7 +1835,16 @@ class AndroidScreen(
      */
     private suspend fun verified(relocatedTo: String? = null, action: suspend () -> Boolean): ActionResult {
         lateSpill()?.let { return ActionResult.Failed("opened_elsewhere", hintLateSpill(it.opened)) }
-        val beforeTree = treeHash()
+        // Build 79: o "antes" da prova de mudança vem do hash da captura checada do passo quando
+        // ela ainda é esta tela (sem evento desde então) — andar a árvore de novo só pra isso era
+        // mais uma captura por toque. Sem cache válido, hash fresco como antes.
+        val beforeTree = if (fastDirect) {
+            ensureEventWatcher(displayId)
+            captureCache.reusable(
+                displayId, ScreenAccessibility.windowGeneration(), eventSeq.get(), SystemClock.uptimeMillis(),
+                watcherConfirmed(displayId),
+            )?.hash ?: treeHash()
+        } else treeHash()
         val beforeFrame = frameSignature()
         // Build 67: o app em que o agente trabalha, e o que estava em cima na tela do dono, antes do passo ([WindowEscape])
         val escapeFrom = if (parkNeedsUser) _target.value?.takeIf { it.packageName == foregroundTaskPackage() } else null
@@ -1691,9 +1858,18 @@ class AndroidScreen(
             actionMs = SystemClock.uptimeMillis() - stepStart
             if (acted) awaitChange(clock, beforeTree, beforeFrame) else null
         } ?: return ActionResult.Failed("action_failed")
-        // Build 78: tempos do passo no log (ação + espera da prova de mudança), sem conteúdo de tela.
+        // Tela mudou: a captura guardada não é mais esta tela (o evento já invalidaria; isto cobre
+        // a mudança calada que só o frame viu).
+        if (changed) captureCache.clear()
+        // Build 78/79: tempos do passo no log (ação + espera da prova + capturas/hits/hash do
+        // passo), sem conteúdo de tela. Contadores drenados aqui: cada linha é um passo.
         if (fastDirect) runCatching {
-            stepTiming("step: action_ms=$actionMs wait_ms=${lastWaitMs} early=$lastWaitEarly changed=$changed total_ms=${SystemClock.uptimeMillis() - stepStart}")
+            stepTiming(
+                "step: action_ms=$actionMs wait_ms=${lastWaitMs} early=$lastWaitEarly changed=$changed " +
+                    "captures=${captureCount.getAndSet(0)} capture_ms=${captureMsTotal.getAndSet(0)} " +
+                    "cache_hits=${cacheHitCount.getAndSet(0)} hash_walks=${hashWalkCount.getAndSet(0)} " +
+                    "hash_ms=${hashMsTotal.getAndSet(0)} total_ms=${SystemClock.uptimeMillis() - stepStart}"
+            )
         }
         // 从挪回来的任务里又打开了一个的,一并算进来
         val profile = adoptFromAdopted(w)
@@ -2189,6 +2365,8 @@ class AndroidScreen(
             treeFingerprint = ::treeHash,
             beforeFingerprint = beforeTree,
             onDone = { waitedMs, early -> lastWaitMs = waitedMs; lastWaitEarly = early },
+            // Build 79: a espera acorda no evento em vez de sondar (estabilidade de 80 ms mantida).
+            awaitEvent = if (fastDirect) clock::awaitEvent else null,
         )
 
     /** 前台不是目标 App、也不是它调起的系统页面或系统选择器时,返回当前前台包名及是否由目标 App 打开。 */
@@ -2579,8 +2757,22 @@ class AndroidScreen(
     /** 记录这块屏上最近一次界面事件的时间。 */
     private class EventClock {
         private val last = AtomicLong(SystemClock.uptimeMillis())
-        fun mark() = last.set(SystemClock.uptimeMillis())
+        /** Build 79: sequência de eventos, pra espera acordar no evento (ChangeWait orientado a evento). */
+        private val seq = MutableStateFlow(0L)
+        fun mark() {
+            last.set(SystemClock.uptimeMillis())
+            seq.value += 1
+        }
         fun quietForMs() = SystemClock.uptimeMillis() - last.get()
+
+        /** Espera até [timeoutMs] por um evento novo; true se um chegou. */
+        suspend fun awaitEvent(timeoutMs: Long): Boolean {
+            val seen = seq.value
+            return withTimeoutOrNull(timeoutMs.coerceAtLeast(0)) {
+                seq.first { it > seen }
+                true
+            } ?: false
+        }
 
         /** 等到连续 [quietMs] 没有界面事件;[capMs] 内等到返回 true。 */
         suspend fun awaitQuiet(quietMs: Long, capMs: Long): Boolean {
@@ -2611,6 +2803,8 @@ class AndroidScreen(
     private companion object {
         /** How long a screenshot of the phone's own screen waits for a look taken after the request (build 58). */
         const val FRESH_FRAME_WAIT_MS = 1_500L
+        /** Build 79: sem captura por isto, a vigia de eventos do cache se encerra sozinha. */
+        const val WATCHER_IDLE_MS = 60_000L
         const val TAG = "MikaScreen"
         /** 动作开始后多久之内主屏冒出来的任务算这个动作开出来的。 */
         const val SPILL_WINDOW_MS = 6_000L

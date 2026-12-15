@@ -68,8 +68,16 @@ object PhoneMacro {
 
     enum class Match { EXACT, CONTAINS, PREFIX }
 
-    /** Quem procurar na árvore: um ou mais textos alternativos, como casar, papel opcional e qual ocorrência (de cima pra baixo). */
-    class Selector(val texts: List<String>, val match: Match, val role: String?, val index: Int, val includeResourceId: Boolean)
+    /**
+     * Quem procurar na árvore: um ou mais textos alternativos, como casar, papel opcional e qual
+     * ocorrência (de cima pra baixo). [indexGiven] diz se quem chamou escolheu a ocorrência: sem
+     * escolha, mais de uma ocorrência pra tocar é ambiguidade nomeada (build 79), não "a primeira
+     * que aparecer" — tocar no elemento errado em silêncio é pior que parar e dizer o porquê.
+     */
+    class Selector(
+        val texts: List<String>, val match: Match, val role: String?, val index: Int,
+        val includeResourceId: Boolean, val indexGiven: Boolean = true,
+    )
 
     sealed class Step(val op: String) {
         class OpenApp(val pkg: String, val cold: Boolean?, val target: String?) : Step("open_app")
@@ -99,7 +107,10 @@ object PhoneMacro {
             "between steps). Ops: open_app{package,cold?,target?}, tap_text/tap_desc{text|any,match?,role?,index?,timeout_ms?}, " +
             "type_text{text,field?,field_match?,enter?,timeout_ms?}, wait_text{text|any,match?,role?,timeout_ms?}, " +
             "media{action: next|previous|play_pause}, volume{level: 0-100}, key{key: back|home|enter}, wait_ms{ms}. match: exact (default), " +
-            "contains or prefix, case-insensitive; the first match is the topmost on screen. \"{{name}}\" in any text is " +
+            "contains or prefix, case-insensitive; matches are ordered topmost first and contains/prefix take the topmost. " +
+            "An exact-match tap whose text appears on more than one element stops with reason=ambiguous_match unless index " +
+            "picks the occurrence (index=0 is the topmost). " +
+            "Repeating the same tap on an unchanged screen stops with reason=repeated_tap_no_change. \"{{name}}\" in any text is " +
             "replaced by vars.name. Stops at the first failing step; the error detail names the step, op, completed " +
             "count and reason. Success returns per-step results, the last tapped element and its row, and the optional report.",
         required = linkedMapOf(
@@ -258,7 +269,8 @@ object PhoneMacro {
         val subbed = texts.map { sub(where, it, vars) }
         if (subbed.any { norm(it).isEmpty() || it.length > 200 }) throw Invalid("invalid_macro $where field=text")
         val index = (o["index"] as? JsonPrimitive)?.let { p -> p.takeIf { !it.isString }?.intOrNull?.takeIf { it in 0..20 } ?: throw Invalid("invalid_macro $where field=index") } ?: 0
-        return Selector(subbed, match(where, o, "match"), str(where, o, "role"), index, includeResourceId)
+        return Selector(subbed, match(where, o, "match"), str(where, o, "role"), index, includeResourceId,
+            indexGiven = o["index"] != null && o["index"] !is JsonNull)
     }
 
     private fun sub(where: String, s: String, vars: Map<String, String>): String =
@@ -274,7 +286,34 @@ object PhoneMacro {
         val midY get() = if (bounds != null && bounds.size == 4) (bounds[1] + bounds[3]) / 2 else cy
     }
 
-    class Screen(val snapshotId: String?, val settled: Boolean, val currentApp: String?, val viewportHeight: Int?, val elements: List<Element>)
+    class Screen(val snapshotId: String?, val settled: Boolean, val currentApp: String?, val viewportHeight: Int?, val elements: List<Element>) {
+        /**
+         * Build 79: índice do snapshot por nome normalizado (e por resourceId normalizado, pro
+         * tap_desc), montado uma vez por leitura — a busca exata vira consulta, e contains/prefix
+         * varrem só os nomes distintos, não cada elemento de novo a cada passo/poll.
+         */
+        val byName: Map<String, List<Element>> by lazy {
+            elements.filter { it.name.isNotBlank() }.groupBy { norm(it.name) }
+        }
+        val byResource: Map<String, List<Element>> by lazy {
+            elements.mapNotNull { e -> e.resourceId?.substringAfterLast('/')?.let { norm(it.replace('_', ' ')) to e } }
+                .groupBy({ it.first }, { it.second })
+        }
+
+        /** Fingerprint do que a tela mostra (sem o snapshotId): igual = mesma tela pro guard de repetição. */
+        val fingerprint: Long by lazy {
+            var hash = -3750763034362895579L
+            fun mix(text: String) {
+                for (c in text) { hash = hash xor c.code.toLong(); hash *= 1099511628211L }
+                hash = hash xor 0x2cL; hash *= 1099511628211L
+            }
+            mix(currentApp.orEmpty())
+            for (e in elements) {
+                mix(e.ref); mix(e.role); mix(e.name); mix(e.bounds.toString()); mix(e.resourceId.orEmpty())
+            }
+            hash
+        }
+    }
 
     fun screen(tree: JsonObject): Screen {
         fun s(o: JsonObject, k: String) = (o[k] as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -306,9 +345,35 @@ object PhoneMacro {
         }
     }
 
-    /** As ocorrências em ordem de tela (de cima pra baixo, depois da esquerda pra direita). */
+    /**
+     * Todas as ocorrências em ordem de tela (de cima pra baixo, depois da esquerda pra direita),
+     * pelo índice do snapshot: exata é consulta direta; contains/prefix varrem os nomes distintos
+     * do índice. Mesmo resultado da varredura elemento a elemento de antes — sem casamento difuso
+     * novo: os três modos continuam sendo os mesmos, só a procura é indexada.
+     */
+    fun findAll(selector: Selector, screen: Screen): List<Element> {
+        val found = LinkedHashSet<Element>()
+        for (text in selector.texts) {
+            val want = norm(text)
+            if (want.isEmpty()) continue
+            fun collect(index: Map<String, List<Element>>) {
+                when (selector.match) {
+                    Match.EXACT -> index[want]?.let(found::addAll)
+                    Match.CONTAINS -> for ((name, els) in index) if (name.contains(want)) found.addAll(els)
+                    Match.PREFIX -> for ((name, els) in index) if (name.startsWith(want)) found.addAll(els)
+                }
+            }
+            collect(screen.byName)
+            if (selector.includeResourceId) collect(screen.byResource)
+        }
+        return found
+            .filter { selector.role == null || it.role.contains(selector.role, ignoreCase = true) }
+            .sortedWith(compareBy<Element>({ it.top }, { it.left }))
+    }
+
+    /** A ocorrência escolhida ([Selector.index]) em ordem de tela, ou null. */
     fun find(selector: Selector, screen: Screen): Element? =
-        screen.elements.filter { matches(selector, it) }.sortedWith(compareBy<Element>({ it.top }, { it.left })).getOrNull(selector.index)
+        findAll(selector, screen).getOrNull(selector.index)
 
     private fun editable(e: Element) = EDITABLE_ROLE.containsMatchIn(e.role)
 
@@ -395,6 +460,7 @@ object PhoneMacro {
 
         private fun runStep(step: Step): Map<String, JsonElement> = when (step) {
             is Step.OpenApp -> {
+                lastTapKey = null // outra tela/contexto: o guard de repetição recomeça
                 act("phone.open_app", buildMap {
                     put("package", JsonPrimitive(step.pkg))
                     step.cold?.let { put("cold", JsonPrimitive(it)) }
@@ -412,12 +478,14 @@ object PhoneMacro {
                 mapOf("found" to JsonPrimitive(clip(el.name)))
             }
             is Step.Type -> {
+                lastTapKey = null
                 type(step)
                 emptyMap()
             }
-            is Step.Media -> { act("phone.media", mapOf("action" to JsonPrimitive(step.action))); emptyMap() }
+            is Step.Media -> { lastTapKey = null; act("phone.media", mapOf("action" to JsonPrimitive(step.action))); emptyMap() }
             is Step.Volume -> { act("phone.volume", mapOf("level" to JsonPrimitive(step.level))); emptyMap() }
             is Step.Key -> {
+                lastTapKey = null
                 when (step.key) {
                     "back" -> act("phone.press_back", emptyMap())
                     "home" -> act("phone.press_key", mapOf("key" to JsonPrimitive("KEYCODE_HOME")))
@@ -493,16 +561,52 @@ object PhoneMacro {
             return stale ?: StepFailed(ErrorCode.TIMEOUT, missing)
         }
 
+        /**
+         * Build 79, guard de repetição: o último toque que deu certo (alvo + fingerprint da tela
+         * em que ele caiu). Repetir o mesmo toque na mesma tela inalterada é o toque sem efeito
+         * sendo tentado de novo às cegas — para com motivo nomeado em vez de tocar. Tela mudou
+         * (ex.: o dígito entrou na calculadora) = outro fingerprint = toque legítimo, passa.
+         */
+        private var lastTapKey: String? = null
+        private var lastTapFingerprint: Long? = null
+
+        private fun tapKey(selector: Selector, el: Element): String =
+            (selector.texts.joinToString("|") + "#" + selector.match + "#" + (selector.role ?: "") +
+                "#" + selector.index + "#" + el.ref + "#" + el.bounds.toString())
+
         /** Acha e toca; se a tela mudou entre a leitura e o toque (stale), lê de novo e repete dentro do prazo do passo. */
         private fun tapUntil(selector: Selector, timeoutMs: Long): Pair<Element, Screen> {
             val end = deadline(timeoutMs)
             lastFailure = null
             while (true) {
                 val s = read()
-                val el = s?.let { lastFailure = null; find(selector, it) }
+                var el: Element? = null
+                if (s != null) {
+                    val all = findAll(selector, s)
+                    when {
+                        // Build 79: texto EXATO repetido sem index escolhido não toca no primeiro em
+                        // silêncio — são elementos idênticos pro seletor, escolher um é chute.
+                        // Espera dentro do prazo (a tela pode assentar e desempatar); persistindo, o
+                        // passo para nomeando a ambiguidade. Contains/prefix são multi-match por
+                        // desenho ("a primeira música da lista") e seguem pegando o de cima.
+                        all.size > 1 && !selector.indexGiven && selector.match == Match.EXACT ->
+                            lastFailure = StepFailed(ErrorCode.EXECUTOR_ERROR, "ambiguous_match")
+                        else -> {
+                            lastFailure = null
+                            el = all.getOrNull(selector.index)
+                        }
+                    }
+                }
                 if (s != null && el != null) {
+                    val key = tapKey(selector, el)
+                    if (key == lastTapKey && s.fingerprint == lastTapFingerprint)
+                        throw StepFailed(ErrorCode.EXECUTOR_ERROR, "repeated_tap_no_change")
                     when (val r = actRaw("phone.tap", mapOf("ref" to JsonPrimitive(el.ref), "snapshotId" to JsonPrimitive(s.snapshotId!!)))) {
-                        is CommandResult.Ok -> return el to s
+                        is CommandResult.Ok -> {
+                            lastTapKey = key
+                            lastTapFingerprint = s.fingerprint
+                            return el to s
+                        }
                         is CommandResult.Err ->
                             if (r.code == ErrorCode.STALE_SNAPSHOT) lastFailure = StepFailed(r.code, r.detail ?: r.code.wire)
                             else throw StepFailed(r.code, r.detail ?: r.code.wire)

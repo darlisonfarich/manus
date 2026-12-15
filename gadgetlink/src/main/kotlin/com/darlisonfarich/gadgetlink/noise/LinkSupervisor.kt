@@ -76,7 +76,13 @@ interface SessionLauncher {
          */
         fun openChatStream(body: ByteArray, sink: StreamSink): Long? = null
 
-        /** resetStream de um stream aberto por [openChatStream] (cancelamento/timeout da delegação). */
+        /**
+         * Build 79 (delegação): POST genérico na sessão registrada — /chat/subscribe (resposta
+         * NDJSON, aberto antes do envio) e /chat/stream (só ACK). null = sessão não ativa.
+         */
+        fun openChatRequest(path: String, headers: List<Header>, body: ByteArray, sink: StreamSink): Long? = null
+
+        /** resetStream de um stream aberto por [openChatStream]/[openChatRequest] (cancelamento/timeout). */
         fun resetChatStream(streamId: Long): Boolean = false
     }
 

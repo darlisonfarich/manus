@@ -25,6 +25,15 @@ internal class DirectPhoneReads(
     private val compress: (ByteArray, Int) -> EncodedPhoneScreenshot?,
     /** Told the internal cause word of each refusal (see [refusalCause]) before it is thrown; for the link log only. */
     private val onRefusal: (String) -> Unit = {},
+    /**
+     * Build 79: the session's checked-verdict cache (see [CheckedVerdictCache]). Null keeps the
+     * old behaviour — every peek pays its own dumpsys and in-use check. The host passes one only
+     * for link sessions, where a macro step reads and acts on the same screen back to back.
+     */
+    private val verdictCache: CheckedVerdictCache? = null,
+    /** Build 79: per-segment timings of this step, for the one link-log line the host drains. */
+    private val timing: StepTiming? = null,
+    private val nowMs: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     suspend fun tree(full: Boolean): JsonObject = guarded { snapshot, protection ->
         requireReadable(snapshot, protection)
@@ -56,8 +65,13 @@ internal class DirectPhoneReads(
             Result.failure(e)
         }
         val (last, _) = checkedPeek()
-        if (generation() != revision || first.copy(snapshotId = last.snapshotId) != last)
-            throw CommandException(ErrorCode.STALE_SNAPSHOT)
+        // Build 79: stability is generation + fingerprint, not whole-snapshot equality. The
+        // fingerprint covers everything the payload could hand out (elements, windows, refusal
+        // flags); what it leaves out (snapshotId, the one-time `opened` report) is not screen
+        // content. A screen that moved during the payload still answers stale, as before.
+        if (generation() != revision ||
+            CheckedVerdictCache.fingerprint(first) != CheckedVerdictCache.fingerprint(last)
+        ) throw CommandException(ErrorCode.STALE_SNAPSHOT)
         result.getOrThrow()
     } catch (e: AppAccessDenied) {
         throw CommandException(ErrorCode.LOCAL_GATE_DENIED, e.code)
@@ -91,7 +105,28 @@ internal class DirectPhoneReads(
     }
 
     private suspend fun checkedPeek(): Pair<ScreenSnapshot, VirtualWindowProtection> {
-        val protection = windowProtection()
+        // Build 79: reuse this step's checked verdict when the screen it approved is still the
+        // screen in front of us — same window generation, identical fingerprint, verdict fresh.
+        // The peek itself is never skipped and the content refusals below always run on it; what
+        // a hit skips is only the dumpsys process and the in-use shell calls. Any mismatch falls
+        // through to the full check, which re-runs both before the snapshot is used.
+        val cache = verdictCache
+        val revision = generation()
+        val cached = cache?.lookup(revision, nowMs())
+        if (cache != null && cached != null) {
+            val snapshot = peekTimed()
+            if (CheckedVerdictCache.fingerprint(snapshot) == cached.fingerprint) {
+                timing?.add("verdict_cache_hit", 0)
+                refuseContent(snapshot)
+                if (snapshot.changedDuringRead || cached.protection == VirtualWindowProtection.Empty &&
+                    (snapshot.hasWindow || snapshot.unreadableApp != null || snapshot.windows.isNotEmpty())
+                ) throw CommandException(ErrorCode.STALE_SNAPSHOT)
+                return snapshot to cached.protection
+            }
+            timing?.add("verdict_cache_miss", 0)
+        }
+        val protection = if (timing != null) timing.measure("protection") { windowProtection() }
+            else windowProtection()
         when (protection) {
             VirtualWindowProtection.Secure -> {
                 runCatching { onRefusal(CAUSE_WINDOW_SECURE) }
@@ -101,16 +136,29 @@ internal class DirectPhoneReads(
             VirtualWindowProtection.Unknown -> throw CommandException(ErrorCode.EXECUTOR_ERROR, WINDOW_CHECK_FAILED)
             else -> Unit
         }
-        val snapshot = screen.peek()
+        val snapshot = peekTimed()
+        refuseContent(snapshot)
+        val inUse = if (timing != null) timing.measure("inuse") { inUseByUser(snapshot) }
+            else inUseByUser(snapshot)
+        if (inUse) throw CommandException(ErrorCode.APP_IN_USE_BY_USER)
+        if (snapshot.changedDuringRead || protection == VirtualWindowProtection.Empty &&
+            (snapshot.hasWindow || snapshot.unreadableApp != null || snapshot.windows.isNotEmpty())
+        ) throw CommandException(ErrorCode.STALE_SNAPSHOT)
+        // Only a permissive verdict is stored; every refusal above leaves the cache untouched,
+        // so a refusal is always rechecked fresh and never sticks.
+        cache?.store(revision, CheckedVerdictCache.fingerprint(snapshot), protection, nowMs())
+        return snapshot to protection
+    }
+
+    private suspend fun peekTimed(): ScreenSnapshot =
+        if (timing != null) timing.measure("peek") { screen.peek() } else screen.peek()
+
+    /** The content refusals (protected surface, password field, black frame) on a fresh peek. */
+    private suspend fun refuseContent(snapshot: ScreenSnapshot) {
         refusalCause(screen, snapshot)?.let {
             runCatching { onRefusal(it) }
             throw CommandException(ErrorCode.LOCAL_GATE_DENIED, wire(it))
         }
-        if (inUseByUser(snapshot)) throw CommandException(ErrorCode.APP_IN_USE_BY_USER)
-        if (snapshot.changedDuringRead || protection == VirtualWindowProtection.Empty &&
-            (snapshot.hasWindow || snapshot.unreadableApp != null || snapshot.windows.isNotEmpty())
-        ) throw CommandException(ErrorCode.STALE_SNAPSHOT)
-        return snapshot to protection
     }
 
     companion object {

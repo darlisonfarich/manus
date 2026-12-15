@@ -2,6 +2,7 @@ package com.wangzan101.mika.gadget
 
 import com.darlisonfarich.gadgetlink.Delegation
 import com.darlisonfarich.gadgetlink.DelegationClient
+import com.darlisonfarich.gadgetlink.DelegationLog
 import com.darlisonfarich.gadgetlink.noise.SessionLauncher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -27,12 +28,18 @@ object DelegationHub {
         Thread(r, "manus-delegacao").apply { isDaemon = true }
     }
 
+    @Volatile private var lastLogged: String? = null
+
     private val client = DelegationClient(
         transport = {
             handle?.let { h ->
                 object : DelegationClient.Transport {
-                    override fun open(body: ByteArray, sink: com.darlisonfarich.gadgetlink.noise.StreamSink) =
-                        h.openChatStream(body, sink)
+                    override fun open(
+                        path: String,
+                        headers: List<com.darlisonfarich.gadgetlink.noise.Header>,
+                        body: ByteArray,
+                        sink: com.darlisonfarich.gadgetlink.noise.StreamSink,
+                    ) = h.openChatRequest(path, headers, body, sink)
                     override fun reset(streamId: Long) { h.resetChatStream(streamId) }
                 }
             }
@@ -44,7 +51,14 @@ object DelegationHub {
         },
         onUpdate = { next ->
             _task.value = next
-            GadgetLink.log("link: delegacao ${next.taskId} ${next.state}" + (next.gate?.let { " gate=$it" } ?: ""))
+            // FAILED com etapa + motivo resumido (DelegationLog): a linha só
+            // com o estado era o diagnóstico mudo da build 78. Progresso em
+            // delta não vira linha nova: só mudança de estado/portão/falha.
+            val line = DelegationLog.line(next)
+            if (line != lastLogged) {
+                lastLogged = line
+                GadgetLink.log(line)
+            }
         },
     )
 

@@ -469,4 +469,114 @@ class PhoneMacroTest {
             d.close()
         }
     }
+
+    // ---- Build 79: índice por snapshot, ambiguidade nomeada, guard de repetição ----
+
+    /** Telefone mínimo com elementos dados; o toque pode trocar a tela (ou não, pro guard). */
+    private class DupPhone(var elements: List<Triple<String, String, Int>>) {
+        val taps = ArrayList<String>()
+        var snapshot = 0
+        var onTap: (String) -> Unit = {}
+        val device = object : MacroDevice {
+            override fun readTree(): JsonObject {
+                snapshot++
+                return buildJsonObject {
+                    put("ok", true)
+                    put("currentApp", "test.app")
+                    put("snapshotId", "s$snapshot")
+                    put("hasWindow", true)
+                    put("screenChangedDuringRead", false)
+                    put("viewport", buildJsonObject { put("width", 1080); put("height", 2400) })
+                    put("elements", buildJsonArray {
+                        for ((ref, name, top) in elements) add(buildJsonObject {
+                            put("ref", ref); put("role", "Button"); put("name", name)
+                            put("center", buildJsonObject { put("x", 500); put("y", top + 25) })
+                            put("bounds", JsonArray(listOf(100, top, 900, top + 50).map(::JsonPrimitive)))
+                        })
+                    })
+                }
+            }
+            override fun act(command: String, args: JsonObject): CommandResult {
+                if (command == "phone.tap") {
+                    val ref = args["ref"]!!.jsonPrimitive.content
+                    taps += ref
+                    onTap(ref)
+                }
+                return CommandResult.Ok(buildJsonObject { put("ok", true) })
+            }
+        }
+    }
+
+    private fun runDup(phone: DupPhone, params: JsonObject): CommandResult {
+        val spec = PhoneMacro.spec({ phone.device }, clock = FakeClock().clock)
+        val (checked, problem) = spec.checkParams(params)
+        assertEquals(null, problem)
+        return spec.handler.run(checked!!)
+    }
+
+    @Test
+    fun exactDuplicateWithoutIndexStopsAmbiguousAndTapsNothing() {
+        val phone = DupPhone(listOf(Triple("e1", "Excluir", 100), Triple("e2", "Excluir", 300)))
+        val r = err(runDup(phone, json(
+            """{"request_id":"a1","steps":[{"op":"tap_text","text":"Excluir","timeout_ms":400}]}""")))
+        assertTrue(r.detail, "reason=ambiguous_match" in r.detail.orEmpty())
+        assertTrue("nada foi tocado", phone.taps.isEmpty())
+    }
+
+    @Test
+    fun exactDuplicateWithIndexTapsTheChosenOccurrence() {
+        val phone = DupPhone(listOf(Triple("e1", "Excluir", 100), Triple("e2", "Excluir", 300)))
+        ok(runDup(phone, json(
+            """{"request_id":"a2","steps":[{"op":"tap_text","text":"Excluir","index":1}]}""")))
+        assertEquals(listOf("e2"), phone.taps)
+        // index=0 explícito também é escolha: o de cima, sem ambiguidade.
+        val phone2 = DupPhone(listOf(Triple("e1", "Excluir", 100), Triple("e2", "Excluir", 300)))
+        ok(runDup(phone2, json(
+            """{"request_id":"a3","steps":[{"op":"tap_text","text":"Excluir","index":0}]}""")))
+        assertEquals(listOf("e1"), phone2.taps)
+    }
+
+    @Test
+    fun prefixMultiMatchStillTakesTheTopmost() {
+        // Contains/prefix são multi-match por desenho ("primeira música"): sem ambiguidade.
+        val phone = DupPhone(listOf(Triple("e1", "Música • A", 100), Triple("e2", "Música • B", 300)))
+        ok(runDup(phone, json(
+            """{"request_id":"a4","steps":[{"op":"tap_text","text":"Música •","match":"prefix"}]}""")))
+        assertEquals(listOf("e1"), phone.taps)
+    }
+
+    @Test
+    fun repeatingTheSameTapOnAnUnchangedScreenStopsNamed() {
+        // O toque "deu certo" mas a tela não mexeu: repetir é tocar às cegas. Para nomeando.
+        val phone = DupPhone(listOf(Triple("e1", "7", 100)))
+        val r = err(runDup(phone, json(
+            """{"request_id":"a5","steps":[{"op":"tap_text","text":"7"},{"op":"tap_text","text":"7"}]}""")))
+        assertTrue(r.detail, "reason=repeated_tap_no_change" in r.detail.orEmpty())
+        assertTrue(r.detail, "completed=1/2" in r.detail.orEmpty())
+        assertEquals("só o primeiro toque saiu", listOf("e1"), phone.taps)
+    }
+
+    @Test
+    fun sameTapAfterTheScreenChangedIsLegitimate() {
+        // Calculadora: tocar 7, o visor muda, tocar 7 de novo é o 77 — passa.
+        val phone = DupPhone(listOf(Triple("e0", "visor 0", 0), Triple("e1", "7", 100)))
+        phone.onTap = { phone.elements = listOf(Triple("e0", "visor 7", 0), Triple("e1", "7", 100)) }
+        ok(runDup(phone, json(
+            """{"request_id":"a6","steps":[{"op":"tap_text","text":"7"},{"op":"tap_text","text":"7"}]}""")))
+        assertEquals(listOf("e1", "e1"), phone.taps)
+    }
+
+    @Test
+    fun indexedFindAllMatchesTheOldScanOrder() {
+        val phone = FakePhone(screen = "ytm_results")
+        val s = PhoneMacro.screen(phone.tree())
+        val all = PhoneMacro.findAll(
+            PhoneMacro.Selector(listOf("música •"), PhoneMacro.Match.PREFIX, null, 0, false), s)
+        assertEquals(
+            listOf("Música • Marvin Gaye • 4:00", "Música • Kings of Leon • 3:23"),
+            all.map { it.name },
+        )
+        assertEquals(2, PhoneMacro.findAll(
+            PhoneMacro.Selector(listOf("sex"), PhoneMacro.Match.CONTAINS, "TextView", 0, false), s).size)
+    }
 }
