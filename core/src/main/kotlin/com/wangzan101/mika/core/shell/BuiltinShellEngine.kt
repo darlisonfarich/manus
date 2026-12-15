@@ -149,6 +149,9 @@ class BuiltinShellEngine(
 
     private val launchLock = Mutex()
     private var failures = 0
+    /** Environment callbacks (Wi-Fi/debugging/developer options) that re-armed this episode. Capped: a flapping
+     *  environment must not resurrect the retry loop forever (judge J6). Reset when the helper comes up or on explicit retry. */
+    private var envRearms = 0
     /** Looks at the local adb port since the helper was last up (picks the fast or the slow interval). */
     private var localPolls = 0
     private var retryJob: Job? = null
@@ -226,7 +229,7 @@ class BuiltinShellEngine(
                     runCatching { platform.stopHelper() }
                     _status.value = BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed)
                 } else if (h != null) {
-                    synchronized(this@BuiltinShellEngine) { failures = 0; localPolls = 0; lapseRetried = false; autoConnectCancelled = false; autoStopped = false; retryJob?.cancel() }; refreshRetryPending()
+                    synchronized(this@BuiltinShellEngine) { failures = 0; envRearms = 0; localPolls = 0; lapseRetried = false; autoConnectCancelled = false; autoStopped = false; retryJob?.cancel() }; refreshRetryPending()
                     autoOn?.reset()
                     // Leave the user's debugging setting as it was when only this launch needed it. Runs
                     // here, on its own job: the handoff cancels the launch job that opened the switch.
@@ -307,16 +310,14 @@ class BuiltinShellEngine(
             return
         }
         autoOn?.reset()
-        synchronized(this) { failures = 0; autoStopped = false }
-        schedule(0)
+        envRearm()
     }
 
     /** Developer options changed: turned on, the paired connection can work again (wireless debugging is reopened if needed). */
     fun developerOptionsChanged() {
         if (helper.value != null || !platform.paired() || rootStart || platform.developerOptions() == false) return
         autoOn?.reset()
-        synchronized(this) { failures = 0; autoStopped = false }
-        schedule(0)
+        envRearm()
     }
 
     /**
@@ -331,8 +332,24 @@ class BuiltinShellEngine(
         val off = s == BuiltinShellStatus.WirelessDebuggingOff || s == BuiltinShellStatus.Failed(BuiltinShellFailure.WifiNotAllowed)
         val retryable = s is BuiltinShellStatus.Failed && BuiltinShellFailures.retryable(s.reason) && platform.paired()
         if (s != BuiltinShellStatus.Failed(BuiltinShellFailure.NoWifi) && !retryable && !(autoOn != null && off)) return
-        synchronized(this) { failures = 0; autoStopped = false }
-        schedule(0)
+        envRearm()
+    }
+
+    /**
+     * Environment changed (Wi-Fi back, wireless debugging or developer options turned on): grant at most
+     * [MAX_ENV_REARMS] extra attempts per episode, WITHOUT resetting the failure count — the backoff keeps
+     * growing and a flapping environment cannot loop forever. Only the helper coming up or an explicit
+     * user retry starts a fresh episode.
+     */
+    private fun envRearm() {
+        val delayMs = synchronized(this) {
+            if (envRearms >= MAX_ENV_REARMS) return
+            envRearms++
+            autoStopped = false
+            // Wait out the current backoff step instead of firing at once on every callback.
+            if (failures == 0) 0L else backoff.delayAfter(failures) ?: backoff.maxMs
+        }
+        schedule(delayMs)
     }
 
     /** 无线调试关着时显示的状态:这个 Wi-Fi 上刚被系统拨回过就照实说,否则就是关着。 */
@@ -660,6 +677,7 @@ class BuiltinShellEngine(
         }
         synchronized(this) {
             failures = 0
+            envRearms = 0
             autoStopped = false
             autoConnectCancelled = false
             retryJob?.cancel()
@@ -718,5 +736,7 @@ class BuiltinShellEngine(
         val ROOT_ASKABLE = setOf(BuiltinShellFailure.RootDenied, BuiltinShellFailure.RootNoAnswer, BuiltinShellFailure.RootNoShellUid)
         /** How long after the lapse of [AutoOnBlock.NotAllowedHere] its one retry runs (see retryAtLapse). */
         const val LAPSE_MARGIN_MS = 1_000L
+        /** Extra attempts environment callbacks may grant per episode before only the user can re-arm. */
+        const val MAX_ENV_REARMS = 3
     }
 }

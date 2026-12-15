@@ -10,7 +10,7 @@ class PairingScreenTest {
     @Test
     fun readsCodeAndPortFromATypicalPairingWindow() {
         val r = read("Pair with device", "Wi-Fi pairing code", "482 913", "IP address & Port", "192.168.1.23:37145", "Cancel")
-        assertEquals(PairingScreenReading("482913", 37145), r)
+        assertEquals(PairingScreenReading("482913", 37145, "192.168.1.23"), r)
     }
 
     @Test
@@ -30,7 +30,7 @@ class PairingScreenTest {
     @Test
     fun ignoresVersionNumbersTimesAndOtherNumbers() {
         val r = read("Android 13", "12:30", "Version 13.0.1", "100%", "482913", "Build 1234567", "10.0.0.5:5555")
-        assertEquals(PairingScreenReading("482913", 5555), r)
+        assertEquals(PairingScreenReading("482913", 5555, "10.0.0.5"), r)
     }
 
     @Test
@@ -98,5 +98,20 @@ class PairingScreenTest {
             PairingAttempt("482913", 37145),
             PairingScreen.attempt(both, portFound = true, status = BuiltinShellStatus.Failed(BuiltinShellFailure.AuthorizationRevoked), tried = emptySet()),
         )
+    }
+    @Test
+    fun connectEndpointOnlyFromWindowWithoutPairingCode() {
+        // Pairing dialog: code + IP:port -> that port is the PAIRING port, never a connect candidate.
+        val dialog = PairingScreen.read(listOf("Pair with code", "482913", "192.0.2.10:37145"))
+        assertEquals("482913", dialog.code)
+        assertNull(PairingScreen.connectEndpoint(dialog))
+        // Wireless-debugging home page: IP:port, no code -> real connect endpoint.
+        val home = PairingScreen.read(listOf("Wireless debugging", "192.0.2.10:41235"))
+        assertEquals(
+            com.wangzan101.mika.core.adb.AdbEndpoint("192.0.2.10", 41235),
+            PairingScreen.connectEndpoint(home),
+        )
+        assertNull(PairingScreen.connectEndpoint(PairingScreenReading(null, null, "192.0.2.10")))
+        assertNull(PairingScreen.connectEndpoint(PairingScreenReading(null, 41235, null)))
     }
 }

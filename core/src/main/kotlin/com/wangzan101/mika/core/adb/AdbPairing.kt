@@ -24,6 +24,13 @@ object AdbServiceTypes {
  */
 fun interface AdbServiceFinder {
     suspend fun findPorts(serviceType: String, timeoutMs: Long): List<Int>
+
+    /**
+     * 验证过的端点(host+端口)。host 为空表示只知道端口,由调用方在本机地址上展开。
+     * 知道精确地址的实现必须重写这个:只给端口,验证过的地址就丢了,连接只能猜。
+     */
+    suspend fun findEndpoints(serviceType: String, timeoutMs: Long): List<AdbEndpoint> =
+        findPorts(serviceType, timeoutMs).map { AdbEndpoint("", it) }
 }
 
 class AdbPairingException(val reason: Reason, message: String, cause: Throwable? = null) : IOException(message, cause) {

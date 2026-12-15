@@ -226,9 +226,13 @@ object Diagnostics {
             PairingDiscovery.Idle -> "not found / not searching"
         })
         line("connect service", p.connect?.let { c ->
-            "cached ${c.cache}, property ${c.property}, mDNS ${c.mdns} candidates; " +
-                (if (c.scanned) "scan: ${c.scanOpen} open, ${c.scanAdb} adb; " else "scan: not run; ") +
-                "manual: " + (if (c.manual) "yes" else "no") + "; " +
+            fun eps(list: List<com.wangzan101.mika.core.adb.AdbEndpoint>): String =
+                if (list.isEmpty()) "none" else list.take(12).joinToString(",") { "${it.host}:${it.port}" } +
+                    if (list.size > 12) ",+${list.size - 12}" else ""
+            "cached ${c.cache}, property ${c.property}, mDNS ${c.mdns}, screen ${c.screen} candidates; " +
+                (if (c.scanned) "scan: ${c.scanOpen} open [${eps(c.scanOpenEndpoints)}], ${c.scanAdb} adb; " else "scan: not run; ") +
+                "manual: " + (c.manualPort?.toString() ?: "no") + "; " +
+                "tried: ${eps(c.tried)}; " +
                 if (c.connected) "connected" else "none connected"
         } ?: "not tried in this session")
         line("notifications", if (i.notificationsAllowed) "allowed" else "blocked")
