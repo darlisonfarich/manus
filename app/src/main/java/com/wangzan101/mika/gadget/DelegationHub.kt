@@ -39,7 +39,7 @@ object DelegationHub {
         },
         deviceId = { deviceId },
         scheduler = { delayMs, task ->
-            val future = schedulerExecutor.schedule(task, delayMs, TimeUnit.MILLISECONDS)
+            val future = schedulerExecutor.schedule(Runnable { task() }, delayMs, TimeUnit.MILLISECONDS)
             DelegationClient.Cancellable { future.cancel(false) }
         },
         onUpdate = { next ->

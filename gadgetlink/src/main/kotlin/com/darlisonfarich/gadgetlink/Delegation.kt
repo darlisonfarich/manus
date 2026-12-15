@@ -189,7 +189,7 @@ object Delegation {
         } catch (_: Throwable) {
             return null
         }
-        val type = obj["type"]?.jsonPrimitive?.contentOrNull ?: return null
+        val type = (obj["type"] as? JsonPrimitive)?.contentOrNull ?: return null
         val text = (obj["text"] ?: obj["answer"] ?: obj["content"])
             ?.let { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
         return when (type) {
