@@ -1,5 +1,6 @@
 package com.wangzan101.mika.gadget
 
+import com.darlisonfarich.gadgetlink.DelegationLog
 import com.darlisonfarich.gadgetlink.commands.CommandResult
 import com.darlisonfarich.gadgetlink.commands.CommandSpec
 import com.darlisonfarich.gadgetlink.commands.ErrorCode
@@ -206,9 +207,11 @@ internal object GadgetPhoneActions {
                     // on the wire, and the link log keeps the stage too, like every other failure line.
                     // An interrupt or a cancellation is the dispatcher's own timeout, not a host failure.
                     // Build 68 (diagnosis of 06/12): the exception itself (type, message, first frames) too, in the local log only.
+                    // Build 80 (crítico B4): o motivo novo é só a classe — exceptionSummary levaria a
+                    // mensagem (que pode ecoar tela/token) pra linha, mesmo sanitizada.
                     if (t !is InterruptedException && t !is CancellationException) runCatching {
                         note("phone: ${stub.name} executor_error stage=host kind=${RefusalWord.of("host_failed", t.javaClass.simpleName)} " +
-                            "threw ${ExceptionLine.of(t)}")
+                            "threw ${ExceptionLine.of(t)} etapa=host motivo=${t.javaClass.simpleName.ifBlank { "Throwable" }}")
                     }
                     throw t
                 }
@@ -228,7 +231,7 @@ internal object GadgetPhoneActions {
                 runBlocking { call(CLOSE_APP_HOST, args) }
             } catch (t: Throwable) {
                 if (t !is InterruptedException && t !is CancellationException) runCatching {
-                    note("phone: $CLOSE_APP executor_error stage=host kind=${RefusalWord.of("host_failed", t.javaClass.simpleName)} threw ${ExceptionLine.of(t)}")
+                    note("phone: $CLOSE_APP executor_error stage=host kind=${RefusalWord.of("host_failed", t.javaClass.simpleName)} threw ${ExceptionLine.of(t)} etapa=host motivo=${t.javaClass.simpleName.ifBlank { "Throwable" }}")
                 }
                 throw t
             }
@@ -271,6 +274,8 @@ internal object GadgetPhoneActions {
      * served, the display refusal kind, the ladder rung and flag set tried, the hands state and what an opening needs when the helper is absent), and,
      * for an open that did not reach the front, what was in front and whether the background-launch token was
      * present. Fixed vocabulary only: every value is a plain code, a number or a package name, never screen content.
+     * Build 80: the line always ends `etapa=<stage or command> motivo=<fixed code or sem_motivo_registrado>`, so a
+     * failed tap, macro step or batch is never mute in the link log (the macro device logs through here too).
      */
     internal fun failureLine(name: String, err: CommandResult.Err, raw: JsonObject): String {
         val failedStep = ((raw["results"] as? JsonArray)?.lastOrNull() as? JsonObject)?.takeIf { it["ok"] != JsonPrimitive(true) }
@@ -279,8 +284,13 @@ internal object GadgetPhoneActions {
         fun num(key: String) = (source[key] as? JsonPrimitive)?.content?.takeIf { SHORT_NUMBER.matches(it) }
         val message = (source["message"] as? JsonPrimitive)?.takeIf { it.isString }?.content.orEmpty()
         val front = FRONT_PACKAGE.find(message)?.groupValues?.get(1)
+        val rawError = (source["error"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+        // Build 80: `operation_failed:<Classe>` (ToolDispatcher) é tipo, não texto: a linha guarda a classe.
+        val operationFailed = rawError?.takeIf { OPERATION_FAILED.matches(it) }
         val reason = word("error")
-        val cause = word("cause")
+        // A cause may be an exception class name (operation_failed's cause); fixed shape only, never free text.
+        val cause = word("cause") ?: (source["cause"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            ?.takeIf { EXCEPTION_NAME.matches(it) }
         val stage = word("stage") ?: when {
             cause == "session_replaced" || reason == "session_not_found" -> "session"
             reason == "phone_unavailable" && cause?.startsWith("display_") == true -> "create"
@@ -288,6 +298,16 @@ internal object GadgetPhoneActions {
             reason == "app_not_in_front" -> "arrive"
             else -> null
         }
+        // Build 80 (FAILED nunca mudo): toda falha de toque/macro/batch sai com etapa e motivo nomeados.
+        // Etapa: a do host quando ele mandou; senão o próprio comando (tap, batch, open_app...).
+        // Motivo: só código fixo (erro do host, cause ou o código do detail) passado pelo sanitizador do
+        // link; texto livre — tela, argumento, token, e-mail — nunca vira motivo: sem código, a linha diz
+        // que não há motivo registrado em vez de fingir um.
+        val etapa = stage ?: name.removePrefix("phone.").replace('.', '_')
+            .takeIf { SAFE_CODE.matches(it) } ?: "desconhecida"
+        val motivo = (operationFailed ?: reason ?: cause
+            ?: err.detail?.substringBefore(':')?.trim()?.takeIf { SAFE_CODE.matches(it) })
+            ?.let { DelegationLog.safe(it) }?.takeIf { it.isNotBlank() } ?: "sem_motivo_registrado"
         return buildString {
             append("phone: ").append(name).append(' ').append(err.code.wire)
             // Build 68: an explained detail ("code: explanation") logs its code; the explanation is fixed text the log does not need.
@@ -309,6 +329,7 @@ internal object GadgetPhoneActions {
             if ("Nothing came to the foreground" in message) append(" front=none")
             else if (front != null) append(" front=").append(front)
             if (BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN in message) append(" bal=1")
+            append(" etapa=").append(etapa).append(" motivo=").append(motivo)
         }
     }
 
@@ -336,8 +357,26 @@ internal object GadgetPhoneActions {
         val cause = ((failedStep?.get("cause") ?: raw["cause"]) as? JsonPrimitive)?.content
         val reason = error?.content
         // Part of a batch already ran: whatever stopped the rest, Muse must reconcile instead of retrying.
-        val completed = (raw["completed"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
-        if (completed > 0 || raw["executed"] == JsonPrimitive(true))
+        // Build 80: completed counts successes only. When the step results ride along they are the proof —
+        // an inflated completed (the failed step counted) must not force a reconcile of a batch where
+        // nothing actually ran; without results (reconcile of a checkpoint) the host's count stands.
+        // Crítico B5: successes-only alone also dropped the reconcile for a step that EXECUTED and
+        // failed (a gesture that may have landed, a half-typed field) — retrying the batch would run
+        // it again. So the reconcile is only suppressed when the failed step provably never ran:
+        // the host said executed=false, a gate denied it, or it died resolving its target
+        // (stale/ref) before any gesture. Every other failed step keeps the reconcile.
+        val stepResults = raw["results"] as? JsonArray
+        val completed = if (stepResults != null)
+            stepResults.count { (it as? JsonObject)?.get("ok") == JsonPrimitive(true) }
+        else (raw["completed"] as? JsonPrimitive)?.content?.toIntOrNull() ?: 0
+        val failedStepNotExecuted = failedStep != null && (
+            failedStep["executed"] == JsonPrimitive(false) ||
+                failedStep["gateDenied"] == JsonPrimitive(true) ||
+                reason in NOT_EXECUTED_STEP_REASONS
+            )
+        if (completed > 0 || raw["executed"] == JsonPrimitive(true) ||
+            (failedStep != null && !failedStepNotExecuted)
+        )
             return CommandResult.Err(ErrorCode.EXECUTOR_ERROR, "reconcile_request_id")
         val gate = (failedStep ?: raw)["gateDenied"] == JsonPrimitive(true)
         return when {
@@ -377,9 +416,15 @@ internal object GadgetPhoneActions {
                 CommandResult.Err(ErrorCode.UNAVAILABLE, cause?.takeIf { SAFE_CODE.matches(it) })
             // Build 68 (owner, 06/12): the owner set which version of this app the agent uses; say which one to open.
             reason in VERSION_REFUSALS -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR, versionDetail(reason!!, (raw["useUser"] as? JsonPrimitive)?.intOrNull))
+            // Build 80: the executor's own exception, named by type only (ToolDispatcher allowlists the class);
+            // the class is the detail, never the exception message.
+            reason != null && OPERATION_FAILED.matches(reason) ->
+                CommandResult.Err(ErrorCode.EXECUTOR_ERROR, reason)
             // Never mute: an internal code without a mapping (invalid_commands, request_id_required, ...) still
             // reaches the caller as the detail, as long as it is a plain fixed code and not screen content.
-            else -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR, reason?.takeIf { SAFE_CODE.matches(it) }?.let(::explained))
+            // Build 80: no usable code at all is named too (host_error_missing), never a bare executor_error.
+            else -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR,
+                reason?.takeIf { SAFE_CODE.matches(it) }?.let(::explained) ?: "host_error_missing")
         }
     }
 
@@ -396,6 +441,22 @@ internal object GadgetPhoneActions {
      * unavailable (with their explanation) instead of executor_error.
      */
     internal val VERSION_REFUSALS = setOf("main_copy_reserved", "normal_version_chosen")
+
+    /**
+     * Build 80 (crítico B5): os únicos motivos de passo de batch que provam, pelo nome, que nada
+     * executou — a tela/ref morreu antes do gesto. Gate e `executed=false` explícito são as outras
+     * duas provas (ver [result]); qualquer outro passo falho mantém o reconcile.
+     */
+    internal val NOT_EXECUTED_STEP_REASONS = setOf(
+        // stale/ref: o alvo morreu antes do gesto.
+        "stale_snapshot", "stale_ref", "target_unresolved", "ref_expired", "ref_not_found",
+        // gate: recusa antes de executar (needs_user só nasce de preflight/superfície/guard,
+        // nunca do gesto; app_needs_user fica fora — esse app abriu de verdade).
+        "needs_user", "payment_requires_takeover", "password_requires_takeover",
+        "approval_unavailable", "confirmation_required", "approval_required", "own_app",
+        "app_access_denied", "guard_warning", "guard_stopped",
+        "remote_access_disabled", "write_disabled",
+    )
 
     /** A version refusal, naming the copy's user when the host knows it (one copy): "...; use user 999". */
     internal fun versionDetail(code: String, useUser: Int?): String =
@@ -442,8 +503,12 @@ internal object GadgetPhoneActions {
 
     private val PHONE_STATES = setOf(PhoneState.DEVICE_LOCKED, PhoneState.SCREEN_OFF, PhoneState.ACCESSIBILITY_OFF)
 
-    /** Fixed local refusal codes only; anything else is withheld from the detail. */
-    private val SAFE_CODE = Regex("[a-z_]{1,40}")
+    /** Fixed local refusal codes only; anything else is withheld from the detail. Build 80: digits allowed (`http_500`). */
+    private val SAFE_CODE = Regex("[a-z][a-z0-9_]{0,39}")
+    /** `operation_failed:<Classe>` from ToolDispatcher: the exception type only, already allowlisted there. */
+    private val OPERATION_FAILED = Regex("operation_failed:[A-Z][A-Za-z0-9]{0,63}")
+    /** An exception class name as a cause: type only, fixed shape. */
+    private val EXCEPTION_NAME = Regex("[A-Z][A-Za-z0-9]{2,63}(Exception|Error)")
     /** A short unsigned number (a flag-set index), the only numeric field the failure line carries. */
     private val SHORT_NUMBER = Regex("\\d{1,3}")
 

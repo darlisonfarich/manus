@@ -36,6 +36,8 @@ class CheckedVerdictCacheTest {
         var now = 0L
         var protectionCalls = 0
         var inUseCalls = 0
+        /** Build 80: a janela troca durante o dumpsys (TOCTOU do store do veredito). */
+        var bumpGenerationOnProtection = false
         var peekCalls = 0
         val timing = StepTiming { now }
 
@@ -49,7 +51,7 @@ class CheckedVerdictCacheTest {
             } as ScreenPort
             return DirectPhoneReads(
                 screen, { generation },
-                { protectionCalls++; protection },
+                { protectionCalls++; if (bumpGenerationOnProtection) generation++; protection },
                 { inUseCalls++; inUse },
                 { VirtualScreenshot.Png("png".toByteArray()) },
                 { data, limit -> encodePhoneScreenshot(data, limit) { _, _ -> null } },
@@ -167,5 +169,18 @@ class CheckedVerdictCacheTest {
         val c = snapshot("hello!", id = "s1")
         assertEquals(CheckedVerdictCache.fingerprint(a), CheckedVerdictCache.fingerprint(b))
         assertTrue(CheckedVerdictCache.fingerprint(a) != CheckedVerdictCache.fingerprint(c))
+    }
+
+    @Test fun verdictCheckedAcrossWindowChangeIsNotStored() = runBlocking {
+        // Build 80 (TOCTOU): generation de antes do dumpsys != depois da leitura = proteção e
+        // snapshot podem ser de telas diferentes; a composição não entra no cache e a próxima
+        // leitura paga a checagem completa de novo. peekOnce: uma checagem só, sem o double-peek
+        // do guarded (que responderia stale pela troca de generation, outro caminho).
+        val fake = Fake().apply { current = snapshot(); bumpGenerationOnProtection = true }
+        val phone = fake.reads()
+        phone.peekOnce { it.packageName }
+        phone.peekOnce { it.packageName }
+        assertEquals("veredito atravessando troca de janela não cacheia", 2, fake.protectionCalls)
+        assertEquals(2, fake.inUseCalls)
     }
 }

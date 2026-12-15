@@ -47,6 +47,18 @@ class ScreenTextTest {
         assertEquals(500, normalize(540, 1080))
     }
 
+    @Test fun actionableMarksClickableOrEditableUnlessDisabled() {
+        // Build 80: the passive tree says what can be acted on, so a display "7" and the "7"
+        // button are distinguishable downstream. Disabled never counts, even when clickable.
+        val display = UiElement("@e1", "TextView", "7", 540, 60, listOf(0, 0, 999, 99), null, false, false, false)
+        val button = UiElement("@e2", "Button", "7", 540, 160, listOf(0, 100, 999, 199), null, true, false, false)
+        val field = UiElement("@e3", "EditText", "", 540, 260, listOf(0, 200, 999, 299), null, false, true, false)
+        val disabled = button.copy(ref = "@e4", states = setOf(UiStates.DISABLED))
+        val (arr, _) = ScreenJson.elements(snap(display, button, field, disabled), 10)
+        assertEquals(listOf("false", "true", "true", "false"),
+            arr.map { it.jsonObject["actionable"]!!.jsonPrimitive.content })
+    }
+
     @Test fun hintTextIsMarkedSoItIsNotMistakenForTypedText() {
         val field = UiElement("@e1", "EditText", "热词示例", 540, 120, listOf(0, 0, 999, 99), null, true, true, false, hint = true)
         val typed = field.copy(ref = "@e2", name = "咖啡", hint = false)

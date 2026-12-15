@@ -224,10 +224,12 @@ class RunTimelineViewModel(
 
         // 结果可能被截短成不合法的 JSON:ok / error 只按顶层键的写法找(元素文字里的引号是转义过的,不会误中)
         private val NOT_OK = Regex(""""ok"\s*:\s*false""")
-        private val ERROR = Regex(""""error"\s*:\s*"([a-z_]+)"""")
+        // Build 80: operation_failed:<Classe> (e códigos com dígito, http_500) também são erro
+        // nomeável; o rótulo busca pelo código antes do ':'.
+        private val ERROR = Regex(""""error"\s*:\s*"([a-z][a-z0-9_]*(?::[A-Z][A-Za-z0-9]*)?)"""")
 
         private fun resultLabel(json: String, changed: Boolean?): String = when {
-            NOT_OK.containsMatchIn(json) -> ERROR.find(json)?.groupValues?.get(1)?.let { ERROR_LABELS[it] }?.let { tr(R.string.result_error_detail, it) } ?: tr(R.string.result_error)
+            NOT_OK.containsMatchIn(json) -> ERROR.find(json)?.groupValues?.get(1)?.substringBefore(':')?.let { ERROR_LABELS[it] }?.let { tr(R.string.result_error_detail, it) } ?: tr(R.string.result_error)
             changed == true -> tr(R.string.result_effective)
             changed == false -> tr(R.string.result_unchanged)
             else -> tr(R.string.result_completed)

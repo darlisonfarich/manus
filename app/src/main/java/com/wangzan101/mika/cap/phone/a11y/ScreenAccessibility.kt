@@ -72,6 +72,10 @@ open class ScreenAccessibility : AccessibilityService() {
 
     override fun onAccessibilityEvent(event: AccessibilityEvent) {
         if (instance.value !== this) return
+        // Build 80: o seq que invalida o cache de captura anda AQUI, síncrono, antes do retorno
+        // de app negado e de qualquer tryEmit — coletor atrasado/descartado (DROP_OLDEST) não
+        // segura mais a tela pré-mudança dentro do TTL (ver SyncEventCounter).
+        syncEventSeq.onEvent(event.eventType)
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) windowChanges.tryEmit(Unit)
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED || event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             windowGeneration.incrementAndGet()
@@ -238,6 +242,24 @@ open class ScreenAccessibility : AccessibilityService() {
 
         /** 窗口每加上、拿掉、换页一次就加一(任何屏上的都算);只用来判断「窗口自上次以来变没变」,值本身没有含义。 */
         fun windowGeneration(): Long = windowGeneration.get()
+
+        // 悬停、触摸探索、手势识别、无障碍焦点这些不是界面内容的变化
+        const val IGNORED_EVENTS = AccessibilityEvent.TYPE_VIEW_HOVER_ENTER or AccessibilityEvent.TYPE_VIEW_HOVER_EXIT or
+            AccessibilityEvent.TYPE_TOUCH_EXPLORATION_GESTURE_START or AccessibilityEvent.TYPE_TOUCH_EXPLORATION_GESTURE_END or
+            AccessibilityEvent.TYPE_GESTURE_DETECTION_START or AccessibilityEvent.TYPE_GESTURE_DETECTION_END or
+            AccessibilityEvent.TYPE_TOUCH_INTERACTION_START or AccessibilityEvent.TYPE_TOUCH_INTERACTION_END or
+            AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUSED or AccessibilityEvent.TYPE_VIEW_ACCESSIBILITY_FOCUS_CLEARED
+
+        /**
+         * Build 80: eventos relevantes desde o processo subir, contados síncronos no callback
+         * (ver [SyncEventCounter]). É este contador que o cache de captura lê; o coletor
+         * assíncrono da vigia não invalida mais nada.
+         */
+        private val syncEventSeq = SyncEventCounter(
+            IGNORED_EVENTS, AccessibilityEvent.TYPE_NOTIFICATION_STATE_CHANGED,
+        )
+
+        fun eventSeq(): Long = syncEventSeq.get()
         private val notifications = MutableSharedFlow<ScreenEvent>(
             extraBufferCapacity = EVENT_BUFFER,
             onBufferOverflow = BufferOverflow.DROP_OLDEST,

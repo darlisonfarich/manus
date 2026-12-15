@@ -101,4 +101,111 @@ class CaptureCacheTest {
         assertFalse(gate.end(old)) // morte atrasada da antiga não fecha a nova
         assertTrue(gate.confirmedFor(9))
     }
+
+    // ---- build 80: seq síncrono, TOCTOU no store, prova no ponto de escrita, clear pós-ação ----
+    // A prova da 79 era vacuosa em composição: seq assíncrono (coletor IO + DROP_OLDEST +
+    // notificationTimeout) servia tela pré-mudança dentro do TTL, e o store carimbava seq novo
+    // em árvore velha. Estes testes simulam as sequências na bancada (política pura).
+
+    @Test fun syncSeqCountsInCallbackBeforeAnyCollectorRuns() {
+        // Máscaras falsas: hover=1 ignorado, notificação=64 excluída, conteúdo=2048 conta.
+        val counter = SyncEventCounter(ignoredMask = 1, excludedType = 64)
+        val seqAtCapture = counter.get()
+        // A tela muda; o callback conta na hora — nenhum coletor drenou, nenhum tryEmit houve,
+        // e app negado nem entra na conta (o contador não conhece pacote: conta antes do retorno).
+        assertTrue(counter.onEvent(2048))
+        // Mesmo com o coletor atrasado pra sempre, o seq já andou: carimbo velho não serve.
+        val cache = CaptureCache().apply {
+            store(stamp(eventSeq = seqAtCapture), watcherConfirmed = true)
+        }
+        assertNull(cache.reusable(7, 3, counter.get(), nowMs = 1_200, watcherConfirmed = true))
+    }
+
+    @Test fun syncSeqIgnoresHoverAndNotificationOnly() {
+        val counter = SyncEventCounter(ignoredMask = 1 or 2, excludedType = 64)
+        assertFalse(counter.onEvent(1)) // hover
+        assertFalse(counter.onEvent(64)) // notificação não é conteúdo da tela
+        assertEquals(0L, counter.get())
+        assertTrue(counter.onEvent(32)) // janela mudou
+        assertTrue(counter.onEvent(2048)) // conteúdo mudou
+        assertEquals(2L, counter.get())
+    }
+
+    @Test fun storeCheckedStampsBeforeValuesWhenNothingMoved() {
+        val cache = CaptureCache()
+        val stored = cache.storeChecked(
+            displayBefore = 7, displayAfter = 7,
+            generationBefore = 3, generationAfter = 3,
+            hash = 42L, seqBefore = 10, seqAfter = 10,
+            atMs = 1_000, frameAtNs = null, watcherConfirmed = true,
+        )
+        assertNotNull(stored)
+        assertEquals(10L, stored!!.eventSeq)
+        assertEquals(3L, stored.generation)
+        assertNotNull(cache.reusable(7, 3, 10, nowMs = 1_200, watcherConfirmed = true))
+    }
+
+    @Test fun storeCheckedRefusesEventDuringReadToctou() {
+        // Sequência do furo: lê árvore velha (seq 10), evento cai durante a leitura (seq 11),
+        // store antigo carimbava 11 na árvore velha e ela servia como fresca pelo TTL.
+        val cache = CaptureCache()
+        val stored = cache.storeChecked(
+            displayBefore = 7, displayAfter = 7,
+            generationBefore = 3, generationAfter = 3,
+            hash = 42L, seqBefore = 10, seqAfter = 11,
+            atMs = 1_000, frameAtNs = null, watcherConfirmed = true,
+        )
+        assertNull(stored)
+        assertEquals(null, cache.current())
+        assertNull(cache.reusable(7, 3, 11, nowMs = 1_100, watcherConfirmed = true))
+    }
+
+    @Test fun storeCheckedRefusesWindowOrDisplayChangeDuringRead() {
+        val cache = CaptureCache()
+        assertNull(cache.storeChecked(7, 7, 3, 4, 42L, 10, 10, 1_000, null, watcherConfirmed = true))
+        assertNull(cache.storeChecked(7, 8, 3, 3, 42L, 10, 10, 1_000, null, watcherConfirmed = true))
+        assertEquals(null, cache.current())
+    }
+
+    @Test fun writeProofCatchesSilentChangeWithinTtl() {
+        // Composição stale: captura baseou o passo, tela mudou sem evento (ou coletor atrasado),
+        // seq/generation/TTL todos "ok" — só o hash fresco no ponto de escrita pega.
+        val cache = cacheWithStamp() // hash 42
+        val proof = cache.proofStamp(displayId = 7, nowMs = 1_200)
+        assertNotNull(proof)
+        assertEquals(CaptureCache.WriteVerdict.Stale, CaptureCache.writeVerdict(proof, freshHash = 43L))
+        assertEquals(CaptureCache.WriteVerdict.Match, CaptureCache.writeVerdict(proof, freshHash = 42L))
+    }
+
+    @Test fun writeProofSurvivesBenignEventWithSameContent() {
+        // Evento andou o seq (carimbo não é mais reusável pra leitura), mas o conteúdo é o
+        // mesmo: a prova compara hash, não seq — gesto segue, sem stale falso.
+        val cache = cacheWithStamp()
+        assertNull(cache.reusable(7, 3, eventSeq = 11, nowMs = 1_200, watcherConfirmed = true))
+        val proof = cache.proofStamp(displayId = 7, nowMs = 1_200)
+        assertEquals(CaptureCache.WriteVerdict.Match, CaptureCache.writeVerdict(proof, freshHash = 42L))
+        assertEquals(CaptureCache.WriteVerdict.Stale, CaptureCache.writeVerdict(proof, freshHash = 99L))
+    }
+
+    @Test fun writeProofHasNoStampOutsideTtlOrOtherDisplay() {
+        val cache = cacheWithStamp()
+        // Fora do TTL o carimbo não é base deste passo: sem prova, gesto segue como antes
+        // (toque por coordenada sem observação prévia não trava em stale eterno).
+        assertNull(cache.proofStamp(7, nowMs = 1_000 + CaptureCache.TTL_MS + 1))
+        assertNull(cache.proofStamp(8, nowMs = 1_200))
+        assertEquals(
+            CaptureCache.WriteVerdict.NoStamp,
+            CaptureCache.writeVerdict(cache.proofStamp(7, nowMs = 9_999), freshHash = 43L),
+        )
+    }
+
+    @Test fun clearAfterExecutedActionDropsProofAndReuse() {
+        // verified limpa após QUALQUER ação executada (mudou ou não, falhou ou não): o passo
+        // seguinte não reusa a captura pré-toque nem prova contra ela.
+        val cache = cacheWithStamp()
+        assertNotNull(cache.reusable(7, 3, 10, nowMs = 1_100, watcherConfirmed = true))
+        cache.clear() // o clear do finally do verified / das primitivas de toque
+        assertNull(cache.reusable(7, 3, 10, nowMs = 1_100, watcherConfirmed = true))
+        assertNull(cache.proofStamp(7, nowMs = 1_100))
+    }
 }

@@ -171,7 +171,7 @@ class GadgetPhoneActionsTest {
         assertEquals(ErrorCode.LOCAL_GATE_DENIED, code("""{"ok":false,"results":[{"ok":false,"error":"needs_user"}]}""").code)
         assertEquals(ErrorCode.APP_IN_USE_BY_USER, code("""{"ok":false,"error":"wait_timeout","cause":"app_in_use_by_user"}""").code)
         assertEquals("reconcile_request_id", code("""{"ok":false,"error":"delivery_unknown"}""").detail)
-        assertNull(code("""{"ok":false,"error":"private user content"}""").detail)
+        assertEquals("host_error_missing", code("""{"ok":false,"error":"private user content"}""").detail)
     }
 
     @Test fun aCopyFailureReachesTheMuseWithItsCodeAndAShortExplanation() {
@@ -192,9 +192,10 @@ class GadgetPhoneActionsTest {
         for (code in listOf("copy_needs_helper", "copy_list_unreadable", "copy_unavailable", "app_closed_helper_lost"))
             assertEquals(code, ErrorCode.UNAVAILABLE, err("""{"ok":false,"error":"$code","executed":false}""").code)
         assertEquals(ErrorCode.EXECUTOR_ERROR, err("""{"ok":false,"error":"copy_not_opened","executed":false}""").code)
-        // A code without an explanation still leaves bare, and free text still leaves nothing.
+        // A code without an explanation still leaves bare; free text leaves no text, but build 80 names
+        // the missing code instead of a mute executor_error.
         assertEquals("invalid_commands", err("""{"ok":false,"error":"invalid_commands","executed":false}""").detail)
-        assertNull(err("""{"ok":false,"error":"Some Private Text","executed":false}""").detail)
+        assertEquals("host_error_missing", err("""{"ok":false,"error":"Some Private Text","executed":false}""").detail)
         // The link's log keeps only the code of an explained detail.
         val e = err("""{"ok":false,"error":"copy_not_opened","executed":false}""")
         val line = GadgetPhoneActions.failureLine("phone.open_app", e, json("""{"ok":false,"error":"copy_not_opened"}"""))
@@ -543,5 +544,103 @@ class GadgetPhoneActionsTest {
         assertTrue("phone.close_app" in cancel.description && "stillPlaying" in cancel.description)
         val ok = (cancel.handler.run(JsonObject(emptyMap())) as CommandResult.Ok).payload.jsonObject
         assertEquals(1, ok["stillPlaying"]!!.jsonArray.size)
+    }
+
+    // Build 80 (FAILED nunca mudo): um teste por furo do diagnóstico.
+
+    @Test fun failureLineAlwaysNamesEtapaAndMotivoForTapMacroAndBatch() {
+        fun line(name: String, raw: String): String {
+            val r = json(raw)
+            return GadgetPhoneActions.failureLine(name, GadgetPhoneActions.result(name, r) as CommandResult.Err, r)
+        }
+        // Toque avulso e passo de macro passam pela mesma linha (GadgetPhoneMacroDevice.act).
+        assertTrue(line("phone.tap", """{"ok":false,"error":"ref_not_found","executed":false}""")
+            .endsWith("etapa=tap motivo=ref_not_found"))
+        assertTrue(line("phone.run_batch",
+            """{"ok":false,"completed":0,"results":[{"ok":false,"error":"window_check_failed"}]}""")
+            .endsWith("etapa=run_batch motivo=window_check_failed"))
+        // Sem código do host: o motivo nomeia a ausência (host_error_missing), nunca fica mudo.
+        assertTrue(line("phone.tap", """{"ok":false,"executed":false}""")
+            .endsWith("etapa=tap motivo=host_error_missing"))
+        // Nem detail utilizável: aí sim, sem_motivo_registrado.
+        val bare = GadgetPhoneActions.failureLine("phone.tap",
+            CommandResult.Err(ErrorCode.UNAVAILABLE), json("""{"ok":false}"""))
+        assertTrue(bare, bare.endsWith("etapa=tap motivo=sem_motivo_registrado"))
+    }
+
+    @Test fun failureLineNeverLeaksTokenEmailOrScreenTextAsMotivo() {
+        val raw = json("""{"ok":false,"error":"token=sk-1234567890abcdef","executed":false,""" +
+            """"message":"Saldo de alguem@exemplo.com Bearer abcdef1234567890"}""")
+        val err = GadgetPhoneActions.result("phone.tap", raw) as CommandResult.Err
+        val line = GadgetPhoneActions.failureLine("phone.tap", err, raw)
+        assertTrue(line, line.endsWith("etapa=tap motivo=host_error_missing"))
+        assertFalse(line, "sk-" in line)
+        assertFalse(line, "@" in line)
+        assertFalse(line, "Saldo" in line)
+        assertEquals("host_error_missing", err.detail)
+    }
+
+    @Test fun aCodeWithDigitsSurvivesAsDetailAndMotivo() {
+        val raw = json("""{"ok":false,"error":"http_500","executed":false}""")
+        val err = GadgetPhoneActions.result("phone.tap", raw) as CommandResult.Err
+        assertEquals("http_500", err.detail)
+        assertTrue(GadgetPhoneActions.failureLine("phone.tap", err, raw).endsWith("motivo=http_500"))
+    }
+
+    @Test fun operationFailedKeepsOnlyTheExceptionClass() {
+        val raw = json("""{"ok":false,"error":"operation_failed:IllegalStateException","cause":"IllegalStateException","executed":false}""")
+        val err = GadgetPhoneActions.result("phone.tap", raw) as CommandResult.Err
+        assertEquals(ErrorCode.EXECUTOR_ERROR, err.code)
+        assertEquals("operation_failed:IllegalStateException", err.detail)
+        val line = GadgetPhoneActions.failureLine("phone.tap", err, raw)
+        assertTrue(line, line.contains("cause=IllegalStateException"))
+        assertTrue(line, line.endsWith("etapa=tap motivo=operation_failed:IllegalStateException"))
+    }
+
+    @Test fun anExecutedButFailedBatchStepKeepsTheReconcile() {
+        fun err(raw: String) = GadgetPhoneActions.result("phone.run_batch", json(raw)) as CommandResult.Err
+        // Crítico B5: passo executado-e-falhou (gesto pode ter caído) com zero sucessos não
+        // pode virar erro comum — repetir o batch executaria o passo de novo.
+        assertEquals("reconcile_request_id", err(
+            """{"ok":false,"completed":0,"results":[{"ok":false,"error":"action_failed_gesture"}]}""").detail)
+        assertEquals("reconcile_request_id", err(
+            """{"ok":false,"completed":0,"results":[{"ok":false,"error":"operation_failed:IllegalStateException","cause":"IllegalStateException"}]}""").detail)
+        // Só o comprovadamente não-executado suprime: executed=false, gate, stale/ref.
+        assertEquals("window_check_failed", err(
+            """{"ok":false,"completed":0,"results":[{"ok":false,"error":"window_check_failed","executed":false}]}""").detail)
+        assertEquals(ErrorCode.LOCAL_GATE_DENIED, err(
+            """{"ok":false,"completed":0,"results":[{"ok":false,"error":"needs_user","gateDenied":true}]}""").code)
+        assertEquals(ErrorCode.STALE_SNAPSHOT, err(
+            """{"ok":false,"completed":0,"results":[{"ok":false,"error":"stale_snapshot","executed":false}]}""").code)
+        assertEquals("ref_expired", err(
+            """{"ok":false,"completed":0,"results":[{"ok":false,"error":"ref_expired"}]}""").detail)
+    }
+
+    @Test fun hostThrowLineMotivoIsOnlyTheExceptionClass() {
+        // Crítico B4: a mensagem da exceção (pode ecoar tela/token) não entra no motivo novo.
+        val notes = mutableListOf<String>()
+        val specs = GadgetPhoneActions.specs({ "active" }, note = { notes += it }) { _, _ ->
+            throw IllegalStateException("Saldo secreto da tela")
+        }
+        val tap = CommandCatalog.museManus(emptyList(), controlCommands = specs).find("phone.tap")!!
+        try {
+            tap.handler.run(json("""{"request_id":"abcdefgh","x":1,"y":2}"""))
+            fail("devia relançar")
+        } catch (e: IllegalStateException) {
+            assertEquals("Saldo secreto da tela", e.message)
+        }
+        val line = notes.single()
+        assertTrue(line, line.endsWith("etapa=host motivo=IllegalStateException"))
+        assertFalse(line, "motivo=IllegalStateException:" in line)
+    }
+
+    @Test fun anInflatedBatchCompletedDoesNotForceReconcileWhenNothingRan() {
+        fun err(raw: String) = GadgetPhoneActions.result("phone.run_batch", json(raw)) as CommandResult.Err
+        // Host antigo contava o passo que falhou: completed=1 com zero sucessos não é reconcile, é o erro do passo.
+        val first = err("""{"ok":false,"completed":1,"results":[{"ok":false,"error":"ref_not_found"}]}""")
+        assertEquals("ref_not_found", first.detail)
+        // Sucesso de verdade antes da falha continua reconcile.
+        val partial = err("""{"ok":false,"completed":2,"results":[{"ok":true},{"ok":false,"error":"ref_not_found"}]}""")
+        assertEquals("reconcile_request_id", partial.detail)
     }
 }

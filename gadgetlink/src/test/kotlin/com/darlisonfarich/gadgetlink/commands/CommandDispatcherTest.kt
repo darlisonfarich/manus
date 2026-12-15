@@ -642,6 +642,34 @@ class CommandDispatcherTest {
         assertTrue(lines.toString(), lines.any { it.contains("|b|nope.nope|not_implemented|") })
     }
 
+    @Test
+    fun theAuditCarriesTheSafeDetailCodeAndNeverFreeText() {
+        // Build 80: a auditoria dizia só o código da taxonomia; agora leva o token seguro do detail.
+        val audit = Collections.synchronizedList(ArrayList<InvokeAuditEntry>())
+        val named = counting("test.tap", AtomicInteger()) {
+            CommandResult.Err(ErrorCode.EXECUTOR_ERROR, "window_check_failed")
+        }
+        val free = counting("test.free", AtomicInteger()) {
+            CommandResult.Err(ErrorCode.EXECUTOR_ERROR, "token=sk-1234567890abcdef alguem@exemplo.com")
+        }
+        val boom = counting("test.boom", AtomicInteger()) { throw IllegalStateException("segredo da tela") }
+        val d = dispatcher(named, free, boom, audit = { audit += it })
+        val r = Replies()
+        d.onInvoke(invoke("a", "test.tap"), r.sink)
+        d.onInvoke(invoke("b", "test.free"), r.sink)
+        d.onInvoke(invoke("c", "test.boom"), r.sink)
+        r.await(3)
+        val until = System.currentTimeMillis() + 2_000
+        while (audit.size < 3 && System.currentTimeMillis() < until) Thread.sleep(2)
+        val lines = synchronized(audit) { audit.map { it.line() } }
+        assertEquals(3, lines.size)
+        assertTrue(lines.toString(), lines.any { it.contains("|a|test.tap|executor_error|") && it.contains("|detail=window_check_failed") })
+        assertTrue(lines.toString(), lines.any { it.contains("|c|test.boom|executor_error|") && it.contains("|detail=IllegalStateException") })
+        // Armadilha: detail livre com token/e-mail não entra na auditoria de jeito nenhum.
+        assertTrue(lines.toString(), lines.none { it.contains("sk-") || it.contains("@") || it.contains("segredo") })
+        assertTrue(lines.toString(), lines.filter { it.contains("|b|test.free|") }.none { it.contains("detail=") })
+    }
+
     // ---- escopo revogado depois de executar ------------------------------------------------------
     @Test
     fun aWriteThatRanIsNeverReportedAsUnavailableWhenItsScopeEndsMeanwhile() {

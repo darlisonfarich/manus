@@ -292,7 +292,13 @@ class ToolDispatcher internal constructor(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                fail("operation_failed", Feedback.format("operation_failed", "tool" to tool.name, "error" to (e.message ?: e::class.simpleName)))
+                // Build 80 (FAILED nunca mudo): a exceção sai nomeada pelo tipo — fio `operation_failed:<Classe>`
+                // e campo cause, só o SimpleName de uma allowlist. A mensagem nunca vai: pode ecoar tela,
+                // argumento ou token. Tipo fora da allowlist vira `Exception`, sem inventar nome.
+                val cause = operationCause(e)
+                ToolExecution(JsonObject(fail("operation_failed:$cause",
+                    Feedback.format("operation_failed", "tool" to tool.name, "error" to cause)).content +
+                    ("cause" to JsonPrimitive(cause))))
             } finally {
                 ctx.reportsEffect = false
             }
@@ -451,6 +457,31 @@ class ToolDispatcher internal constructor(
     private companion object {
         /** 展开了一组时结果里说明的那个字段。 */
         const val MORE_TOOLS = "moreTools"
+
+        /**
+         * Build 80: tipos de exceção que podem ser nomeados no fio (só o nome simples, nunca a mensagem).
+         * JDK, Android/Binder e corrotinas — os que um toque/macro/batch realmente encontra. Fora da lista,
+         * `Exception`: o nome de uma classe nossa ou de terceiros não vira diagnóstico por acidente.
+         */
+        val OPERATION_CAUSES = setOf(
+            "Exception", "RuntimeException", "IllegalStateException", "IllegalArgumentException",
+            "NullPointerException", "SecurityException", "UnsupportedOperationException",
+            "NoSuchElementException", "IndexOutOfBoundsException", "ArrayIndexOutOfBoundsException",
+            "StringIndexOutOfBoundsException", "ClassCastException", "NumberFormatException",
+            "ArithmeticException", "ConcurrentModificationException", "InterruptedException",
+            "IOException", "FileNotFoundException", "SocketException", "SocketTimeoutException",
+            "UnknownHostException", "ConnectException", "EOFException", "TimeoutException",
+            "ExecutionException", "RejectedExecutionException", "CancellationException",
+            "TimeoutCancellationException", "SerializationException", "JsonDecodingException",
+            "RemoteException", "DeadObjectException", "TransactionTooLargeException",
+            "ActivityNotFoundException", "BadTokenException", "ForegroundServiceStartNotAllowedException",
+            "InvalidDisplayException", "DisplayManagerException", "WindowManagerException",
+            "AccessibilityServiceException", "CommandException", "ArgError",
+        )
+
+        /** O SimpleName de [e] se estiver na allowlist; senão `Exception` (tipo nomeado, sem mensagem). */
+        fun operationCause(e: Exception): String =
+            e.javaClass.simpleName?.takeIf { it in OPERATION_CAUSES } ?: "Exception"
     }
 
     /** 测试用:回看记录里有没有留着图。 */

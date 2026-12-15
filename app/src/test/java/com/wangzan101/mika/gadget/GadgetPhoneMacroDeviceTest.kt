@@ -32,7 +32,7 @@ class GadgetPhoneMacroDeviceTest {
         val r = device.act("phone.tap", json("""{"request_id":"abcdefgh"}""")) as CommandResult.Err
         assertEquals(ErrorCode.LOCAL_GATE_DENIED, r.code)
         assertEquals("guard_warning", r.detail)
-        assertEquals("phone: phone.tap local_gate_denied detail=guard_warning raw=guard_warning", lines.single())
+        assertEquals("phone: phone.tap local_gate_denied detail=guard_warning raw=guard_warning etapa=tap motivo=guard_warning", lines.single())
         // Conteúdo que o executor devolve inline (árvore, texto digitado) não sai pelo resultado da ação.
         val leaky = GadgetPhoneMacroDevice(read = { json("{}") }) { _, _ -> json("""{"ok":true,"text":"segredo","elements":["x"]}""") }
         assertEquals(json("""{"ok":true}"""), (leaky.act("phone.type_text", json("""{"request_id":"abcdefgh"}""")) as CommandResult.Ok).payload)

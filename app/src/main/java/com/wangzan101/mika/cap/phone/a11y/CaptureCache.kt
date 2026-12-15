@@ -1,5 +1,7 @@
 package com.wangzan101.mika.cap.phone.a11y
 
+import java.util.concurrent.atomic.AtomicLong
+
 /**
  * Build 79 (velocidade): a política do cache de captura do comando direto.
  *
@@ -25,6 +27,15 @@ package com.wangzan101.mika.cap.phone.a11y
  * num launch assíncrono e a captura guardava o carimbo antes da assinatura existir: mudança sem
  * troca de janela nesse vão não gerava evento nenhum e a captura velha servia como nova. Vale
  * igual na religada após o idle: sem confirmação, nem guarda nem reusa.
+ *
+ * Build 80 (toque/cache): a prova da 79 era vacuosa em composição — o contador de eventos andava
+ * num coletor assíncrono (IO + SharedFlow DROP_OLDEST + notificationTimeout), então tela
+ * pré-mudança servia dentro do TTL enquanto o coletor não drenava; e o store carimbava o seq
+ * NOVO numa árvore lida ANTES da mudança (TOCTOU). Agora o seq é síncrono no callback
+ * ([SyncEventCounter], antes de qualquer retorno/tryEmit), o store só aceita seq/generation de
+ * ANTES da leitura com igualdade depois ([storeChecked]), qualquer ação executada limpa o cache
+ * (não só a que mudou a tela), e o ponto de escrita confere um hash fresco contra o carimbo
+ * ([proofStamp]/[writeVerdict]): divergiu dentro do TTL = `stale_snapshot`, sem gesto.
  */
 internal class CaptureCache(private val ttlMs: Long = TTL_MS) {
     /** A identidade da captura guardada: onde, em que geração, com que hash, após qual evento. */
@@ -50,6 +61,26 @@ internal class CaptureCache(private val ttlMs: Long = TTL_MS) {
         return true
     }
 
+    /**
+     * Build 80 (TOCTOU): guarda a captura carimbando seq/generation/tela de ANTES da leitura, e
+     * só se os três forem os mesmos DEPOIS dela. Antes o store lia seq/generation na hora de
+     * guardar: evento que caía durante a leitura (árvore velha, seq novo) nascia carimbado como
+     * fresco e servia a tela pré-mudança pelo TTL inteiro. Devolve o carimbo guardado, ou null
+     * se algo mexeu durante a leitura ou a vigia não estava confirmada.
+     */
+    fun storeChecked(
+        displayBefore: Int, displayAfter: Int,
+        generationBefore: Long, generationAfter: Long,
+        hash: Long,
+        seqBefore: Long, seqAfter: Long,
+        atMs: Long, frameAtNs: Long?,
+        watcherConfirmed: Boolean,
+    ): Stamp? {
+        if (displayBefore != displayAfter || generationBefore != generationAfter || seqBefore != seqAfter) return null
+        val checked = Stamp(displayBefore, generationBefore, hash, seqBefore, atMs, frameAtNs)
+        return if (store(checked, watcherConfirmed)) checked else null
+    }
+
     fun clear() {
         stamp = null
     }
@@ -71,10 +102,57 @@ internal class CaptureCache(private val ttlMs: Long = TTL_MS) {
                 it.eventSeq == eventSeq && nowMs - it.atMs in 0..ttlMs
         }
 
+    /**
+     * Build 80: o carimbo contra o qual o ponto de escrita prova a tela, se ele ainda pode ser a
+     * base deste passo — mesma tela e dentro do TTL. Seq/generation NÃO entram aqui de propósito:
+     * se um evento andou o seq mas o conteúdo é o mesmo, o hash fresco bate e o gesto segue; se o
+     * conteúdo divergiu (com evento, sem evento, ou com o coletor atrasado), é stale. Carimbo
+     * velho (fora do TTL) não é base de passo nenhum: sem prova a fazer, o gesto segue como antes
+     * (toque por coordenada sem observação prévia continua responsabilidade de quem chamou).
+     */
+    fun proofStamp(displayId: Int, nowMs: Long): Stamp? =
+        stamp?.takeIf { it.displayId == displayId && nowMs - it.atMs in 0..ttlMs }
+
+    /** O veredito da prova independente do ponto de escrita (ver [proofStamp]). */
+    enum class WriteVerdict { NoStamp, Match, Stale }
+
     companion object {
         /** Mesmo teto do veredito checado: um passo inteiro cabe; espera longa reconfere. */
         const val TTL_MS = 1_500L
+
+        /** Hash fresco (andada nova na árvore) contra o carimbo da captura que baseou o passo. */
+        fun writeVerdict(stamp: Stamp?, freshHash: Long): WriteVerdict = when {
+            stamp == null -> WriteVerdict.NoStamp
+            stamp.hash == freshHash -> WriteVerdict.Match
+            else -> WriteVerdict.Stale
+        }
     }
+}
+
+/**
+ * Build 80: o contador de eventos relevantes, síncrono no callback de acessibilidade.
+ *
+ * Antes o seq andava num coletor assíncrono do AndroidScreen (corrotina IO sobre SharedFlow
+ * DROP_OLDEST, com notificationTimeout de 50 ms na origem): entre a mudança da tela e o coletor
+ * drenar, o cache servia a tela pré-mudança como fresca dentro do TTL — e evento descartado pelo
+ * DROP_OLDEST nem andava o contador. Aqui quem incrementa é o próprio `onAccessibilityEvent`,
+ * antes do retorno de app negado e de qualquer tryEmit: quando o callback volta, o seq já andou,
+ * haja coletor ou não, esteja o app negado ou não. O contador é global (qualquer tela), como a
+ * generation de janela: evento na tela do dono invalida conservadoramente, nunca o contrário.
+ * Hover/exploração/foco de acessibilidade ([ignoredMask]) e notificação ([excludedType], não é
+ * conteúdo da tela) não contam.
+ */
+internal class SyncEventCounter(private val ignoredMask: Int, private val excludedType: Int) {
+    private val seq = AtomicLong(0)
+
+    /** Registra um evento do callback; true se ele contou (relevante). */
+    fun onEvent(eventType: Int): Boolean {
+        if (eventType == excludedType || eventType and ignoredMask != 0) return false
+        seq.incrementAndGet()
+        return true
+    }
+
+    fun get(): Long = seq.get()
 }
 
 /**
