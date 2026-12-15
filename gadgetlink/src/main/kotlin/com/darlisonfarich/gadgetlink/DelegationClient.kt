@@ -65,6 +65,14 @@ class DelegationClient(
     private val pendingLine = StringBuilder()
     private val plainText = StringBuilder()
 
+    // O que desceu no stream desta tentativa, só contagem e forma (nunca
+    // conteúdo): é o que separa "nada chegou" de "chegou em outro formato"
+    // quando o stream termina sem resposta. Zerado a cada envio.
+    private var lastStatus: Int? = null
+    private var bytesReceived = 0L
+    private var ignoredLines = 0
+    private val ignoredShapes = LinkedHashSet<String>()
+
     @Synchronized fun current(): Delegation.Task? = task
 
     /** Há link registrado pra delegar agora. */
@@ -129,24 +137,39 @@ class DelegationClient(
     }
 
     private fun send(base: Delegation.Task, bodyOf: (Delegation.Task) -> ByteArray): Delegation.Task {
+        lastStatus = null; bytesReceived = 0; ignoredLines = 0; ignoredShapes.clear()
+        fun failed(stage: Delegation.FailureStage, error: String) = publish(
+            base.copy(state = Delegation.State.FAILED, question = null, gate = null, failureStage = stage, error = error),
+        )
         val device = deviceId()
         if (device.isNullOrBlank()) {
-            return publish(base.copy(state = Delegation.State.FAILED, error = "deviceId vazio: delegação não subiu"))
+            return failed(Delegation.FailureStage.DEVICE_ID, "deviceId vazio: delegação não subiu")
         }
-        val link = transport() ?: return publish(
-            base.copy(state = Delegation.State.FAILED, error = "link não registrado: delegação não subiu"),
+        val link = transport() ?: return failed(
+            Delegation.FailureStage.LINK_NAO_REGISTRADO, "link não registrado: delegação não subiu",
         )
         val body = try {
             bodyOf(base)
-        } catch (e: IllegalArgumentException) {
-            return publish(base.copy(state = Delegation.State.FAILED, error = e.message ?: "pedido recusado"))
+        } catch (e: Throwable) {
+            // Recusa do contrato (IllegalArgumentException) ou defeito nosso:
+            // os dois fecham nomeados, nenhum sobe como exceção muda pro chamador.
+            return failed(
+                Delegation.FailureStage.MONTAR_PEDIDO,
+                "pedido recusado antes de subir (${DelegationLog.exceptionSummary(e)})",
+            )
         }
         val id = try {
             link.open(body, sink)
-        } catch (_: Throwable) {
-            null
-        } ?: return publish(
-            base.copy(state = Delegation.State.FAILED, error = "não consegui abrir o stream /chat/stream: nada subiu"),
+        } catch (e: Throwable) {
+            // Exceção ao abrir ≠ sessão inativa: o motivo nomeia a exceção
+            // resumida em vez de engolir e virar o mesmo FAILED genérico.
+            return failed(
+                Delegation.FailureStage.ABRIR_STREAM,
+                "exceção ao abrir o stream /chat/stream: nada subiu (${DelegationLog.exceptionSummary(e)})",
+            )
+        } ?: return failed(
+            Delegation.FailureStage.ABRIR_STREAM,
+            "sessão não aceitou abrir o stream /chat/stream (open devolveu null: sessão não ativa ou envio recusado): nada subiu",
         )
         streamId = id
         armDeadline()
@@ -181,11 +204,15 @@ class DelegationClient(
             synchronized(this@DelegationClient) {
                 val current = task ?: return
                 if (current.terminal) return
+                lastStatus = status
                 if (status !in 200..299) {
+                    // Status + forma do corpo (chaves/código curto), nunca o
+                    // texto do corpo: ele pode ecoar o pedido do dono.
                     publish(
                         current.copy(
                             state = Delegation.State.FAILED, question = null, gate = null,
-                            error = "Shaun recusou a delegação (HTTP $status no /chat/stream)",
+                            failureStage = Delegation.FailureStage.RESPOSTA_HTTP,
+                            error = DelegationLog.httpRefusal(status, body, end),
                         ),
                     )
                     return
@@ -202,7 +229,12 @@ class DelegationClient(
             synchronized(this@DelegationClient) {
                 val current = task ?: return
                 if (current.terminal) return
-                publish(Delegation.linkDown(current))
+                // O código do reset é fato do protocolo e nomeia a queda
+                // (REFUSED_STREAM ≠ TIMEOUT ≠ INTERNAL_ERROR); o reason vem
+                // do servidor, então entra resumido e sanitizado.
+                val detail = "reset ${code.name}" +
+                    reason.takeIf { it.isNotBlank() }?.let { " (${DelegationLog.safe(it, 80)})" }.orEmpty()
+                publish(Delegation.linkDown(current, Delegation.FailureStage.RESET_DO_STREAM, detail))
             }
         }
     }
@@ -211,6 +243,7 @@ class DelegationClient(
     private fun feed(data: ByteArray, end: Boolean) {
         var current = task ?: return
         if (current.terminal) return
+        bytesReceived += data.size
         pendingLine.append(data.toString(Charsets.UTF_8))
         while (true) {
             val nl = pendingLine.indexOf('\n')
@@ -246,7 +279,8 @@ class DelegationClient(
             if (answer.isEmpty()) {
                 current.copy(
                     state = Delegation.State.FAILED, question = null, gate = null,
-                    error = "stream terminou sem resposta do Shaun",
+                    failureStage = Delegation.FailureStage.STREAM_SEM_RESPOSTA,
+                    error = "stream terminou sem resposta do Shaun (${streamSummary()})",
                 )
             } else {
                 Delegation.apply(current, Delegation.Event.Final(answer))
@@ -254,10 +288,27 @@ class DelegationClient(
         )
     }
 
+    /** Contagem e forma do que desceu, sem conteúdo: status, bytes e linhas ignoradas. */
+    private fun streamSummary(): String {
+        val status = lastStatus?.let { "HTTP $it" } ?: "sem status HTTP"
+        val ignored = if (ignoredLines == 0) "" else
+            ", $ignoredLines linha(s) em formato desconhecido ignorada(s)" +
+                ignoredShapes.takeIf { it.isNotEmpty() }
+                    ?.joinToString("; ", " [", "]")?.let { " $it" }.orEmpty()
+        return "$status, $bytesReceived bytes recebidos$ignored"
+    }
+
     private fun consumeLine(current: Delegation.Task, line: String): Delegation.Task {
         if (line.isBlank()) return current
         Delegation.parseEvent(line)?.let { return Delegation.apply(current, it) }
-        if (line.trimStart().startsWith("{")) return current // JSON de outro formato: ignora, não vira resposta
+        if (line.trimStart().startsWith("{")) {
+            // JSON de outro formato: ignora (não vira resposta), mas conta e
+            // guarda a forma — se o stream fechar vazio, o motivo diz que
+            // algo desceu e em que formato, sem logar valores.
+            ignoredLines++
+            if (ignoredShapes.size < 4) DelegationLog.shapeOf(line)?.let { ignoredShapes += it }
+            return current
+        }
         appendPlain(line)
         return Delegation.apply(current, Delegation.Event.Progress(line.take(200)))
     }

@@ -36,6 +36,25 @@ object Delegation {
 
     enum class State { QUEUED, SENT, RUNNING, WAITING_OWNER, DONE, FAILED, CANCELLED }
 
+    /**
+     * Em que etapa a tarefa falhou, nomeada pro log do link ([DelegationLog]):
+     * FAILED sem etapa foi o que deixou o diagnóstico mudo na build 78.
+     * [logName] é a palavra fixa que aparece na linha de evento.
+     */
+    enum class FailureStage(val logName: String) {
+        DEVICE_ID("device-id-vazio"),
+        LINK_NAO_REGISTRADO("link-nao-registrado"),
+        MONTAR_PEDIDO("montar-pedido"),
+        ABRIR_STREAM("abrir-stream"),
+        RESPOSTA_HTTP("resposta-http"),
+        STREAM_SEM_RESPOSTA("stream-sem-resposta"),
+        EVENTO_FAILED("evento-failed-do-shaun"),
+        RESPOSTA_FINAL_VAZIA("resposta-final-vazia"),
+        PRAZO_ESGOTADO("prazo-esgotado"),
+        LINK_CAIU("link-caiu"),
+        RESET_DO_STREAM("reset-do-stream"),
+    }
+
     /** Portões que nunca são aprovados pelo link: quem decide é o dono, no aparelho. */
     enum class Gate { PAYMENT, CONFIRMATION, PASSWORD, DELETE, SEND_TO_THIRD }
 
@@ -48,6 +67,8 @@ object Delegation {
         val gate: Gate? = null,
         val answer: String? = null,
         val error: String? = null,
+        /** Etapa da falha quando [state] é FAILED; null fora de falha. */
+        val failureStage: FailureStage? = null,
     ) {
         val terminal: Boolean get() = state == State.DONE || state == State.FAILED || state == State.CANCELLED
         /** Side chat da tarefa: um id novo abre conversa nova; o mesmo id continua a mesma (retomada). */
@@ -220,10 +241,14 @@ object Delegation {
                 task.state == State.WAITING_OWNER -> task
                 event.answer.isBlank() -> task.copy(
                     state = State.FAILED, error = "resposta final vazia recusada", question = null, gate = null,
+                    failureStage = FailureStage.RESPOSTA_FINAL_VAZIA,
                 )
                 else -> task.copy(state = State.DONE, answer = event.answer, question = null, gate = null)
             }
-            is Event.Failed -> task.copy(state = State.FAILED, error = event.error, question = null, gate = null)
+            is Event.Failed -> task.copy(
+                state = State.FAILED, error = event.error, question = null, gate = null,
+                failureStage = FailureStage.EVENTO_FAILED,
+            )
         }
     }
 
@@ -249,17 +274,28 @@ object Delegation {
         }
         return task.copy(
             state = State.FAILED, question = null, gate = null,
+            failureStage = FailureStage.PRAZO_ESGOTADO,
             error = "tempo esgotado ($where); retome pela mesma conversa ${task.sessionId}",
         )
     }
 
-    /** Link caiu no meio: mesmo desfecho honesto do timeout, nomeando a queda. */
-    fun linkDown(task: Task): Task {
+    /**
+     * Link caiu no meio: mesmo desfecho honesto do timeout, nomeando a queda.
+     * [detail] é o fato nomeado de quem viu a queda (ex.: o código do reset
+     * que o servidor mandou); sem ele, a etapa é a queda genérica da sessão.
+     */
+    fun linkDown(
+        task: Task,
+        stage: FailureStage = FailureStage.LINK_CAIU,
+        detail: String? = null,
+    ): Task {
         if (task.terminal) return task
         val where = if (task.state == State.SENT) "não sei se chegou ao Shaun" else "não sei se terminou"
+        val named = detail?.takeIf { it.isNotBlank() }?.let { ": $it" } ?: ""
         return task.copy(
             state = State.FAILED, question = null, gate = null,
-            error = "link caiu no meio ($where); retome pela mesma conversa ${task.sessionId}",
+            failureStage = stage,
+            error = "link caiu no meio$named ($where); retome pela mesma conversa ${task.sessionId}",
         )
     }
 

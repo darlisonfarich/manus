@@ -15,7 +15,9 @@ class DelegationClientTest {
         var sink: StreamSink? = null
         var nextId = 41L
         var openFails = false
+        var openThrows: Throwable? = null
         override fun open(body: ByteArray, sink: StreamSink): Long? {
+            openThrows?.let { throw it }
             if (openFails) return null
             bodies += body.toString(Charsets.UTF_8)
             this.sink = sink
@@ -141,5 +143,89 @@ class DelegationClientTest {
         transport.sink!!.onResponse(403, ByteArray(0), true)
         assertEquals(Delegation.State.FAILED, client.current()!!.state)
         assertTrue(client.current()!!.error!!.contains("403"))
+    }
+
+    // -- Log com motivo: nenhum FAILED mudo (build 78: SENT/FAILED sem etapa) --
+
+    @Test fun semLinkFechaComEtapa() {
+        linkUp = false
+        val t = client.start("abre a calculadora")
+        assertEquals(Delegation.FailureStage.LINK_NAO_REGISTRADO, t.failureStage)
+        assertTrue(DelegationLog.line(t).contains("etapa=link-nao-registrado"))
+    }
+
+    @Test fun deviceIdVazioFechaComEtapa() {
+        val noDevice = DelegationClient(
+            transport = { transport }, deviceId = { " " }, scheduler = scheduler,
+            newTaskId = { "t-78" },
+        )
+        val t = noDevice.start("abre a calculadora")
+        assertEquals(Delegation.State.FAILED, t.state)
+        assertEquals(Delegation.FailureStage.DEVICE_ID, t.failureStage)
+    }
+
+    @Test fun excecaoAoAbrirNaoViraOMesmoFailedDaSessaoInativa() {
+        transport.openThrows = IllegalArgumentException("request body too large for one frame")
+        val thrown = client.start("abre a calculadora")
+        assertEquals(Delegation.State.FAILED, thrown.state)
+        assertEquals(Delegation.FailureStage.ABRIR_STREAM, thrown.failureStage)
+        assertTrue(thrown.error!!, thrown.error!!.contains("IllegalArgumentException"))
+        assertTrue(thrown.error!!, thrown.error!!.contains("request body too large"))
+
+        transport.openThrows = null
+        transport.openFails = true
+        val refused = client.retry()!!
+        assertEquals(Delegation.State.FAILED, refused.state)
+        assertEquals(Delegation.FailureStage.ABRIR_STREAM, refused.failureStage)
+        assertTrue(refused.error!!, refused.error!!.contains("open devolveu null"))
+        assertFalse(refused.error!!.contains("IllegalArgumentException"))
+    }
+
+    @Test fun httpRecusadoGuardaCodigoEChavesSemOCorpo() {
+        client.start("abre a calculadora")
+        val body = """{"code":"chat_not_allowed","detail":"eco do objetivo do dono"}"""
+        transport.sink!!.onResponse(403, body.toByteArray(Charsets.UTF_8), true)
+        val t = client.current()!!
+        assertEquals(Delegation.State.FAILED, t.state)
+        assertEquals(Delegation.FailureStage.RESPOSTA_HTTP, t.failureStage)
+        assertTrue(t.error!!, t.error!!.contains("HTTP 403"))
+        assertTrue(t.error!!, t.error!!.contains("codigo=chat_not_allowed"))
+        assertFalse(t.error!!.contains("eco do objetivo"))
+        assertFalse(DelegationLog.line(t).contains("eco do objetivo"))
+    }
+
+    @Test fun resetNomeiaCodigoEMotivoResumido() {
+        client.start("abre a calculadora")
+        transport.sink!!.onReset(ResetCode.REFUSED_STREAM, "chat stream refused")
+        val t = client.current()!!
+        assertEquals(Delegation.State.FAILED, t.state)
+        assertEquals(Delegation.FailureStage.RESET_DO_STREAM, t.failureStage)
+        assertTrue(t.error!!, t.error!!.contains("reset REFUSED_STREAM"))
+        assertTrue(t.error!!, t.error!!.contains("chat stream refused"))
+        assertTrue(t.error!!, t.error!!.contains("link caiu"))
+    }
+
+    @Test fun streamVazioContaOQueChegouSemConteudo() {
+        client.start("abre a calculadora")
+        transport.sink!!.onResponse(200, ByteArray(0), false)
+        transport.body("""{"type":"delta","content":"pedaço do dono"}""" + "\n")
+        transport.body("", end = true)
+        val t = client.current()!!
+        assertEquals(Delegation.State.FAILED, t.state)
+        assertEquals(Delegation.FailureStage.STREAM_SEM_RESPOSTA, t.failureStage)
+        assertTrue(t.error!!, t.error!!.contains("HTTP 200"))
+        assertTrue(t.error!!, t.error!!.contains("bytes recebidos"))
+        assertTrue(t.error!!, t.error!!.contains("1 linha(s) em formato desconhecido"))
+        assertTrue(t.error!!, t.error!!.contains("type=delta"))
+        assertFalse(t.error!!.contains("pedaço do dono"))
+    }
+
+    @Test fun eventoFailedDoShaunFechaComEtapa() {
+        client.start("abre a calculadora")
+        transport.body("""{"type":"failed","text":"não consegui abrir o app"}""" + "\n", end = true)
+        val t = client.current()!!
+        assertEquals(Delegation.State.FAILED, t.state)
+        assertEquals(Delegation.FailureStage.EVENTO_FAILED, t.failureStage)
+        assertTrue(DelegationLog.line(t).contains("etapa=evento-failed-do-shaun"))
     }
 }
