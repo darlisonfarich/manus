@@ -58,6 +58,8 @@ internal object PairingCodeReader {
                         Log.i(TAG, "saw $seen")
                         last = seen
                     }
+                    // 无线调试页上的 IP:端口是连接端点,记下来给连接当候选(不用线、不用抄)
+                    readings.forEach { ScreenConnectEndpoint.record(it) }
                     val attempt = readings.firstNotNullOfOrNull {
                         PairingScreen.attempt(it, portFound, status, tried)
                     } ?: return@collect

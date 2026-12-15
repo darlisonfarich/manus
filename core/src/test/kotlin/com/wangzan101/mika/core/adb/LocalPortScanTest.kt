@@ -41,17 +41,21 @@ class LocalPortScanTest {
         }
     }
 
+    /** Orçamento é por host e Wi-Fi vai primeiro: um host lento não come o orçamento do outro. */
     @Test
-    fun timeCapStopsProbingAndSkipsTheNextHost() = runTest {
+    fun budgetIsPerHostAndWifiScansFirst() = runTest {
         val clock = longArrayOf(0)
         val scanner = SlowScanner(clock, sweepMs = 6_000, probeMs = 1_500, open = listOf(40001, 40002, 40003, 40004, 40005))
         val scan = LocalPortScan(scanner, { listOf("127.0.0.1", "192.0.2.10") }, budgetMs = 10_000, now = { clock[0] })
         val r = scan.scan(emptySet())
-        assertEquals(listOf("127.0.0.1"), scanner.swept)
-        // 6 s 扫描 + 3 次 1.5 s 核对就到 10.5 s,剩下的不再核对
-        assertEquals(listOf(40001, 40002, 40003), scanner.probed)
-        assertEquals(ScanResult(emptyList(), open = 5, adb = 0), r)
-        assertTrue(clock[0] <= 10_500)
+        // Wi-Fi primeiro, os dois varridos (paralelo, orçamento próprio)
+        assertEquals("192.0.2.10", scanner.swept.first())
+        assertEquals(setOf("127.0.0.1", "192.0.2.10"), scanner.swept.toSet())
+        // cada host: 6s varredura + 3 probes de 1.5s estoura os 10s dele; o resto não é probado
+        assertEquals(6, scanner.probed.size)
+        assertEquals(10, r.open)
+        assertEquals(0, r.adb)
+        assertEquals(10, r.openEndpoints.size)
     }
 
     @Test
@@ -59,7 +63,7 @@ class LocalPortScanTest {
         val clock = longArrayOf(0)
         val scanner = SlowScanner(clock, sweepMs = 2_000, probeMs = 10, open = listOf(40001))
         val r = LocalPortScan(scanner, { listOf("127.0.0.1", "192.0.2.10", "127.0.0.1") }, now = { clock[0] }).scan(emptySet())
-        assertEquals(listOf("127.0.0.1", "192.0.2.10"), scanner.swept)
+        assertEquals(listOf("192.0.2.10", "127.0.0.1"), scanner.swept)
         assertEquals(2, r.open)
         assertEquals(0, r.adb)
     }
@@ -69,7 +73,7 @@ class LocalPortScanTest {
         val clock = longArrayOf(0)
         val scanner = SlowScanner(clock, sweepMs = 1, probeMs = 1, open = listOf(40001, 40002, 40003))
         val scan = LocalPortScan(scanner, { listOf("127.0.0.1") }, range = { 32768..60999 }, ownPorts = { setOf(40002) }, now = { clock[0] })
-        scan.scan(setOf(40001))
+        scan.scan(setOf(AdbEndpoint("127.0.0.1", 40001)))
         assertEquals(32768..60999, scanner.range)
         assertEquals(setOf(40001, 40002), scanner.skip)
         assertEquals(listOf(40003), scanner.probed)
@@ -108,6 +112,29 @@ class LocalPortScanTest {
         for (host in listOf("127.evil.com", "127.0.0.1.example.com", "192.0.2.1")) {
             assertTrue(host, scanner.openPorts(host, 40000..40001, emptySet(), 50).isEmpty())
             assertFalse(host, scanner.speaksAdbTls(host, 40000, 50))
+        }
+    }
+
+    /** Probe lê até 3 mensagens: adbd que manda CNXN/AUTH antes do STLS ainda é reconhecido. */
+    @Test
+    fun probeReadsUpToThreeMessagesForStls() = runBlocking {
+        ServerSocket(0, 4, InetAddress.getLoopbackAddress()).use { server ->
+            val worker = kotlin.concurrent.thread(isDaemon = true) {
+                runCatching {
+                    server.accept().use { s ->
+                        val input = java.io.DataInputStream(s.getInputStream())
+                        AdbMessage.read(input, maxData = 4096)
+                        val out = s.getOutputStream()
+                        out.write(AdbMessage(AdbMessage.CNXN, AdbMessage.VERSION, AdbMessage.MAX_PAYLOAD, "device::\u0000".toByteArray()).encode())
+                        out.write(AdbMessage(AdbMessage.AUTH, 1, 0, ByteArray(20)).encode())
+                        out.write(AdbMessage(AdbMessage.STLS, AdbMessage.VERSION, 0).encode())
+                        out.flush()
+                        Thread.sleep(200)
+                    }
+                }
+            }
+            assertTrue(NioPortScanner().speaksAdbTls("127.0.0.1", server.localPort, 2_000))
+            worker.join(2_000)
         }
     }
 }

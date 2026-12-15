@@ -89,18 +89,17 @@ class AdbConnectPortTest {
     }
 
     @Test
-    fun notLocalStopsImmediatelyInsteadOfTryingOtherPorts() = runTest {
+    fun notLocalSkipsOnlyThatCandidate() = runTest {
+        // One bad (non-local) candidate must not abort the round: later
+        // candidates still get tried, and a good one connects.
         attempts.clear()
-        try {
-            chain(4000, 5000, Cache()).connect { _, port ->
-                attempts += port
-                throw AdbConnectionException(Reason.NOT_LOCAL, "not local")
-            }
-            fail("expected NOT_LOCAL")
-        } catch (e: AdbConnectionException) {
-            assertEquals(Reason.NOT_LOCAL, e.reason)
+        val result = chain(4000, 5000, Cache()).connect { _, port ->
+            attempts += port
+            if (port == 4000) throw AdbConnectionException(Reason.NOT_LOCAL, "not local")
+            "conn@$port"
         }
-        assertEquals(listOf(4000), attempts)
+        assertEquals("conn@5000", result)
+        assertEquals(listOf(4000, 5000), attempts)
     }
 
     @Test
@@ -163,7 +162,8 @@ class AdbConnectPortTest {
         val seen = mutableListOf<ConnectCandidates>()
         val ok = AdbConnectPort({ null }, { _, _ -> listOf(5000, 5001) }, Cache(4999), report = { seen += it })
         assertEquals("conn@5001", ok.connect(opener(5001)))
-        assertEquals(ConnectCandidates(property = 0, mdns = 2, cache = 1, connected = true), seen.single())
+        assertEquals(ConnectCandidates(property = 0, mdns = 2, cache = 1, connected = true,
+            tried = listOf(AdbEndpoint("127.0.0.1", 4999), AdbEndpoint("127.0.0.1", 5000), AdbEndpoint("127.0.0.1", 5001))), seen.single())
         seen.clear()
         val none = AdbConnectPort({ null }, { _, _ -> emptyList() }, Cache(), report = { seen += it })
         try {
@@ -172,16 +172,18 @@ class AdbConnectPortTest {
         } catch (e: AdbConnectionException) {
             assertEquals(Reason.CONNECT_FAILED, e.reason)
         }
-        assertEquals(ConnectCandidates(0, 0, 0, connected = false), seen.single())
+        assertEquals(ConnectCandidates(0, 0, 0, connected = false, tried = emptyList()), seen.single())
     }
 
     /** 假扫描:[open] 是各地址上开着的端口,[adb] 里的才回 STLS;记下扫了哪些地址、跳过了哪些端口。 */
     private class FakeScanner(val open: Map<String, List<Int>>, val adb: Set<AdbEndpoint>) : LocalPortScanner {
         val swept = mutableListOf<String>()
         var skipped: Set<Int> = emptySet()
+        val skippedByHost = mutableMapOf<String, Set<Int>>()
         override suspend fun openPorts(host: String, ports: IntRange, skip: Set<Int>, budgetMs: Long): List<Int> {
             swept += host
             skipped = skip
+            skippedByHost[host] = skip
             return open[host].orEmpty().filter { it in ports && it !in skip }
         }
         override fun speaksAdbTls(host: String, port: Int, timeoutMs: Int) = AdbEndpoint(host, port) in adb
@@ -202,16 +204,19 @@ class AdbConnectPortTest {
         assertEquals("conn@41235", port.connect(opener(41235)))
         assertEquals(listOf(39000, 41235), attempts)
         assertEquals(41235, cache.port)
-        // 已经试过的缓存端口不再扫;本机地址上找到了,不再扫 Wi-Fi 地址
-        assertTrue(39000 in scanner.skipped)
-        assertEquals(listOf("127.0.0.1"), scanner.swept)
+        // Wi-Fi 地址先扫、并行扫;已经试过的 host:port 不再扫
+        assertTrue(39000 in scanner.skippedByHost.getValue("127.0.0.1"))
+        assertEquals(setOf(wifi, "127.0.0.1"), scanner.swept.toSet())
+        assertEquals(wifi, scanner.swept.first())
         assertEquals(listOf(true, false), progress)
-        assertEquals(ConnectCandidates(0, 0, 1, connected = true, scanned = true, scanOpen = 2, scanAdb = 1), seen.single())
+        assertEquals(ConnectCandidates(0, 0, 1, connected = true, scanned = true, scanOpen = 2, scanAdb = 1,
+            tried = listOf(AdbEndpoint("127.0.0.1", 39000), AdbEndpoint("127.0.0.1", 41235)),
+            scanOpenEndpoints = listOf(AdbEndpoint("127.0.0.1", 40000), AdbEndpoint("127.0.0.1", 41235))), seen.single())
         // 下次缓存直接连上,不再扫
         attempts.clear()
         assertEquals("conn@41235", port.connect(opener(41235)))
         assertEquals(listOf(41235), attempts)
-        assertEquals(listOf("127.0.0.1"), scanner.swept)
+        assertEquals(2, scanner.swept.size)
     }
 
     @Test
@@ -228,7 +233,7 @@ class AdbConnectPortTest {
         val hosts = mutableListOf<String>()
         val port = AdbConnectPort({ null }, { _, _ -> emptyList() }, Cache(), scan = LocalPortScan(scanner, { listOf("127.0.0.1", wifi) }))
         assertEquals("conn@45000", port.connect { host, p -> hosts += host; opener(45000)(host, p) })
-        assertEquals(listOf("127.0.0.1", wifi), scanner.swept)
+        assertEquals(wifi, scanner.swept.first())
         assertEquals(listOf(wifi), hosts)
     }
 
@@ -246,7 +251,7 @@ class AdbConnectPortTest {
     }
 
     @Test
-    fun manualPortIsTriedFirstWithoutMdnsOrScanningAndCachedOnSuccess() = runTest {
+    fun manualPortIsTriedFirstAndCachedOnSuccess() = runTest {
         val scanner = FakeScanner(mapOf("127.0.0.1" to listOf(41235)), setOf(AdbEndpoint("127.0.0.1", 41235)))
         val cache = Cache(3000)
         val seen = mutableListOf<ConnectCandidates>()
@@ -259,7 +264,8 @@ class AdbConnectPortTest {
         assertEquals(0, mdnsAsked)
         assertTrue(scanner.swept.isEmpty())
         assertEquals(43000, cache.port)
-        assertEquals(ConnectCandidates(0, 0, 0, connected = true, manual = true), seen.single())
+        assertEquals(ConnectCandidates(0, 0, 0, connected = true, manual = true, manualPort = 43000,
+            tried = listOf(AdbEndpoint("127.0.0.1", 43000))), seen.single())
     }
 
     @Test
@@ -273,6 +279,128 @@ class AdbConnectPortTest {
         } catch (e: AdbConnectionException) {
             assertEquals(Reason.CONNECT_FAILED, e.reason)
         }
-        assertEquals(ConnectCandidates(0, 0, 0, connected = false, scanned = true, scanOpen = 1, scanAdb = 0), seen.single())
+        assertEquals(ConnectCandidates(0, 0, 0, connected = false, scanned = true, scanOpen = 1, scanAdb = 0,
+            scanOpenEndpoints = listOf(AdbEndpoint("127.0.0.1", 40000))), seen.single())
+    }
+
+    /** 手动端口在每个本机地址上试(Wi-Fi IPv4、IPv6、回环),不是只 127.0.0.1;失败也不跳过扫描。 */
+    @Test
+    fun manualPortTriedOnEveryLocalHostAndScanStillRuns() = runTest {
+        val v6 = "fe80::1%wlan0"
+        val scanner = FakeScanner(mapOf(wifi to listOf(41235)), setOf(AdbEndpoint(wifi, 41235)))
+        val seenHosts = mutableListOf<String>()
+        val port = AdbConnectPort(
+            { null }, { _, _ -> emptyList() }, Cache(), scan = LocalPortScan(scanner, { listOf("127.0.0.1", wifi, v6) }),
+            manual = { 43000 }, hosts = { listOf("127.0.0.1", wifi, v6) },
+        )
+        assertEquals("conn@41235", port.connect { host, p -> seenHosts += host; opener(41235)(host, p) })
+        // 手动端口:Wi-Fi IPv4 → IPv6 → 回环; depois o scan achou no Wi-Fi
+        assertEquals(listOf(wifi, v6, "127.0.0.1", wifi), seenHosts)
+        assertTrue(scanner.swept.isNotEmpty())
+    }
+
+    /** 缓存/属性/mDNS 的端口同样展开到每个地址;Wi-Fi 上连上就不试回环。 */
+    @Test
+    fun candidatePortsExpandToWifiBeforeLoopback() = runTest {
+        val seenHosts = mutableListOf<String>()
+        val port = AdbConnectPort({ null }, { _, _ -> emptyList() }, Cache(43000), hosts = { listOf("127.0.0.1", wifi) })
+        assertEquals("conn@43000", port.connect { host, p ->
+            seenHosts += host
+            if (host == wifi) "conn@$p" else throw AdbConnectionException(Reason.CONNECT_FAILED, "closed")
+        })
+        assertEquals(listOf(wifi), seenHosts)
+    }
+
+    /** 无障碍从无线调试页读到的 IP:porta é candidato logo depois do manual, sem cabo e sem copiar. */
+    @Test
+    fun screenEndpointIsTriedAfterManual() = runTest {
+        val seen = mutableListOf<ConnectCandidates>()
+        val port = AdbConnectPort(
+            { null }, { _, _ -> emptyList() }, Cache(), report = { seen += it },
+            hosts = { listOf("127.0.0.1", wifi) },
+            screen = { AdbEndpoint(wifi, 44000) },
+        )
+        assertEquals("conn@44000", port.connect(opener(44000)))
+        assertEquals(listOf(44000), attempts)
+        assertEquals(1, seen.single().screen)
+        assertEquals(listOf(AdbEndpoint(wifi, 44000)), seen.single().tried)
+    }
+
+    /** 手动端口不 é consumido: a fonte é consultada em cada connect e o valor continua lá no retry. */
+    @Test
+    fun manualPortSurvivesRetries() = runTest {
+        var manual: Int? = 43000
+        val port = AdbConnectPort({ null }, { _, _ -> emptyList() }, Cache(), manual = { manual })
+        try {
+            port.connect(opener())
+            fail()
+        } catch (e: AdbConnectionException) {
+            assertEquals(Reason.CONNECT_FAILED, e.reason)
+        }
+        assertEquals("conn@43000", port.connect(opener(43000)))
+        assertEquals(listOf(43000, 43000), attempts)
+    }
+    @Test
+    fun rejectedManualAndCacheDoNotSuppressScan() = runTest {
+        // Stale manual/cache ports rejected by some other service: scan must
+        // still run as the fallback and find the real adbd.
+        val scanner = FakeScanner(mapOf("127.0.0.1" to listOf(41000)), setOf(AdbEndpoint("127.0.0.1", 41000)))
+        val port = AdbConnectPort(
+            { null }, { _, _ -> emptyList() }, Cache(3000),
+            scan = LocalPortScan(scanner, { listOf("127.0.0.1") }),
+            manual = { 32000 },
+        )
+        val result = port.connect { _, p ->
+            attempts += p
+            when (p) {
+                41000 -> "conn@41000"
+                else -> throw AdbConnectionException(Reason.UNAUTHORIZED, "stale port, other service")
+            }
+        }
+        assertEquals("conn@41000", result)
+        assertTrue(scanner.swept.isNotEmpty())
+    }
+
+    @Test
+    fun manualPortPolicyExpiresAndFollowsNetwork() {
+        val t0 = 1_000_000L
+        assertTrue(ManualPortPolicy.isValid(t0, t0 + 60_000, "192.0.2.10", "192.0.2.10"))
+        // Older than 30 min: stale.
+        assertTrue(!ManualPortPolicy.isValid(t0, t0 + ManualPortPolicy.MAX_AGE_MS + 1, "192.0.2.10", "192.0.2.10"))
+        // Network changed: stale even when fresh.
+        assertTrue(!ManualPortPolicy.isValid(t0, t0 + 60_000, "192.0.2.10", "198.51.100.7"))
+        // Legacy record without timestamp: stale.
+        assertTrue(!ManualPortPolicy.isValid(0, t0, null, "192.0.2.10"))
+        // Unknown network on either side does not block a fresh port.
+        assertTrue(ManualPortPolicy.isValid(t0, t0 + 60_000, null, "192.0.2.10"))
+        assertTrue(ManualPortPolicy.isValid(t0, t0 + 60_000, "192.0.2.10", null))
+    }
+
+    @Test
+    fun unconfirmedCandidateIsProbedBeforeOpen() = runTest {
+        // Manual port that does not speak adb TLS: never opened, key never offered.
+        val port = AdbConnectPort(
+            { null }, { _, _ -> listOf(5000) }, Cache(),
+            manual = { 32000 },
+            probe = { _, p -> p != 32000 },
+        )
+        assertEquals("conn@5000", port.connect(opener(5000)))
+        assertEquals(listOf(5000), attempts)
+    }
+
+    @Test
+    fun hostsAreCappedToOneV4OneV6AndLoopback() = runTest {
+        val seenHosts = mutableListOf<String>()
+        val port = AdbConnectPort(
+            { 4000 }, { _, _ -> emptyList() }, Cache(),
+            hosts = { listOf("192.0.2.10", "192.0.2.11", "2001:db8::1", "2001:db8::2", "127.0.0.1") },
+        )
+        try {
+            port.connect { host, p -> seenHosts += host; throw AdbConnectionException(Reason.CONNECT_FAILED, "closed") }
+            fail("expected CONNECT_FAILED")
+        } catch (e: AdbConnectionException) {
+            assertEquals(Reason.CONNECT_FAILED, e.reason)
+        }
+        assertEquals(listOf("192.0.2.10", "2001:db8::1", "127.0.0.1"), seenHosts)
     }
 }

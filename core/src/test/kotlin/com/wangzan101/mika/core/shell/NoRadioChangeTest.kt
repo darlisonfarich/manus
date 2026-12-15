@@ -29,13 +29,16 @@ class NoRadioChangeTest {
         .filter { (_, l) -> val t = l.trim(); !(t.startsWith("//") || t.startsWith("*") || t.startsWith("/*") || t.startsWith("<!--")) }
 
     private val forbidden = listOf(
-        "setWifiEnabled", "WifiManager", "BluetoothAdapter", "NfcAdapter", "setMobileDataEnabled", "AIRPLANE_MODE",
+        // WifiManager itself is allowed only to hold a MulticastLock for mDNS discovery (build 77);
+        // the radio-toggling calls on it stay forbidden by name and by the WifiManager.<not MulticastLock> rule below.
+        "setWifiEnabled", "setWifiApEnabled", "startLocalOnlyHotspot", "BluetoothAdapter", "NfcAdapter", "setMobileDataEnabled", "AIRPLANE_MODE",
         "CHANGE_WIFI_STATE", "CHANGE_NETWORK_STATE", "NETWORK_SETTINGS", "BLUETOOTH_PRIVILEGED",
     ).map { Regex("\\b${Regex.escape(it)}\\b") } + listOf(
         Regex("svc\\s+(wifi|bluetooth|data|nfc)"),
         Regex("cmd\\s+(wifi|bluetooth_manager|connectivity)"),
         Regex("settings\\s+put\\s+global\\s+(wifi|bluetooth|airplane|mobile|nfc)"),
         Regex("Settings\\.Panel\\.ACTION_(WIFI|INTERNET_CONNECTIVITY|NFC)"),
+        Regex("WifiManager\\s*\\.\\s*(?!MulticastLock\\b)"),
     )
 
     @Test fun noSourceUsesAnApiOrCommandThatChangesAWifiOrRadioState() {
@@ -59,7 +62,9 @@ class NoRadioChangeTest {
 
     @Test fun theManifestDeclaresNoPermissionToChangeWifiOrNetworkState() {
         val manifest = File(repoRoot(), "app/src/main/AndroidManifest.xml").readText()
-        for (p in listOf("CHANGE_WIFI_STATE", "CHANGE_NETWORK_STATE", "CHANGE_WIFI_MULTICAST_STATE", "NETWORK_SETTINGS", "WRITE_SETTINGS")) {
+        // CHANGE_WIFI_MULTICAST_STATE is allowed on purpose (build 77): it only lets the NSD finder receive
+        // mDNS multicast while discovering the wireless-debugging port; it cannot turn any radio on or off.
+        for (p in listOf("CHANGE_WIFI_STATE", "CHANGE_NETWORK_STATE", "NETWORK_SETTINGS", "WRITE_SETTINGS")) {
             assertTrue("manifest must not declare $p", !Regex("android\\.permission\\.$p\"").containsMatchIn(manifest))
         }
     }

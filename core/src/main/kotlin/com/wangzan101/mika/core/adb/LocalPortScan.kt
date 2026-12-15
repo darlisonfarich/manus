@@ -36,15 +36,20 @@ interface LocalPortScanner {
     fun speaksAdbTls(host: String, port: Int, timeoutMs: Int): Boolean
 }
 
-/** 一次本机扫描的结果:几个端口开着、几个像 adbd(诊断信息只记个数)。 */
-data class ScanResult(val endpoints: List<AdbEndpoint>, val open: Int, val adb: Int)
+/** 一次本机扫描的结果:几个端口开着、几个像 adbd,以及开着的每个 host:port(诊断要能说清扫到过哪里)。 */
+data class ScanResult(
+    val endpoints: List<AdbEndpoint>,
+    val open: Int,
+    val adb: Int,
+    val openEndpoints: List<AdbEndpoint> = emptyList(),
+)
 
 /**
  * 找连接端口的最后一招:前面几个来源都没给出能连上的端口时,扫本机自己的地址。
  * 无线调试的 adbd 监听一个系统随手分配的端口,落在临时端口范围里([range],读不到就用 [FALLBACK_RANGE])。
- * 按 [hosts] 的顺序一个地址一个地址扫(先 127.0.0.1,再本机 Wi-Fi 地址;adbd 可能只绑其中一个),
- * 每个开着的端口发 CNXN 看回不回 STLS;一个地址上有像 adbd 的就不再扫下一个。只扫本机,不碰别的设备。
- * 扫描和核对合计不超过 [budgetMs]。
+ * Wi-Fi 地址排在回环前面(adbd 多半绑在 Wi-Fi 地址上,先扫 127.0.0.1 只会把预算吃掉),
+ * 地址一个一个扫、并发全局一份、IPv6 不扫,整轮有总预算——并行扫只会吃光 socket 并触发限流。
+ * 每个开着的端口发 CNXN 看回不回 STLS。只扫本机,不碰别的设备。
  */
 class LocalPortScan(
     private val scanner: LocalPortScanner,
@@ -55,25 +60,49 @@ class LocalPortScan(
     private val probeTimeoutMs: Int = 1_000,
     private val now: () -> Long = System::currentTimeMillis,
 ) {
-    /** 扫一遍;[skip] 是前面来源已经试过的端口。 */
-    suspend fun scan(skip: Set<Int>): ScanResult {
-        val deadline = now() + budgetMs
+    /**
+     * 扫一遍;[skip] 是前面来源已经试过的 host:port(只跳过那个地址上的那个端口,
+     * 同一端口在别的地址上没试过就照扫——手动端口在 127.0.0.1 失败不代表 Wi-Fi 地址上也不行)。
+     * 地址**一个一个**扫(Wi-Fi IPv4 先,回环后),并发是全局一份,不是每个地址一份——
+     * 并行扫多个地址会把 socket 和临时端口吃光,HyperOS 还会限流。IPv6 不扫:
+     * 临时端口范围是 IPv4 的,扫 IPv6 只是白烧预算。每个地址最多 [budgetMs],
+     * 整轮最多 [totalBudgetMs](调用方剩余预算),先到先停。
+     */
+    suspend fun scan(skip: Set<AdbEndpoint>, totalBudgetMs: Long = budgetMs * 2): ScanResult {
         val ports = range()
-        val excluded = skip + ownPorts()
-        val found = ArrayList<AdbEndpoint>()
-        var open = 0
-        for (host in hosts().distinct()) {
-            val left = deadline - now()
-            if (left <= 0) break
-            val openPorts = scanner.openPorts(host, ports, excluded, left)
-            open += openPorts.size
+        val own = ownPorts()
+        val ordered = hosts().map { it.trim() }.filter { it.isNotEmpty() && ':' !in it }.distinct()
+            .sortedBy { if (isLoopback(it)) 1 else 0 }
+        val deadline = now() + totalBudgetMs.coerceAtLeast(0)
+        val perHost = ArrayList<HostScan>()
+        for (host in ordered) {
+            val leftTotal = deadline - now()
+            if (leftTotal <= 0) break
+            val hostBudget = minOf(budgetMs, leftTotal)
+            val start = now()
+            val excluded = own + skip.filter { it.host == host }.map { it.port }
+            val openPorts = scanner.openPorts(host, ports, excluded, hostBudget)
+            val found = ArrayList<AdbEndpoint>()
             for (port in openPorts) {
-                if (now() >= deadline) break
-                if (scanner.speaksAdbTls(host, port, probeTimeoutMs)) found += AdbEndpoint(host, port)
+                val left = minOf(hostBudget - (now() - start), deadline - now())
+                if (left <= 0) break
+                if (scanner.speaksAdbTls(host, port, minOf(probeTimeoutMs.toLong(), left).toInt())) {
+                    found += AdbEndpoint(host, port)
+                }
             }
+            perHost += HostScan(host, openPorts.map { AdbEndpoint(host, it) }, found)
             if (found.isNotEmpty()) break
         }
-        return ScanResult(found, open, found.size)
+        val openEndpoints = perHost.flatMap { it.open }
+        val found = perHost.flatMap { it.adb }
+        return ScanResult(found, openEndpoints.size, found.size, openEndpoints)
+    }
+
+    private data class HostScan(val host: String, val open: List<AdbEndpoint>, val adb: List<AdbEndpoint>)
+
+    private fun isLoopback(host: String): Boolean {
+        val h = host.removePrefix("[").removeSuffix("]").substringBefore('%').lowercase()
+        return h == "localhost" || h == "::1" || h.startsWith("127.")
     }
 
     companion object {
@@ -97,7 +126,7 @@ class LocalPortScan(
  * 本机地址连不上的端口会马上被拒,整段扫下来几秒钟。在 IO 线程上跑,协程取消时停下。
  */
 class NioPortScanner(
-    private val concurrency: Int = 200,
+    private val concurrency: Int = 48,
     private val connectTimeoutMs: Long = 150,
 ) : LocalPortScanner {
     override suspend fun openPorts(host: String, ports: IntRange, skip: Set<Int>, budgetMs: Long): List<Int> = withContext(Dispatchers.IO) {
@@ -170,7 +199,20 @@ class NioPortScanner(
                 write(AdbMessage(AdbMessage.CNXN, AdbMessage.VERSION, AdbMessage.MAX_PAYLOAD, HOST_BANNER).encode())
                 flush()
             }
-            AdbMessage.read(DataInputStream(s.getInputStream()), maxData = 4096)?.command == AdbMessage.STLS
+            // adbd 不一定第一条就回 STLS:有的先回 CNXN/AUTH 再升级。最多读 3 条,见到 STLS 才算。
+            val input = DataInputStream(s.getInputStream())
+            val deadline = System.currentTimeMillis() + timeoutMs
+            var seen = 0
+            var stls = false
+            while (seen < 3 && !stls) {
+                val left = deadline - System.currentTimeMillis()
+                if (left <= 0) break
+                s.soTimeout = left.toInt().coerceAtLeast(1)
+                val msg = AdbMessage.read(input, maxData = 4096) ?: break
+                seen++
+                stls = msg.command == AdbMessage.STLS
+            }
+            stls
         }
     } catch (e: CancellationException) {
         throw e

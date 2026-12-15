@@ -23,6 +23,7 @@ import com.wangzan101.mika.core.adb.AdbPairing
 import com.wangzan101.mika.core.adb.AdbServiceTypes
 import com.wangzan101.mika.core.adb.AdbTls
 import com.wangzan101.mika.core.adb.LocalPortScan
+import com.wangzan101.mika.core.adb.ManualPortPolicy
 import com.wangzan101.mika.core.adb.NioPortScanner
 import com.wangzan101.mika.core.adb.PortCache
 import com.wangzan101.mika.core.shell.BankWriteGate
@@ -179,7 +180,7 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
     suspend fun connectWithPort(port: Int) {
         if (FeatureFlags.get(app).bankMode()) return
         engine.cancelAutoConnect()
-        platform.manualPort.set(port)
+        platform.rememberManualPort(port)
         engine.retryOnce()
     }
 
@@ -303,11 +304,12 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         private val scanning: (Boolean) -> Unit,
         private val launchStage: (String) -> Unit,
     ) : BuiltinShellPlatform {
-        /** 用户填的端口,下一次连接取走。 */
-        val manualPort = AtomicReference<Int?>(null)
-        private val scan = LocalPortScan(NioPortScanner(), ::localHosts, { LocalPortScan.parseRange(portRangeText()) })
         private val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-        private val finder = NsdAdbServiceFinder(app)
+        /** 用户填的端口:持久化,重试时还在,连上才清。 */
+        val manualPort = AtomicReference<Int?>(prefs.getInt(KEY_MANUAL_PORT, 0).takeIf { it > 0 })
+        private val scanner = NioPortScanner()
+        private val scan = LocalPortScan(scanner, ::localHosts, { LocalPortScan.parseRange(portRangeText()) })
+        private val finder = NsdAdbServiceFinder(app) { FeatureFlags.get(app).bankMode() }
         private val portCache = object : PortCache {
             override fun load() = prefs.getInt("port", 0).takeIf { it > 0 }
             override fun save(port: Int) { prefs.edit().putInt("port", port).apply() }
@@ -505,19 +507,74 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
             return KEY_OFFER_WAIT_MS
         }
 
+        fun rememberManualPort(port: Int) {
+            manualPort.set(port)
+            prefs.edit()
+                .putInt(KEY_MANUAL_PORT, port)
+                .putLong(KEY_MANUAL_PORT_AT, System.currentTimeMillis())
+                .putString(KEY_MANUAL_PORT_NETWORK, networkFingerprint())
+                .apply()
+        }
+
+        private fun clearManualPort() {
+            manualPort.set(null)
+            prefs.edit().remove(KEY_MANUAL_PORT).remove(KEY_MANUAL_PORT_AT)
+                .remove(KEY_MANUAL_PORT_NETWORK).apply()
+        }
+
+        /**
+         * The typed port only counts while fresh (30 min) and on the same
+         * Wi-Fi: wireless debugging changes port every toggle, and a stale
+         * manual port must not shadow discovery/scan. Expired = cleared.
+         */
+        private fun currentManualPort(): Int? {
+            val port = manualPort.get() ?: return null
+            val valid = ManualPortPolicy.isValid(
+                savedAtMs = prefs.getLong(KEY_MANUAL_PORT_AT, 0),
+                nowMs = System.currentTimeMillis(),
+                savedNetwork = prefs.getString(KEY_MANUAL_PORT_NETWORK, null),
+                currentNetwork = networkFingerprint(),
+            )
+            if (!valid) {
+                clearManualPort()
+                return null
+            }
+            return port
+        }
+
+        /** Current Wi-Fi IPv4 as the network fingerprint for the manual port. */
+        private fun networkFingerprint(): String? =
+            localHosts().firstOrNull { ':' !in it && !it.startsWith("127.") }
+
         suspend fun connect(tls: AdbTls = AndroidAdb.tls(AndroidAdb.identity(app))): AdbConnection =
             AdbConnectPort(
-                ::tlsPort, finder, portCache, report = candidates, scan = scan, manual = { manualPort.getAndSet(null) }, scanning = scanning,
-            ).connect { host, port -> AdbConnection.open(host, port, tls) }
+                ::tlsPort, finder, portCache, report = candidates, scan = scan,
+                // 手动端口不消费:重试时还在,连上才清。每个候选在 Wi-Fi IPv4/IPv6 和回环上都试。
+                manual = { currentManualPort() }, scanning = scanning,
+                hosts = ::localHosts,
+                screen = { ScreenConnectEndpoint.current(app) },
+                // Unconfirmed candidates are probed (CNXN -> STLS) before the
+                // key is offered; mDNS/scan candidates arrive pre-probed.
+                probe = { host, port -> scanner.speaksAdbTls(host, port, PROBE_TIMEOUT_MS) },
+            ).connect { host, port -> AdbConnection.open(host, port, tls, timeoutMs = CONNECT_TIMEOUT_MS) }
+                .also { clearManualPort() }
 
-        /** 扫端口时只扫本机自己:127.0.0.1 和 Wi-Fi 上的 IPv4 地址。 */
-        private fun localHosts(): List<String> = listOf(LOCALHOST) + runCatching {
-            val cm = app.getSystemService(ConnectivityManager::class.java)
-            @Suppress("DEPRECATION")
-            cm.allNetworks.filter { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
-                .flatMap { cm.getLinkProperties(it)?.linkAddresses.orEmpty() }
-                .mapNotNull { (it.address as? Inet4Address)?.hostAddress }
-        }.getOrDefault(emptyList())
+        /** 本机地址:Wi-Fi IPv4、Wi-Fi IPv6 在前,回环最后。adbd 可能只绑其中一个,每个候选都试。 */
+        private fun localHosts(): List<String> {
+            val wifi = runCatching {
+                val cm = app.getSystemService(ConnectivityManager::class.java)
+                @Suppress("DEPRECATION")
+                cm.allNetworks.filter { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true }
+                    .flatMap { cm.getLinkProperties(it)?.linkAddresses.orEmpty() }
+                    .map { it.address }
+                    .filter { !it.isLoopbackAddress }
+                    .sortedBy { if (it is Inet4Address) 0 else 1 }
+                    .mapNotNull { it.hostAddress }
+            }.getOrDefault(emptyList())
+            val v4 = wifi.firstOrNull { ':' !in it }
+            val v6 = wifi.firstOrNull { ':' in it }
+            return listOfNotNull(v4, v6, LOCALHOST).distinct()
+        }
 
         /** 系统分配临时端口的范围;有的系统不让 App 读,读不到就扫默认的一段。 */
         private fun portRangeText(): String? = runCatching { File(PORT_RANGE_FILE).readText() }.getOrNull()
@@ -533,7 +590,8 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
             runCatching { hub.shell.value?.clearAdbKeyCopy() }
             hub.forget()
             AndroidAdb.forget(app)
-            prefs.edit().remove("port").apply()
+            prefs.edit().remove("port").remove(KEY_MANUAL_PORT).remove(KEY_MANUAL_PORT_AT).remove(KEY_MANUAL_PORT_NETWORK).apply()
+            manualPort.set(null)
         }
 
         @SuppressLint("PrivateApi")
@@ -557,6 +615,11 @@ class BuiltinShellManager(context: Context, private val hub: HelperHub, private 
         /** adbd's tcp port on this phone (`adb tcpip`); the same number the PC command uses. */
         const val LOCAL_ADB_PORT = 5555
         private const val KEY_LOCAL_PORT = "localPort"
+        private const val KEY_MANUAL_PORT = "manualPort"
+        private const val KEY_MANUAL_PORT_AT = "manualPortAt"
+        private const val KEY_MANUAL_PORT_NETWORK = "manualPortNetwork"
+        private const val PROBE_TIMEOUT_MS = 450
+        private const val CONNECT_TIMEOUT_MS = 3_000
 
         /** Build 66: the wireless-paired flag carried with the adb key (see AdbKeyCarry). */
         fun pairedFlag(context: Context): Boolean =

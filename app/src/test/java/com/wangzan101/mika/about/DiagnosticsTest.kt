@@ -110,7 +110,7 @@ class DiagnosticsTest {
         assertTrue(t, t.contains("wireless debugging: on"))
         assertTrue(t, t.contains("accessibility: on (bound)"))
         assertTrue(t, t.contains("pairing service: found"))
-        assertTrue(t, t.contains("connect service: cached 1, property 0, mDNS 2 candidates; scan: not run; manual: no; none connected"))
+        assertTrue(t, t.contains("connect service: cached 1, property 0, mDNS 2, screen 0 candidates; scan: not run; manual: no; tried: none; none connected"))
         assertTrue(t, t.contains("pairing channel: Ready (pairing_alert=high)"))
         assertTrue(t, t.contains("attention channel: low"))
         assertTrue(t, t.contains("Wi-Fi: connected"))
@@ -140,12 +140,15 @@ class DiagnosticsTest {
         }
     }
 
-    /** 扫过本机、用户填过端口:只写个数和有没有填,不写端口号。 */
+    /** 扫过本机、用户填过端口:写清试过哪些 host:port、手动端口是多少,不再只说 manual: no。 */
     @Test
-    fun connectServiceShowsScanAndManualWithoutPortNumbers() {
-        val c = ConnectCandidates(0, 0, 0, connected = true, scanned = true, scanOpen = 2, scanAdb = 1, manual = true)
+    fun connectServiceShowsTriedHostsAndManualPort() {
+        val wifi = com.wangzan101.mika.core.adb.AdbEndpoint("192.168.1.23", 43000)
+        val loop = com.wangzan101.mika.core.adb.AdbEndpoint("127.0.0.1", 43000)
+        val c = ConnectCandidates(0, 0, 0, connected = true, scanned = true, scanOpen = 2, scanAdb = 1,
+            manual = true, manualPort = 43000, screen = 1, tried = listOf(wifi, loop), scanOpenEndpoints = listOf(wifi))
         val t = Diagnostics.render(snapshot(connect = c))
-        assertTrue(t, t.contains("connect service: cached 0, property 0, mDNS 0 candidates; scan: 2 open, 1 adb; manual: yes; connected"))
+        assertTrue(t, t.contains("connect service: cached 0, property 0, mDNS 0, screen 1 candidates; scan: 2 open [wifi:43000], 1 adb; manual: 43000; tried: wifi:43000,loopback:43000; connected"))
         assertTrue(t, Diagnostics.render(snapshot(connect = null)).contains("connect service: not tried in this session"))
     }
 

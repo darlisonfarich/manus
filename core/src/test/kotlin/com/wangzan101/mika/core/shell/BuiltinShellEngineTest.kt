@@ -535,14 +535,37 @@ class BuiltinShellEngineTest {
         advanceTimeBy(6_001)
         assertEquals(3, launches())
         assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
-        // A Wi-Fi connects: start over at once instead of waiting for the slow retry
+        // A Wi-Fi connects: one extra attempt, but the backoff does NOT reset (judge J6):
+        // it waits out the current step (maxMs in this harness) instead of firing at once.
         e.wifiAvailable()
         runCurrent()
+        assertEquals(3, launches())
+        advanceTimeBy(8_001)
         assertEquals(4, launches())
-        // and the backoff starts over too
-        advanceTimeBy(1_001)
+        // That attempt failed too and the episode budget is spent: it stops instead of looping.
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
+        e.retry()
         assertEquals(5, launches())
         assertEquals(BuiltinShellStatus.Running, e.status.value)
+    }
+
+    @Test
+    fun environmentCallbacksCannotLoopForever() = runTest {
+        platform.pairedFlag = true
+        platform.launchResults += List(30) { AdbConnectionException.Reason.CONNECT_FAILED }
+        val e = engine()
+        e.start()
+        advanceTimeBy(6_001)
+        assertEquals(3, launches())
+        // Flapping Wi-Fi grants at most 3 extra attempts per episode, then only the user re-arms.
+        repeat(10) {
+            e.wifiAvailable()
+            advanceTimeBy(120_001)
+        }
+        assertEquals(6, launches())
+        assertEquals(BuiltinShellStatus.Failed(BuiltinShellFailure.ConnectFailed), e.status.value)
+        e.retry()
+        assertEquals(7, launches())
     }
 
     @Test
