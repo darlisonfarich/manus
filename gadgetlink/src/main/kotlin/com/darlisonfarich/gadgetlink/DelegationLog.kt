@@ -48,7 +48,7 @@ object DelegationLog {
      * for JSON, os nomes das chaves e o código curto (`code`/`error_code`/
      * `type`/`error` só quando é um token curto, não uma frase).
      */
-    fun httpRefusal(status: Int, body: ByteArray, end: Boolean): String {
+    fun httpRefusal(status: Int, body: ByteArray, end: Boolean, path: String = Delegation.CHAT_PATH): String {
         val size = if (end) "corpo ${body.size} bytes" else "primeiro corpo ${body.size} bytes"
         val obj = parseObject(body.toString(Charsets.UTF_8))
         val detail = obj?.let { o ->
@@ -61,7 +61,7 @@ object DelegationLog {
                 keysOf(o)?.let { "chaves=$it" },
             ).joinToString(", ").takeIf { it.isNotEmpty() }
         }
-        return "Shaun recusou a delegação (HTTP $status no /chat/stream, $size" +
+        return "Shaun recusou a delegação (HTTP $status no $path, $size" +
             (detail?.let { ", $it" } ?: "") + ")"
     }
 
@@ -75,8 +75,11 @@ object DelegationLog {
         val obj = parseObject(line) ?: return null
         val type = (obj["type"] as? JsonPrimitive)?.contentOrNull
             ?.takeIf { SAFE_TOKEN.matches(it) }
+        val event = (obj["event"] as? JsonPrimitive)?.contentOrNull
+            ?.takeIf { SAFE_TOKEN.matches(it) }
         return listOfNotNull(
             type?.let { "type=$it" },
+            event?.let { "event=$it" },
             keysOf(obj)?.let { "chaves=$it" },
         ).joinToString(" ").takeIf { it.isNotEmpty() } ?: "objeto-json-sem-chaves"
     }
