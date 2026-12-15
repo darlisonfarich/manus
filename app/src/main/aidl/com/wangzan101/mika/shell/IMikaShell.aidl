@@ -130,12 +130,6 @@ interface IMikaShell {
     // system would only bring that task forward there. 0=started, 2=no launchable entry, 3=error, 7=open on a Mika display.
     int startAppOnMain(String packageName) = 53;
 
-    // Build 78 (owner, 15/12): startAppOnMain for another copy of the app (dual apps, e.g. user 999): the owner's
-    // screen must be able to show the copy the agent uses (the second Muse), not only the normal version. Same
-    // codes as startAppOnMain, plus 8=user not usable for copies, 13=needs the helper. An older helper has no
-    // such method and the call answers with an error instead of opening the wrong version.
-    int startAppOnMainInUser(String packageName, int userId) = 65;
-
     // 第 57 版:虚拟屏由 App 自己建、自己持有。App 把这块屏交给助手:此后助手可以往上面启动 App、注入输入。
     // 只收虚拟屏(从不收主屏)且创建者就是 Mika 自己的 uid 的屏,别的返回 false;屏随 App 放,助手这边只是「不再动手」,
     // 助手进程死了屏不受影响,新的助手来了再交一次
@@ -188,6 +182,13 @@ interface IMikaShell {
     // helper's own package or a system app, and never while that copy has a task on the main screen.
     // 0 = stopped, 1 = refused: it has a task on the main screen, 2 = refused: not an app the agent may stop, 3 = error.
     int forceStopApp(String packageName, int userId) = 67;
+
+    // Build 78 (owner, 15/12): startAppOnMain for another copy of the app (dual apps, e.g. user 999): the owner's
+    // screen must be able to show the copy the agent uses (the second Muse), not only the normal version. Same
+    // codes as startAppOnMain, plus 8=user not usable for copies, 13=needs the helper. An older helper has no
+    // such method and the call answers with an error instead of opening the wrong version. (65 was already
+    // closeAppOnDisplay from build 74; this is 68, append-only.)
+    int startAppOnMainInUser(String packageName, int userId) = 68;
 
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
