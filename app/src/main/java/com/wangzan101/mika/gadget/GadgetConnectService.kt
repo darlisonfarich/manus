@@ -5,6 +5,7 @@ import android.app.Notification
 import android.app.PendingIntent
 import com.wangzan101.mika.core.shell.BackgroundSurvival
 import com.darlisonfarich.gadgetlink.Vm
+import com.darlisonfarich.gadgetlink.noise.AttachOnRegisterLauncher
 import com.darlisonfarich.gadgetlink.noise.LinkOutcome
 import com.darlisonfarich.gadgetlink.noise.PairingRecord
 import com.darlisonfarich.gadgetlink.noise.SessionLauncher
@@ -283,22 +284,24 @@ class GadgetConnectService : Service() {
                 val device = DeviceDescription(identity.nodeId, displayName, BuildConfig.VERSION_NAME, catalog.commandsV2())
                 // Build 78: a delegação Mika -> Shaun sobe por ESTA sessão registrada (openRequest
                 // /chat/stream); o hub recebe o handle no registro e perde na queda (desfecho honesto).
-                lateinit var handle: SessionLauncher.Handle
-                handle = OkHttpLinkLauncher(client, { device }, clock, log = { GadgetLink.log("link: $it") }, invokes = commands)
-                    .launch(vm, pairing, object : SessionLauncher.Events {
-                        override fun onRegistered() {
-                            DelegationHub.attach(handle, identity.nodeId)
-                            startControl(registration)
-                            events.onRegistered()
-                        }
+                // O AttachOnRegisterLauncher guarda o handle nullable: noiseHost salvo inválido faz o
+                // OkHttpLinkLauncher entregar CLOSED síncrono, antes de launch() retornar — ler o
+                // handle de um lateinit nesse ponto derrubava o processo (bug do juiz, build 78).
+                return AttachOnRegisterLauncher(
+                    delegate = OkHttpLinkLauncher(client, { device }, clock, log = { GadgetLink.log("link: $it") }, invokes = commands),
+                    onAttach = { DelegationHub.attach(it, identity.nodeId) },
+                    onDetach = { DelegationHub.detach(it) },
+                ).launch(vm, pairing, object : SessionLauncher.Events {
+                    override fun onRegistered() {
+                        startControl(registration)
+                        events.onRegistered()
+                    }
 
-                        override fun onEnded(outcome: LinkOutcome, lastedMs: Long) {
-                            DelegationHub.detach(handle)
-                            stopControl(registration)
-                            events.onEnded(outcome, lastedMs)
-                        }
-                    })
-                return handle
+                    override fun onEnded(outcome: LinkOutcome, lastedMs: Long) {
+                        stopControl(registration)
+                        events.onEnded(outcome, lastedMs)
+                    }
+                })
             }
         }
         val sup = LinkSupervisor(
