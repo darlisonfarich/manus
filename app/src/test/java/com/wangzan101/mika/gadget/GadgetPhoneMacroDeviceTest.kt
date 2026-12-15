@@ -52,4 +52,20 @@ class GadgetPhoneMacroDeviceTest {
         assertEquals(listOf("phone_launch_app"), calls)
         assertTrue(r.detail!!.length <= 200)
     }
+
+    @Test fun stepTimingLineCarriesReadAndActMs() {
+        var now = 0L
+        val lines = mutableListOf<String>()
+        val device = GadgetPhoneMacroDevice(
+            timing = { lines += it },
+            clockMs = { now },
+            read = { now += 30; json("{}") },
+        ) { _, _ -> now += 120; json("{\"ok\":true}") }
+        device.readTree()
+        device.act("phone.tap", json("{\"request_id\":\"abcdefgh\"}"))
+        assertEquals(listOf("macro step: cmd=phone.tap read_ms=30 act_ms=120"), lines)
+        // Passo sem leitura (open_app) reporta read_ms=-1, não o da leitura anterior.
+        device.act("phone.open_app", json("{\"request_id\":\"abcdefgh\"}"))
+        assertEquals("macro step: cmd=phone.open_app read_ms=-1 act_ms=120", lines.last())
+    }
 }

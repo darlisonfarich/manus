@@ -30,6 +30,8 @@ import com.wangzan101.mika.core.memory.MemoryNote
 import com.wangzan101.mika.core.record.RunEvent
 import com.wangzan101.mika.core.skills.SkillNote
 import com.wangzan101.mika.memory.RunNotes
+import com.darlisonfarich.gadgetlink.Delegation
+import com.wangzan101.mika.gadget.DelegationHub
 import com.wangzan101.mika.settings.Prerequisites
 import com.wangzan101.mika.settings.Problem
 import com.wangzan101.mika.takeover.Takeover
@@ -603,6 +605,9 @@ class ChatViewModel(
 
     /** 正在跟踪的任务在 exchanges 里的位置;-1 表示没有。 */
     private var liveIndex = -1
+    /** Build 78: troca delegada ao Shaun (sem modelo local) em exchanges; -1 = nenhuma. */
+    private var delegationIndex = -1
+    private var delegationTaskId: String? = null
     private var lingerJob: Job? = null
     /** 排在服务收尾后面、还没交给服务的开始;在这期间点停止就直接作废它。 */
     private var pendingStart: Job? = null
@@ -648,6 +653,8 @@ class ChatViewModel(
         // 任务登记进任务列表(原话可以取了)可能晚于它的第一个状态:那时接上的那一问一答补上原话
         scope.launch { activeConversations.collect { fillGoal() } }
         scope.launch { summarizing.collect { set -> _ui.update { ui -> ui.copy(exchanges = ui.exchanges.map { withSummarizing(it, set) }) } } }
+        // Build 78: a troca delegada acompanha o estado real da delegação (progresso/pergunta/resposta).
+        scope.launch { DelegationHub.task.collect { t -> if (t != null) onDelegation(t) } }
         // 分享图片有私有副本,可以恢复;只把当前对话那份放到输入框,其余留在各自草稿里。
         sharedDrafts?.readAll()?.forEach { draft ->
             drafts.update { it + (draft.conversationId to ComposerDraft(input = draft.text,
@@ -892,11 +899,60 @@ class ChatViewModel(
             ComposerMode.Idle -> Unit
         }
         if (!check.canStartTask) {
+            // Build 78 (delegação): o único bloqueio é não ter modelo local e o link está registrado —
+            // a tarefa sobe pro Shaun pelo /chat/stream em vez de morrer aqui.
+            if (check.blockers == listOf(Problem.NoModel) && DelegationHub.available() &&
+                DelegationHub.task.value?.terminal != false
+            ) {
+                beginDelegation(goal, ui.conversationId ?: store.newConversation())
+                return true
+            }
             _ui.update { it.copy(blocked = check.blockers) }
             return false
         }
         begin(goal, ui.conversationId ?: store.newConversation())
         return true
+    }
+
+    /** Build 78: começa a troca delegada; o estado vem do [DelegationHub] (ver [onDelegation]). */
+    private fun beginDelegation(goal: String, id: String) {
+        markCurrent(CurrentChat.Open(id))
+        _ui.update {
+            delegationIndex = it.exchanges.size
+            it.copy(
+                conversationId = id,
+                exchanges = it.exchanges + Exchange(
+                    goal, emptyList(), ExchangeStatus.Working, live = false, startedAt = clock(),
+                    line = "Delegado pro Shaun pelo link…",
+                ),
+                blocked = null,
+                attachments = emptyList(),
+            )
+        }
+        delegationTaskId = DelegationHub.start(goal).taskId
+        DelegationHub.task.value?.let(::onDelegation)
+    }
+
+    private fun onDelegation(t: Delegation.Task) {
+        if (delegationIndex < 0 || t.taskId != delegationTaskId) return
+        _ui.update { ui ->
+            if (delegationIndex !in ui.exchanges.indices) return@update ui
+            val exchanges = ui.exchanges.toMutableList()
+            val ex = exchanges[delegationIndex]
+            exchanges[delegationIndex] = when (t.state) {
+                Delegation.State.DONE -> ex.copy(
+                    status = ExchangeStatus.Done(t.answer.orEmpty(), evidence = null, reviewed = false), line = "",
+                )
+                Delegation.State.FAILED -> ex.copy(status = ExchangeStatus.Failed(t.error ?: "Delegação falhou."), line = "")
+                Delegation.State.CANCELLED -> ex.copy(status = ExchangeStatus.Cancelled(), line = "")
+                Delegation.State.WAITING_OWNER -> ex.copy(
+                    status = ExchangeStatus.Paused(t.question ?: "Esperando você (Manus > Conectar).", resumable = false),
+                    line = "",
+                )
+                else -> ex.copy(status = ExchangeStatus.Working, line = t.progress ?: "Shaun trabalhando pelo link…")
+            }
+            ui.copy(exchanges = exchanges)
+        }
     }
 
     /**

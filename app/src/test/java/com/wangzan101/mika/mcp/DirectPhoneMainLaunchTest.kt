@@ -44,6 +44,8 @@ class DirectPhoneMainLaunchTest {
     @Test fun everyNonOkShellStartCodeHasAnIdentifiableResult() {
         assertEquals("app_open_on_virtual_display", DirectPhoneMainLaunch.startFailure(ShellService.START_IN_USE_BY_OTHER))
         assertEquals("app_not_found", DirectPhoneMainLaunch.startFailure(ShellService.START_NOT_FOUND))
+        assertEquals("copy_user_not_allowed", DirectPhoneMainLaunch.startFailure(ShellService.START_USER_NOT_ALLOWED))
+        assertEquals("copy_needs_helper", DirectPhoneMainLaunch.startFailure(ShellService.START_COPY_NEEDS_HELPER))
         assertEquals("main_launch_failed", DirectPhoneMainLaunch.startFailure(ShellService.START_ERROR))
         assertEquals("main_launch_failed", DirectPhoneMainLaunch.startFailure(99))
     }

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -30,6 +31,8 @@ import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
 import com.darlisonfarich.gadgetlink.GadgetState
 import com.wangzan101.mika.core.shell.BackgroundSurvival
+import com.darlisonfarich.gadgetlink.Delegation
+import com.wangzan101.mika.gadget.DelegationHub
 import com.wangzan101.mika.gadget.GadgetBackgroundState
 import com.wangzan101.mika.gadget.GadgetLink
 import com.wangzan101.mika.gadget.GadgetLinkCommands
@@ -331,6 +334,98 @@ fun GadgetLinkControls(reload: () -> Unit, onOpenHelperSetup: () -> Unit = {}) {
             )
         }
         VoiceAdmissionControls()
+        DelegationControls()
+    }
+}
+
+/**
+ * Build 78: delegação Mika -> Shaun. A tarefa nasce aqui (ou na cápsula/chat sem modelo local), sobe
+ * pelo link registrado como /chat/stream numa side chat própria, e o estado/pergunta/resposta ficam
+ * visíveis neste cartão. Portão (pagamento, senha, apagar, enviar a terceiro, confirmação) nunca é
+ * respondido pelo link: a tarefa espera o dono no aparelho.
+ */
+@Composable
+private fun DelegationControls() {
+    val c = MikaTheme.colors
+    val context = LocalContext.current
+    val task by DelegationHub.task.collectAsState()
+    var goal by remember { mutableStateOf("") }
+    var answer by remember { mutableStateOf("") }
+    val active = task?.takeIf { !it.terminal }
+    Text("Delegar pro Shaun", style = MikaType.Label, color = c.ink, modifier = Modifier.padding(top = 14.dp))
+    Text(
+        "Sem modelo local: a tarefa sobe pelo link pro Shaun, que pensa na VM e comanda este celular de volta. " +
+            "Pagamento, senha, apagar, enviar a terceiro e confirmação nunca são respondidos pelo link.",
+        style = MikaType.Caption, color = c.ink3, modifier = Modifier.padding(top = 2.dp),
+    )
+    OutlinedTextField(
+        goal, { goal = it },
+        label = { Text("Tarefa pro Shaun") },
+        modifier = Modifier.fillMaxWidth().padding(top = 6.dp).testTag("delegation-goal"),
+        enabled = active == null,
+    )
+    Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        MikaButton(
+            "Delegar",
+            {
+                val sent = DelegationHub.start(goal)
+                goal = ""
+                Toast.makeText(
+                    context,
+                    when (sent.state) {
+                        Delegation.State.WAITING_OWNER -> "Objetivo de portão: não subiu pelo link. Veja o cartão."
+                        Delegation.State.FAILED -> sent.error ?: "Delegação não subiu."
+                        else -> "Delegado pro Shaun."
+                    },
+                    Toast.LENGTH_LONG,
+                ).show()
+            },
+            Modifier.weight(1f).testTag("delegation-start"),
+            enabled = active == null && goal.isNotBlank(),
+        )
+        if (active != null) MikaButton(
+            "Cancelar",
+            { DelegationHub.cancel() },
+            Modifier.weight(1f).testTag("delegation-cancel"),
+            kind = ButtonKind.Tonal,
+        )
+        if (task?.state == Delegation.State.FAILED) MikaButton(
+            "Tentar de novo",
+            { DelegationHub.retry() },
+            Modifier.weight(1f).testTag("delegation-retry"),
+            kind = ButtonKind.Tonal,
+        )
+    }
+    task?.let { t ->
+        val line = when (t.state) {
+            Delegation.State.QUEUED -> "Na fila…"
+            Delegation.State.SENT -> "Subiu pro Shaun, esperando…"
+            Delegation.State.RUNNING -> t.progress ?: "Shaun trabalhando…"
+            Delegation.State.WAITING_OWNER -> t.question ?: "Esperando você."
+            Delegation.State.DONE -> t.answer ?: "Pronto."
+            Delegation.State.FAILED -> t.error ?: "Falhou."
+            Delegation.State.CANCELLED -> "Cancelada."
+        }
+        Text(
+            "Delegação (${t.sessionId}): $line",
+            style = MikaType.Caption, color = c.ink3, modifier = Modifier.padding(top = 6.dp).testTag("delegation-status"),
+        )
+        if (t.state == Delegation.State.WAITING_OWNER && t.gate == null) {
+            OutlinedTextField(
+                answer, { answer = it },
+                label = { Text("Sua resposta pro Shaun") },
+                modifier = Modifier.fillMaxWidth().padding(top = 6.dp).testTag("delegation-answer"),
+            )
+            MikaButton(
+                "Responder",
+                {
+                    if (DelegationHub.answer(answer)) answer = ""
+                    else Toast.makeText(context, "Resposta de portão não sobe pelo link.", Toast.LENGTH_LONG).show()
+                },
+                Modifier.fillMaxWidth().padding(top = 6.dp).testTag("delegation-answer-send"),
+                enabled = answer.isNotBlank(),
+            )
+        }
     }
 }
 

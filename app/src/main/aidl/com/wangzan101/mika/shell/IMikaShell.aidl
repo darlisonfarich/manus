@@ -183,6 +183,13 @@ interface IMikaShell {
     // 0 = stopped, 1 = refused: it has a task on the main screen, 2 = refused: not an app the agent may stop, 3 = error.
     int forceStopApp(String packageName, int userId) = 67;
 
+    // Build 78 (owner, 15/12): startAppOnMain for another copy of the app (dual apps, e.g. user 999): the owner's
+    // screen must be able to show the copy the agent uses (the second Muse), not only the normal version. Same
+    // codes as startAppOnMain, plus 8=user not usable for copies, 13=needs the helper. An older helper has no
+    // such method and the call answers with an error instead of opening the wrong version. (65 was already
+    // closeAppOnDisplay from build 74; this is 68, append-only.)
+    int startAppOnMainInUser(String packageName, int userId) = 68;
+
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
 }

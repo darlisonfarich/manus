@@ -68,6 +68,13 @@ class OkHttpLinkLauncher(
         }) ?: return Done()
         return object : SessionLauncher.Handle {
             override fun stop() = session.stop()
+            override fun openChatStream(body: ByteArray, sink: StreamSink): Long? =
+                if (!session.isRegistered) null
+                else session.openRequest(
+                    "POST", com.darlisonfarich.gadgetlink.Delegation.CHAT_PATH,
+                    com.darlisonfarich.gadgetlink.DelegationClient.JSON_HEADERS, body, sink,
+                )
+            override fun resetChatStream(streamId: Long): Boolean = session.resetStream(streamId, "delegation")
         }
     }
 
@@ -95,11 +102,14 @@ class OkHttpLinkLauncher(
             return null
         }
 
-        lateinit var ws: WebSocket
+        // Nullable, não lateinit: a sessão nasce antes do WebSocket existir, e um callback do
+        // OkHttp pode chegar de outra thread antes da atribuição abaixo — enviar/fechar nesse
+        // intervalo é "ainda não há socket" (false / nada), nunca UninitializedPropertyAccess.
+        var ws: WebSocket? = null
         val socket = object : LinkSocket {
-            override fun sendBinary(data: ByteArray): Boolean = ws.send(data.toByteString())
+            override fun sendBinary(data: ByteArray): Boolean = ws?.send(data.toByteString()) ?: false
             override fun close() {
-                ws.close(1000, "done")
+                ws?.close(1000, "done")
             }
         }
         val session = LinkSession(

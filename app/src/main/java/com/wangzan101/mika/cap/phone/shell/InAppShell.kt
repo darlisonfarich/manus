@@ -243,6 +243,10 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
         }
     }
 
+    override fun startAppOnMainInUser(packageName: String, userId: Int): Int =
+        // The app alone never opens another user (same rule as startAppInUser): that is the helper's job.
+        if (userId != myUser) ShellService.START_COPY_NEEDS_HELPER else startAppOnMain(packageName)
+
     override fun startAppOnMain(packageName: String): Int {
         if (displayOfPackage(packageName) >= 0) return START_OPEN_ON_AGENT_DISPLAY
         val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return ShellService.START_NOT_FOUND

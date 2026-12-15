@@ -120,6 +120,7 @@ class FakeMikaShell(private val nowMs: () -> Long) : IMikaShell, AppShell {
     override fun displayOfPackage(packageName: String): Int = -1
     override fun displayOfPackageInUser(packageName: String, userId: Int): Int = -1
     override fun startAppOnMain(packageName: String): Int = unused()
+    override fun startAppOnMainInUser(packageName: String, userId: Int): Int = unused()
     override fun visibleOnMainScreen(packageName: String, userId: Int): Boolean = unused()
     override fun watchMainScreen(windowMs: Int): Int = unused()
     override fun mainArrivals(sinceUptimeMs: Long): Bundle? = unused()

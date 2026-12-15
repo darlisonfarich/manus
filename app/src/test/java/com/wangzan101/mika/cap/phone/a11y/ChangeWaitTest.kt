@@ -1,6 +1,7 @@
 package com.wangzan101.mika.cap.phone.a11y
 
 import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -89,5 +90,64 @@ class ChangeWaitTest {
         assertTrue(changed.run(before))
         assertTrue(changed.now >= ChangeWait.CAP_MS)
         assertFalse(Fake(frameAt = { before }, lastEventAt = { it }).run(before))
+    }
+
+    // ---- Build 78: saída cedo do comando direto (mudança provada dispensa tela quieta) ----
+
+    /** Fingerprint muda em [changeAt] e fica; eventos nunca ficam quietos. */
+    private class EarlyFake(val changeAt: Long, val fpAt: (Long) -> Long) {
+        var now = 0L
+        var frameCalls = 0
+        var waitedMs = -1L
+        var early = false
+        suspend fun run(before: IntArray?) = ChangeWait.awaitStableChange(
+            now = { now },
+            sleep = { now += it },
+            frame = { frameCalls++; before },
+            quietForMs = { 0L },
+            treeChanged = { fpAt(now) != 1L },
+            beforeFrame = before,
+            earlyExit = true,
+            treeFingerprint = { fpAt(now) },
+            beforeFingerprint = 1L,
+            onDone = { waited, e -> waitedMs = waited; early = e },
+        )
+    }
+
+    @Test fun earlyExitWhenTreeChangeProvedAndStable() = runTest {
+        // Árvore muda aos 50 ms e assenta; eventos nunca quietos (clássico esperaria o teto).
+        val f = EarlyFake(changeAt = 50) { t -> if (t < 50) 1L else 2L }
+        assertTrue(f.run(before))
+        assertTrue("saiu cedo, aos ${f.now}", f.early && f.now <= 50 + ChangeWait.EARLY_STABLE_MS + 2 * ChangeWait.EARLY_POLL_MS)
+        assertEquals(f.now, f.waitedMs)
+    }
+
+    @Test fun earlyExitDoesNotSampleFrameWhileTreeSettles() = runTest {
+        val f = EarlyFake(changeAt = 0) { 2L }
+        assertTrue(f.run(before))
+        // Só a amostra inicial; durante a prova por fingerprint o frame não é lido.
+        assertEquals(1, f.frameCalls)
+    }
+
+    @Test fun earlyExitWaitsWhileTreeKeepsChanging() = runTest {
+        // Fingerprint muda a cada poll até 600 ms: sem estabilidade, sem saída cedo.
+        val f = EarlyFake(changeAt = 0) { t -> if (t < 600) 2L + t / ChangeWait.EARLY_POLL_MS else 99L }
+        assertTrue(f.run(before))
+        assertTrue("só depois de assentar, aos ${f.now}", f.now >= 600 + ChangeWait.EARLY_STABLE_MS)
+    }
+
+    @Test fun earlyExitNeverJudgesUnchangedEarly() = runTest {
+        // Nada muda: veredito "não mudou" continua no teto, nunca cedo (anti toque repetido).
+        val f = EarlyFake(changeAt = Long.MAX_VALUE) { 1L }
+        assertFalse(f.run(before))
+        assertFalse(f.early)
+        assertTrue(f.now >= ChangeWait.CAP_MS)
+    }
+
+    @Test fun earlyExitOffKeepsClassicQuietRule() = runTest {
+        // Sem earlyExit (tarefa autônoma): árvore mudada mas eventos até 1 s -> espera quietude.
+        val f = Fake(frameAt = { after }, lastEventAt = { t -> minOf(t, 1_000) }, treeChangedAt = 0)
+        assertTrue(f.run(before))
+        assertTrue(f.now >= 1_000 + ChangeWait.QUIET_MS)
     }
 }

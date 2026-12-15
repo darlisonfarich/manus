@@ -52,8 +52,10 @@ internal object GadgetPhoneActions {
      */
     private val batchSteps: Map<String, String> = (actions - "phone.run_batch").associateWith { PhoneCatalog.MIKA.getValue(it) }
 
-    private val openAppDescription = "Open an installed application. It opens in the agent's virtual display, its own " +
-        "window (invisible to the owner), unless target is \"main\": then it opens on the phone's main screen, in front of the owner, which only the " +
+    // Build 78: the two modes are named on the wire and distinct — target "virtual" is the agent's own window
+    // (the agent's computer), target "main" is the owner's screen. No user on main opens the agent's version.
+    private val openAppDescription = "Open an installed application. Two modes: target \"virtual\" (the default) opens it in the agent's virtual display, its own " +
+        "window (invisible to the owner); target \"main\" opens it on the phone's main screen, in front of the owner, which only the " +
         "owner may ask for (or approve when you ask). The owner's previous app comes back by itself ~25 s after your last " +
         "step there, unless stay is true. If the app shows a screen only the owner can handle (login, password, " +
         "verification) the call fails with app_needs_user and that screen is kept in your window: ask the owner whether to " +
@@ -61,8 +63,13 @@ internal object GadgetPhoneActions {
         "fails with app_left_agent_window, the app moved itself to the owner's screen: stop acting on it and tell the owner. " +
         "An app installed twice (dual apps, work profile: the phone shows both as the same name, told apart by a badge) " +
         "has two phone.list_apps entries with user and profile (normal, user 0; copy, e.g. user 999), and agentUses true " +
-        "on the one the owner set you to use: open that one (user from that entry; leave user out for the normal one). The " +
-        "other is refused (main_copy_reserved / normal_version_chosen, saying which to use). A copy has its own task and " +
+        "on the one the owner set you to use: open that one (user from that entry). Leaving user out opens the agentUses " +
+        "version on both screens — on the owner's screen too, so a copy the agent uses (e.g. WhatsApp, or Muse itself) " +
+        "opens in front of the owner, never the owner's normal one by accident; pass user 0 only when the owner asked " +
+        "for their normal version. In your window the other version is refused (main_copy_reserved / " +
+        "normal_version_chosen, saying which to use); on the owner's screen an explicit user is respected either way. " +
+        "A copy already open in your window asked onto the owner's screen is refused by name " +
+        "(app_open_on_virtual_display), never moved silently. A copy has its own task and " +
         "account, so it opens in your window even while the owner uses the normal one " +
         "(app_in_use_by_user is about the copy you asked for). Never type " +
         "the owner's passwords. The local app, stop and write authorization applies to both."
@@ -73,7 +80,7 @@ internal object GadgetPhoneActions {
         "to use. An entry without user is an app installed once."
     /** Build 68: the link reaches the copy in another user (dual apps, work profile) the host already opens for its own tasks. */
     private val userParam = ParamSpec(ParamType.INTEGER,
-        "Only to open the copy of an app installed twice (dual apps, work profile): the user of that copy's phone.list_apps entry (the one with agentUses true). Leave out for the normal version.")
+        "Only to name a version of an app installed twice (dual apps, work profile): the user of that version's phone.list_apps entry. Leave out to open the version the owner set you to use (agentUses true), on either screen; user 0 is the owner's normal version.")
     private val stayParam = ParamSpec(ParamType.BOOLEAN,
         "With target main: keep the app in front of the owner when you finish (they want to use it); default false.")
 
@@ -151,7 +158,7 @@ internal object GadgetPhoneActions {
     private val immediateActions = setOf("phone.volume", "phone.media", "phone.status")
 
     private val openAppTarget = ParamSpec(ParamType.STRING,
-        "Display that receives the app: virtual (default, the agent's virtual display) or main (the phone's main screen, in front of the user).")
+        "Which of the two modes receives the app: virtual (default, the agent's own window — its computer, invisible to the owner) or main (the owner's screen, in front of the owner; only when the owner asked).")
 
     /**
      * [scope] is the live registration (see [GadgetPhoneLease.scope]), deliberately not the session's read
@@ -412,6 +419,10 @@ internal object GadgetPhoneActions {
         "app_closed_helper_lost" to "the Mika helper restarted and the app in your window closed with it; open the app again",
         "main_copy_reserved" to "the owner set this app to its copy for you; the owner's normal version is kept for the owner; open the copy (user from phone.list_apps)",
         "normal_version_chosen" to "the owner set this app to its normal version (user 0) for you; open it without user",
+        // Build 78 (the copy on the owner's screen).
+        "copy_user_not_allowed" to "that copy's user is not one the agent may open (private, paused or another person's); check phone.list_apps",
+        "copy_on_main_unsupported" to "this build cannot open a copy on the owner's screen yet; open the copy in your window or ask the owner",
+        "app_open_on_virtual_display" to "that app (or its copy) is already open in your window; it was not moved to the owner's screen",
         // Build 74 (phone.close_app and keys).
         "app_not_in_agent_windows" to "that app (and user) is not open in any of your windows, so nothing was closed; see phone.status device.agentWindows",
         "app_not_closed" to "its window was released but the app still has a task in one of your windows; read phone.status before saying it closed",

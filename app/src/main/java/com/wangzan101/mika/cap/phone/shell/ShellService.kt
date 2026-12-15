@@ -1904,28 +1904,55 @@ class ShellService(
      * only bring that task forward on its own display, and the owner would be told it opened when it did not.
      * Same launcher entry and same shell-side start as [startApp], with the default display as target.
      */
-    override fun startAppOnMain(packageName: String): Int = synchronized(launchLock) {
+    override fun startAppOnMain(packageName: String): Int = startAppOnMainInUser(packageName, myUser)
+
+    /**
+     * Build 78 (owner, 15/12): [startAppOnMain] for another copy of the app (dual apps, e.g. user 999). The owner's
+     * screen shows the copy the agent uses when asked — on his phone the normal Muse is Sam's and the copy is
+     * Shaun's, so "voltar pro nosso chat" must open u999 in front of him, never u0. Another user is judged by the
+     * same [AppCopies] rules as [startAppInUser] (usable, or startable and started first; private/paused/other
+     * people's users are never touched).
+     */
+    override fun startAppOnMainInUser(packageName: String, userId: Int): Int = synchronized(launchLock) {
+        if (userId != myUser) {
+            var list = try {
+                users()
+            } catch (t: Throwable) {
+                Log.e(TAG, "cannot read users", t)
+                return START_ERROR
+            } ?: return START_ERROR
+            if (userId !in AppCopies.usable(myUser, list) && userId in AppCopies.startable(myUser, list)) {
+                startUser(userId)
+                list = runCatching { users() }.getOrNull() ?: list
+            }
+            if (userId !in AppCopies.usable(myUser, list)) {
+                Log.w(TAG, "refused to start $packageName on main in user $userId")
+                startNote = "$packageName user $userId: user not usable for copies (verdict=${AppCopies.reason(myUser, list, userId)})"
+                return START_USER_NOT_ALLOWED
+            }
+        }
         try {
-            if (onOtherOwnDisplay(listOf(packageName), Display.DEFAULT_DISPLAY, myUser)) return START_IN_USE_BY_OTHER
+            if (onOtherOwnDisplay(listOf(packageName), Display.DEFAULT_DISPLAY, userId)) return START_IN_USE_BY_OTHER
         } catch (t: Throwable) {
             Log.e(TAG, "cannot inspect Mika displays", t)
             return START_ERROR
         }
-        val intent = launchIntent(packageName, myUser) ?: return START_NOT_FOUND
+        val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
         val ok = try {
             val start = taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
             val result = start.invoke(
                 taskManager, null, ShellContext.SHELL_PACKAGE, null, intent, null, null, null,
-                0, 0, null, options, USER_CURRENT,
+                0, 0, null, options, if (userId == myUser) USER_CURRENT else userId,
             ) as Int
-            if (!startedOk(result)) Log.w(TAG, "startActivityAsUser($packageName, main screen) -> $result")
+            if (!startedOk(result)) Log.w(TAG, "startActivityAsUser($packageName@u$userId, main screen) -> $result")
             startedOk(result)
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
             val component = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
-            exec("am", "start", "--display", "${Display.DEFAULT_DISPLAY}", "-n", component) == 0
+            val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
+            exec("am", "start", *user, "--display", "${Display.DEFAULT_DISPLAY}", "-n", component) == 0
         }
         if (ok) START_OK else START_ERROR
     }

@@ -41,6 +41,8 @@ internal object DirectPhoneMainLaunch {
     fun startFailure(startCode: Int): String = when (startCode) {
         ShellService.START_IN_USE_BY_OTHER -> "app_open_on_virtual_display"
         ShellService.START_NOT_FOUND -> "app_not_found"
+        ShellService.START_USER_NOT_ALLOWED -> "copy_user_not_allowed"
+        ShellService.START_COPY_NEEDS_HELPER -> "copy_needs_helper"
         else -> "main_launch_failed"
     }
 }
