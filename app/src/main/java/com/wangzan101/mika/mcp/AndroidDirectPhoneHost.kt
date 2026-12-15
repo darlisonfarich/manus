@@ -161,6 +161,14 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     ) {
         val readScope = UUID.randomUUID().toString()
         var passiveTarget: PassiveTarget? = null
+
+        /**
+         * Build 79 (velocidade): o veredito checado do passo e os tempos por trecho, só na sessão
+         * do link (macro/comando direto lê e age na mesma tela em seguida). Sessão MCP mantém o
+         * comportamento antigo: cada leitura paga sua checagem completa.
+         */
+        val verdictCache: CheckedVerdictCache? = if (link != null) CheckedVerdictCache() else null
+        val stepTiming: StepTiming? = if (link != null) StepTiming() else null
         /**
          * Build 60: the hands on the phone's own screen, for a call that names it (screen=main, only on the owner's
          * order). Made on first such call, closed with this session.
@@ -477,6 +485,14 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         }
         val access = app.appAccess.current()
         val guarded = app.appAccess.sensitiveUi
+        // Build 79: trechos de uma leitura avulsa antiga (sem ação depois dela) viram a linha dela
+        // agora; os da leitura deste passo esperam a ação drenar tudo numa linha só.
+        session.stepTiming?.let { timing ->
+            if (!timing.isEmpty() && !timing.pendingWithin(STEP_TIMING_FRESH_MS))
+                timing.drain(if (screenshot) "get_screenshot" else "get_tree")?.let { line ->
+                    runCatching { GadgetLink.log("link: $line") }
+                }
+        }
         val reader = reader(session)
         val generation = ScreenAccessibility.windowGeneration()
         val result = if (screenshot) reader.screenshot() else reader.tree(full)
@@ -503,6 +519,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         capture = session.captureVirtualPng,
         compress = ::compressPhoneScreenshot,
         onRefusal = { cause -> noteScreenRefusal(session, cause) },
+        verdictCache = session.verdictCache,
+        timing = session.stepTiming,
     )
 
     /**
@@ -1657,6 +1675,16 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     }
 
     private suspend fun action(s: Session, external: String, rawArgs: JsonObject, routed: Boolean = false): GerIntentAttempt<JsonObject> {
+        // Build 79: uma linha de tempos por passo no log do link (leitura + ação), drenada no fim
+        // aconteça o que acontecer — sucesso, recusa ou exceção.
+        try {
+            return actionInner(s, external, rawArgs, routed)
+        } finally {
+            s.stepTiming?.drain(external)?.let { line -> runCatching { GadgetLink.log("link: $line") } }
+        }
+    }
+
+    private suspend fun actionInner(s: Session, external: String, rawArgs: JsonObject, routed: Boolean = false): GerIntentAttempt<JsonObject> {
         val tool = ACTIONS[external] ?: return GerIntentAttempt.Done(fail("unknown_tool"))
         // Build 68: a batch step opening an app reaches here without the single call's routing; a single call was routed
         // already and is not read twice (review A, item 8).
@@ -1690,12 +1718,20 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             return GerIntentAttempt.Blocked("task_running")
         // Phone, then helper, then screen (see [DirectPhonePreflight]); the opening check is repeated below once
         // the screen exists.
-        DirectPhonePreflight.first(
+        val preflight = if (s.stepTiming != null) s.stepTiming.measure("preflight") {
+            DirectPhonePreflight.first(
+                opening = external == "phone_launch_app" && launchTarget == DirectPhoneMainLaunch.Target.Virtual,
+                notReady = { if (ready(s)) null else fail("needs_user", phoneStateCause()) },
+                openRefusal = { openRefusal(s) },
+                screenRefusal = { refusal(s)?.let(::refused) },
+            )
+        } else DirectPhonePreflight.first(
             opening = external == "phone_launch_app" && launchTarget == DirectPhoneMainLaunch.Target.Virtual,
             notReady = { if (ready(s)) null else fail("needs_user", phoneStateCause()) },
             openRefusal = { openRefusal(s) },
             screenRefusal = { refusal(s)?.let(::refused) },
-        )?.let { return GerIntentAttempt.Done(it) }
+        )
+        preflight?.let { return GerIntentAttempt.Done(it) }
         val actionArgs = if (s.link != null) {
             if (!isLiveGadget(s)) return GerIntentAttempt.Done(fail("phone_unavailable", "session_replaced"))
             // Nothing has executed for this step yet: report the refusal as this step's result
@@ -1704,8 +1740,15 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // point (the PENDING marker comes later), so repeating the check is safe.
             try {
                 DirectPhoneStaleRetry.run(settled = { retries, ok -> auditStaleRetry(external, retries, ok) }) {
-                    reader(s).checkActionSurface()
-                    bindGadgetTarget(s, args) ?: throw CommandException(ErrorCode.STALE_SNAPSHOT)
+                    if (s.stepTiming != null) {
+                        s.stepTiming.measure("surface") { reader(s).checkActionSurface() }
+                        s.stepTiming.measure("bind") {
+                            bindGadgetTarget(s, args) ?: throw CommandException(ErrorCode.STALE_SNAPSHOT)
+                        }
+                    } else {
+                        reader(s).checkActionSurface()
+                        bindGadgetTarget(s, args) ?: throw CommandException(ErrorCode.STALE_SNAPSHOT)
+                    }
                 }
             } catch (e: CommandException) {
                 return GerIntentAttempt.Done(surfaceRefusal(e))
@@ -1769,7 +1812,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // completion record keeps its fixed vocabulary: the journal inspection reads it strictly.)
         val audited = clean.keys.sorted().joinToString(",") +
             if (external == "phone_launch_app") ";target=${launchTarget.wire}" else ""
-        if (!markOnce(key, external, audited))
+        // Build 79: o fsync do PENDING é trecho medido (ele fica; só passa a ser visível).
+        val marked = if (s.stepTiming != null) s.stepTiming.measureSync("fsync") { markOnce(key, external, audited) }
+            else markOnce(key, external, audited)
+        if (!marked)
             return GerIntentAttempt.Done(fail("delivery_unknown"))
         val sequence = ++step
         if (external == "phone_launch_app") {
@@ -1829,7 +1875,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         val result = try {
             chatApprovalSlot.token = presentedToken
             try {
-                s.executor.run(Part.ToolCall(request, actualTool, executorTool.toString()), Origin.McpTool(sequence))
+                // Build 79: execução inteira (juiz + gesto + prova de mudança) como um trecho;
+                // o detalhe interno dela vai na linha "step:" do AndroidScreen.
+                if (s.stepTiming != null) s.stepTiming.measure("exec") {
+                    s.executor.run(Part.ToolCall(request, actualTool, executorTool.toString()), Origin.McpTool(sequence))
+                        .execution().content
+                } else s.executor.run(Part.ToolCall(request, actualTool, executorTool.toString()), Origin.McpTool(sequence))
                     .execution().content
             } finally { chatApprovalSlot.token = null }
         } catch (e: CancellationException) { throw e }
@@ -1839,7 +1890,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             append(if (result["ok"] == JsonPrimitive(true)) "ok" else "not_applied")
             guardCauseDigest?.let { append("|guardCauseSha256=").append(it) }
         }
-        audit(key, "completed", completion)
+        if (s.stepTiming != null) s.stepTiming.measureSync("fsync") { audit(key, "completed", completion) }
+        else audit(key, "completed", completion)
         return GerIntentAttempt.Done(result)
     }
 
@@ -2250,6 +2302,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     }
 
     companion object {
+        /** Build 79: trechos de leitura mais velhos que isto não esperam a próxima ação pra virar linha. */
+        const val STEP_TIMING_FRESH_MS = 5_000L
         /** The hands word of a session on the phone's own screen (build 58). */
         const val MAIN_HANDS = "principal"
         /** Build 67: the hands word before the agent's screen is made (it is made on first use). */

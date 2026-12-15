@@ -22,6 +22,13 @@ import com.wangzan101.mika.cap.phone.display.FrameMath
  * sair cedo aí faria o chamador repetir o toque às cegas), e mudança só de frame (interface
  * desenhada à mão) segue a regra clássica. Enquanto a árvore já mudou, nem o frame é amostrado:
  * a prova é o fingerprint da árvore, não a árvore cheia nem a imagem.
+ *
+ * Build 79 (velocidade): com [awaitStableChange] `awaitEvent`, a espera acorda no evento de
+ * acessibilidade em vez de sondar a cada [EARLY_POLL_MS] — a mudança é vista quando acontece,
+ * não no próximo poll (até 40 ms de atraso médio por toque, e um hash da árvore por poll à toa).
+ * A estabilidade de [EARLY_STABLE_MS] continua sendo exigida do mesmo jeito: evento durante a
+ * janela só faz reconferir o fingerprint; se ele for o mesmo, o resto da janela continua correndo,
+ * se mudou, a janela recomeça. Sem `awaitEvent` (tarefa autônoma, testes antigos), o poll fica.
  */
 internal object ChangeWait {
     const val POLL_MS = 150L
@@ -39,6 +46,12 @@ internal object ChangeWait {
     const val EARLY_WINDOW_MS = 400L
 
     /**
+     * Build 79: teto de uma espera por evento sem acordar — rede de segurança pra mudança que não
+     * gera evento (a árvore muda calada): o fingerprint é reconferido ao menos a cada isto.
+     */
+    const val EVENT_SAFETY_MS = 120L
+
+    /**
      * @param frame 当前预览帧的亮度格子,没有画面时为 null(此时只靠控件树和事件安静)
      * @param quietForMs 距最近一次界面事件过了多久
      * @param treeChanged 控件树指纹是否与动作前不同
@@ -47,6 +60,8 @@ internal object ChangeWait {
      * @param treeFingerprint fingerprint atual da árvore; obrigatório pra saída cedo valer
      * @param beforeFingerprint fingerprint da árvore antes da ação
      * @param onDone chamado uma vez no fim com (espera em ms, saiu cedo?) — tempos por passo pro log
+     * @param awaitEvent Build 79: espera até [timeoutMs] por um evento de interface; true se um chegou.
+     *   A espera acorda no evento e reconfere na hora, em vez de sondar. Null = poll clássico.
      */
     suspend fun awaitStableChange(
         now: () -> Long,
@@ -59,6 +74,7 @@ internal object ChangeWait {
         treeFingerprint: (() -> Long)? = null,
         beforeFingerprint: Long = 0L,
         onDone: ((waitedMs: Long, early: Boolean) -> Unit)? = null,
+        awaitEvent: (suspend (timeoutMs: Long) -> Boolean)? = null,
     ): Boolean {
         val start = now()
         val deadline = start + CAP_MS
@@ -67,12 +83,22 @@ internal object ChangeWait {
         var wait = if (early) EARLY_POLL_MS else POLL_MS
         var changedFp: Long? = null
         var changedSince = 0L
+        var lastCheckAt = start
         fun done(changed: Boolean, earlyOut: Boolean): Boolean {
             onDone?.invoke(now() - start, earlyOut)
             return changed
         }
         while (true) {
-            sleep(minOf(wait, (deadline - now()).coerceAtLeast(0)))
+            val bounded = minOf(wait, (deadline - now()).coerceAtLeast(0))
+            if (awaitEvent != null) {
+                // Acorda no evento; o piso de MIN_SLEEP_MS entre conferências evita que uma
+                // enxurrada de eventos vire um hash da árvore por evento.
+                awaitEvent(bounded)
+                val sinceCheck = now() - lastCheckAt
+                if (sinceCheck < MIN_SLEEP_MS)
+                    sleep(minOf(MIN_SLEEP_MS - sinceCheck, (deadline - now()).coerceAtLeast(0)))
+            } else sleep(bounded)
+            lastCheckAt = now()
             if (early) {
                 val fp = treeFingerprint!!()
                 if (fp != beforeFingerprint) {
@@ -84,7 +110,11 @@ internal object ChangeWait {
                     }
                     // Árvore já mudou e ainda assentando: só fingerprint, sem amostrar frame.
                     if (now() >= deadline) return done(true, false)
-                    wait = EARLY_POLL_MS
+                    // Com evento, dorme o resto da janela de estabilidade (acorda se algo mexer);
+                    // sem evento, sonda como antes.
+                    wait = if (awaitEvent != null)
+                        (EARLY_STABLE_MS - (now() - changedSince)).coerceAtLeast(MIN_SLEEP_MS)
+                    else EARLY_POLL_MS
                     continue
                 }
                 changedFp = null
@@ -98,7 +128,11 @@ internal object ChangeWait {
             if (quiet && stable && frameChanged) return done(true, false)
             if (now() >= deadline) return done(frameChanged || treeChanged(), false)
             wait = when {
-                early && now() - start < EARLY_WINDOW_MS -> EARLY_POLL_MS
+                early && now() - start < EARLY_WINDOW_MS ->
+                    // Com evento, espera o evento (tetos: a rede de segurança e o fim da janela cedo).
+                    if (awaitEvent != null) minOf(EVENT_SAFETY_MS, start + EARLY_WINDOW_MS - now())
+                        .coerceAtLeast(MIN_SLEEP_MS)
+                    else EARLY_POLL_MS
                 quiet -> POLL_MS
                 else -> minOf(POLL_MS, QUIET_MS - quietFor).coerceAtLeast(MIN_SLEEP_MS)
             }

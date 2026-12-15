@@ -69,11 +69,14 @@ class OkHttpLinkLauncher(
         return object : SessionLauncher.Handle {
             override fun stop() = session.stop()
             override fun openChatStream(body: ByteArray, sink: StreamSink): Long? =
-                if (!session.isRegistered) null
-                else session.openRequest(
-                    "POST", com.darlisonfarich.gadgetlink.Delegation.CHAT_PATH,
-                    com.darlisonfarich.gadgetlink.DelegationClient.JSON_HEADERS, body, sink,
+                openChatRequest(
+                    com.darlisonfarich.gadgetlink.Delegation.CHAT_PATH,
+                    com.darlisonfarich.gadgetlink.DelegationClient.chatHeaders(java.util.UUID.randomUUID().toString()),
+                    body, sink,
                 )
+            override fun openChatRequest(path: String, headers: List<Header>, body: ByteArray, sink: StreamSink): Long? =
+                if (!session.isRegistered) null
+                else session.openRequest("POST", path, headers, body, sink)
             override fun resetChatStream(streamId: Long): Boolean = session.resetStream(streamId, "delegation")
         }
     }
