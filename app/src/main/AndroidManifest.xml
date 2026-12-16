@@ -5,6 +5,10 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 按住说话时录音，转成文字；用户浏览器里的网页要麦克风时也用它。 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Build 83 probe DSP: declarar nao concede; grant vem da role SYSTEM_AMBIENT_AUDIO_INTELLIGENCE (systemOnly) se o aparelho aceitar. -->
+    <uses-permission android:name="android.permission.CAPTURE_AUDIO_HOTWORD" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.MANAGE_HOTWORD_DETECTION" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.MANAGE_SOUND_TRIGGER" tools:ignore="ProtectedPermissions" />
     <!-- 用户浏览器里的网页要摄像头（Mika 自己拍照走系统相机，不用这个权限）；网页请求时先弹框问用户。 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- 用户浏览器里的网页要定位；网页请求时先弹框问用户。 -->

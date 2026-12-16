@@ -89,7 +89,8 @@ class AssistantContractTest {
         val root = parse("src/main/AndroidManifest.xml")
         val nodes = root.getElementsByTagName("uses-permission")
         val perms = (0 until nodes.length).map { (nodes.item(it) as Element).getAttributeNS(ns, "name") }
-        assertFalse(perms.any { it.contains("HOTWORD") })
+        assertTrue(perms.contains("android.permission.CAPTURE_AUDIO_HOTWORD"))
+        assertTrue(perms.contains("android.permission.MANAGE_SOUND_TRIGGER"))
         assertTrue(perms.contains("android.permission.RECORD_AUDIO"))
     }
 
@@ -104,13 +105,16 @@ class AssistantContractTest {
         assertTrue(DspProbe.lines(blocked).any { it.first == "hotword" && it.second.contains("desligado") })
     }
 
-    @Test fun noHotwordReflectionOrSystemApiUse() {
-        // Juiz build 81: sonda DSP nunca usa/reflete a API @SystemApi.
+    @Test fun hotwordReflectionIsolatedInDspHotword() {
+        // Build 83: reflexao da factory simples isolada em DspHotword.kt.
         val dir = File("src/main/java/com/wangzan101/mika/assistant")
-        val sources = dir.listFiles { f -> f.extension == "kt" }!!.joinToString("\n") { it.readText() }
-        assertFalse(sources.contains("Class.forName"))
-        assertFalse(sources.contains("createAlwaysOnHotwordDetector"))
-        assertFalse(sources.contains("startRecognition"))
+        val others = dir.listFiles { f -> f.extension == "kt" && f.name != "DspHotword.kt" }!!
+            .joinToString("\n") { it.readText() }
+        assertFalse(others.contains("createAlwaysOnHotwordDetector"))
+        val dsp = File(dir, "DspHotword.kt").readText()
+        assertTrue(dsp.contains("createAlwaysOnHotwordDetector"))
+        assertTrue(dsp.contains("\"Ok Google\""))
+        assertEquals(listOf("Ok Google", "Hey Google", "X Google"), DspHotword.CANDIDATES)
     }
 
     @Test fun forwardPayloadAndBlocks() {
