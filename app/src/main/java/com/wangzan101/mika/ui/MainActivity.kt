@@ -76,6 +76,7 @@ class MainActivity : ComponentActivity() {
     private var requestedConversation by mutableStateOf<String?>(null)
     private var openTeach by mutableStateOf(false)
     private var openAssistant by mutableStateOf(false)
+    private var assistantDraft by mutableStateOf<String?>(null)
     private var requestedSharedDraft by mutableStateOf<SharedDraftRequest?>(null)
     private var shareJob: Job? = null
     private var shareSerial = 0L
@@ -129,6 +130,8 @@ class MainActivity : ComponentActivity() {
                         onTeachOpened = { openTeach = false },
                         openAssistant = openAssistant,
                         onAssistantOpened = { openAssistant = false },
+                        assistantDraft = assistantDraft,
+                        onAssistantDraftShown = { assistantDraft = null },
                     )
                 }
             }
@@ -277,11 +280,14 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    /** Build 81: acionamento do assistente do sistema abre direto a tela de voz (fala com o Shaun). */
+    /** Gesto do assistente: abre a tela de voz em auto-escuta; texto vira rascunho visível. */
     private fun takeAssistant(intent: Intent) {
         if (!intent.getBooleanExtra(com.wangzan101.mika.assistant.AssistantBridge.EXTRA_OPEN_ASSISTANT, false)) return
         openAssistant = true
+        assistantDraft = com.wangzan101.mika.assistant.AssistantBridge.draftText(
+            intent.getStringExtra(com.wangzan101.mika.assistant.AssistantBridge.EXTRA_ASSISTANT_TEXT))
         intent.removeExtra(com.wangzan101.mika.assistant.AssistantBridge.EXTRA_OPEN_ASSISTANT)
+        intent.removeExtra(com.wangzan101.mika.assistant.AssistantBridge.EXTRA_ASSISTANT_TEXT)
     }
 
     private fun takeTeach(intent: Intent) {
@@ -330,7 +336,14 @@ private fun MikaRoot(
     onTeachOpened: () -> Unit,
     openAssistant: Boolean = false,
     onAssistantOpened: () -> Unit = {},
+    assistantDraft: String? = null,
+    onAssistantDraftShown: () -> Unit = {},
 ) {
+    // Auto-escuta do gesto pendente até a VoiceMode consumir (1x).
+    // remember (não saveable): gesto não sobrevive a processo/rotação — privacidade.
+    var voiceAutoStart by remember { mutableStateOf(false) }
+    var voiceAutoStartAtMs by remember { mutableStateOf<Long?>(null) }
+    var voiceDraft by remember { mutableStateOf<String?>(null) }
     val nav = rememberNavStack()
     // 从设置页「重新配对」进来时先回到配对一步
     var setupRepair by rememberSaveable { mutableStateOf(false) }
@@ -386,6 +399,10 @@ private fun MikaRoot(
     }
     LaunchedEffect(openAssistant) {
         if (openAssistant) {
+            voiceAutoStart = true
+            voiceAutoStartAtMs = android.os.SystemClock.elapsedRealtime()
+            voiceDraft = assistantDraft
+            if (assistantDraft != null) onAssistantDraftShown()
             nav.push(Route.VoiceMode)
             onAssistantOpened()
         }
@@ -409,7 +426,10 @@ private fun MikaRoot(
         }
     }
     LaunchedEffect(Unit) {
-        if (onboarding == null) Onboarding.start(onboardingInputs())?.let(::goOnboarding)
+        // Onboarding não atropela abertura pelo gesto/auto-escuta (cold start).
+        if (onboarding == null &&
+            com.wangzan101.mika.assistant.AssistantBridge.onboardingMayStart(openAssistant, voiceAutoStart)
+        ) Onboarding.start(onboardingInputs())?.let(::goOnboarding)
     }
     val phoneSetupNeeded by phoneSetup.needed.collectAsState()
     // 页面有自己的返回处理时(设置页里的子页、侧栏)由它们先接;这里只管退回上一页
@@ -502,7 +522,14 @@ private fun MikaRoot(
         Route.Models -> ModelsScreen(store, onBack = back, onOpenSpeech = { nav.push(Route.SpeechModel) }, onOpenUsage = { nav.push(Route.Usage) })
         Route.Usage -> UsageScreen(app.usage, store.providers, onBack = back)
         Route.SpeechModel -> SpeechModelScreen(store, onBack = back)
-        Route.VoiceMode -> VoiceModeScreen(onBack = back)
+        Route.VoiceMode -> VoiceModeScreen(
+            // Sair limpa gesto pendente e rascunho.
+            onBack = { voiceAutoStart = false; voiceAutoStartAtMs = null; voiceDraft = null; back() },
+            autoStart = voiceAutoStart,
+            autoStartAtMs = voiceAutoStartAtMs,
+            onAutoStartConsumed = { voiceAutoStart = false },
+            initialDraft = voiceDraft,
+        )
         Route.SamWake -> SamWakeScreen(onBack = back)
         Route.Manus -> {
             val taskBusy by app.taskState.busy.collectAsState()

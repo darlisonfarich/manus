@@ -18,6 +18,8 @@ object DspProbe {
         val recordAudioGranted: Boolean,
         val captureAudioHotwordGranted: Boolean,
         val manageHotwordDetectionGranted: Boolean,
+        /** Wake local em software ('oi Muse') ativo agora — reflete o estado real. */
+        val wakeLocalActive: Boolean = false,
     )
 
     /** Linhas chave->valor pro diagnóstico; nenhuma linha afirma DSP funcionando. */
@@ -28,7 +30,9 @@ object DspProbe {
         "CAPTURE_AUDIO_HOTWORD" to simNao(i.captureAudioHotwordGranted),
         "MANAGE_HOTWORD_DETECTION" to simNao(i.manageHotwordDetectionGranted),
         "DSP via API oficial" to verdict(i),
-        "hotword" to "desligado (sem escuta contínua)",
+        "hotword" to if (i.wakeLocalActive)
+            "DSP desligado; escuta local em software ('oi Muse') ativa"
+        else "desligado (sem escuta contínua)",
     )
 
     fun verdict(i: Inputs): String = when {
