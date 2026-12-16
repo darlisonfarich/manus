@@ -76,6 +76,10 @@ open class ScreenAccessibility : AccessibilityService() {
         // de app negado e de qualquer tryEmit — coletor atrasado/descartado (DROP_OLDEST) não
         // segura mais a tela pré-mudança dentro do TTL (ver SyncEventCounter).
         syncEventSeq.onEvent(event.eventType)
+        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
+            event.packageName?.toString() == "com.google.android.googlequicksearchbox") {
+            runCatching { com.wangzan101.mika.assistant.DspHotword.onGoogleWindow(this) }
+        }
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) windowChanges.tryEmit(Unit)
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED || event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             windowGeneration.incrementAndGet()

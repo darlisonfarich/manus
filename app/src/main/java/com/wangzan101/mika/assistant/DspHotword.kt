@@ -52,9 +52,34 @@ object DspHotword {
         generation++; destroyDetector(); attempt = 0
         tryNext(service)
         startLogPiggyback(service)
+        registerMicCallback(service)
     }
 
     private var logThread: Thread? = null
+    @Volatile var lastDetectAt: Long = 0
+    /** Porta B: janela Google logo apos T0 -> BACK fecha sessao Google, abre Manus. */
+    fun onGoogleWindow(a11y: android.accessibilityservice.AccessibilityService): Boolean {
+        val dt = System.currentTimeMillis() - lastDetectAt
+        if (lastDetectAt == 0L || dt > 3000) return false
+        lastDetectAt = 0
+        save(a11y, "PIGGYBACK B janela Google dt=${dt}ms", evento = "BACK+Manus")
+        a11y.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK)
+        a11y.startActivity(Intent(a11y, MainActivity::class.java)
+            .putExtra(AssistantBridge.EXTRA_OPEN_ASSISTANT, true)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+        return true
+    }
+    /** Handshake mic: registra quem grava apos deteccao (diagnostico). */
+    private fun registerMicCallback(service: VoiceInteractionService) {
+        runCatching {
+            val am = service.getSystemService(android.media.AudioManager::class.java)
+            am?.registerAudioRecordingCallback(object : android.media.AudioManager.AudioRecordingCallback() {
+                override fun onRecordingConfigChanged(configs: MutableList<android.media.AudioRecordingConfiguration>) {
+                    save(service, "mic configs=${configs.size}", evento = configs.joinToString { it.clientAudioSessionId.toString() })
+                }
+            }, android.os.Handler(android.os.Looper.getMainLooper()))
+        }
+    }
     /** Porta A (Gemini): READ_LOGS concedido via cabo; observa deteccao do Google no log. */
     private fun startLogPiggyback(service: VoiceInteractionService) {
         if (logThread?.isAlive == true) return
@@ -65,7 +90,8 @@ object DspHotword {
                     "SoundTriggerMiddlewareLogging:*", "HotwordDetectionConnection:*"))
                 proc.inputStream.bufferedReader().forEachLine { line ->
                     if (line.contains("onRecognition") || line.contains("onDetected")) {
-                        save(service, "PIGGYBACK log", evento = line.take(160))
+                        lastDetectAt = System.currentTimeMillis() // T0 pre-warm
+                        save(service, "PIGGYBACK T0 log", evento = line.take(160))
                         runCatching { service.showSession(Bundle(), 0) }
                     }
                 }
