@@ -74,8 +74,8 @@ object DspHotword {
         runCatching {
             val am = service.getSystemService(android.media.AudioManager::class.java)
             am?.registerAudioRecordingCallback(object : android.media.AudioManager.AudioRecordingCallback() {
-                override fun onRecordingConfigChanged(configs: MutableList<android.media.AudioRecordingConfiguration>) {
-                    save(service, "mic configs=${configs.size}", evento = configs.joinToString { it.clientAudioSessionId.toString() })
+                override fun onRecordingConfigChanged(configs: List<android.media.AudioRecordingConfiguration>) {
+                    save(service, "mic configs=${configs.size}", evento = configs.size.toString())
                 }
             }, android.os.Handler(android.os.Looper.getMainLooper()))
         }
