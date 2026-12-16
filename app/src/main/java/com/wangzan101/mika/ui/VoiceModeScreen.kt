@@ -1,7 +1,12 @@
 package com.wangzan101.mika.ui
 
 import android.Manifest
+import android.app.role.RoleManager
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.provider.Settings
+import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.wangzan101.mika.assistant.AssistantBridge
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
@@ -26,6 +31,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.wangzan101.mika.core.remote.VoiceChannelPhase
 import com.wangzan101.mika.core.voice.WakePhase
 import com.wangzan101.mika.voice.wake.VoiceWakeService
 import com.wangzan101.mika.voice.wake.VoiceWakeStatus
@@ -41,6 +47,7 @@ import com.wangzan101.mika.voice.stage1.VoiceStageRecorder
 import com.wangzan101.mika.voice.stage1.VoiceStageSettings
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import android.os.SystemClock
 import java.util.UUID
@@ -49,7 +56,13 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Voice A2 UI with an explicit, reversible local wake-word opt-in. */
 @Composable
-fun VoiceModeScreen(onBack: () -> Unit) {
+fun VoiceModeScreen(
+    onBack: () -> Unit,
+    autoStart: Boolean = false,
+    autoStartAtMs: Long? = null,
+    onAutoStartConsumed: () -> Unit = {},
+    initialDraft: String? = null,
+) {
     val context = LocalContext.current
     val app = context.applicationContext as MikaApp
     val scope = rememberCoroutineScope()
@@ -84,9 +97,23 @@ fun VoiceModeScreen(onBack: () -> Unit) {
     }
     var permissionDenied by remember { mutableStateOf(false) }
     var job by remember { mutableStateOf<Job?>(null) }
+    // Auto-escuta do gesto: armada 1x, dispara quando a matriz mandar gravar.
+    var autoArmed by remember { mutableStateOf(false) }
+    var autoArmedAtMs by remember { mutableStateOf<Long?>(null) }
+    var autoPermissionAsked by remember { mutableStateOf(false) }
+    var autoReason by remember { mutableStateOf<String?>(null) }
+    var draft by remember(initialDraft) { mutableStateOf(initialDraft) }
+    val disarmAuto: (String?) -> Unit = { reason ->
+        if (autoArmed) { autoArmed = false; autoArmedAtMs = null; autoPermissionAsked = false }
+        if (reason != null) { autoReason = reason; status = reason }
+    }
+    var roleRefresh by remember { mutableStateOf(0) }
+    LifecycleResumeEffect(Unit) { roleRefresh++; onPauseOrDispose {} }
 
     DisposableEffect(Unit) {
         onDispose {
+            // Sair da tela desarma a auto-escuta e limpa o rascunho (privacidade).
+            autoArmed = false; autoArmedAtMs = null; draft = null
             recorder.stop()
             job?.cancel()
             liveJob?.cancel()
@@ -117,6 +144,7 @@ fun VoiceModeScreen(onBack: () -> Unit) {
     }
 
     val startLive: () -> Unit = {
+        disarmAuto(null)
         player.stop()
         live = true
         liveHeard = false
@@ -154,14 +182,16 @@ fun VoiceModeScreen(onBack: () -> Unit) {
         status = "Conversa ao vivo encerrada"
     }
 
-    val start: () -> Unit = {
+    val start: (Long?) -> Unit = { silenceStopMs ->
+        if (silenceStopMs == null) disarmAuto(null) // gravação manual cancela auto-escuta
         player.stop()
         playing = false
-        status = "Gravando — toque novamente para enviar (máx. 30 s)"
+        status = if (silenceStopMs != null) "Gravando — fale e pare; envio automático no silêncio"
+            else "Gravando — toque novamente para enviar (máx. 30 s)"
         recording = true
         job = scope.launch {
             try {
-                val wav = recorder.record(context)
+                val wav = recorder.record(context, silenceStopMs = silenceStopMs)
                 recording = false
                 sending = true
                 status = "Enviando pelo canal privado"
@@ -181,8 +211,28 @@ fun VoiceModeScreen(onBack: () -> Unit) {
 
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         permissionDenied = !granted
-        if (granted && channel.ready) start()
-        else status = if (granted) "Muse desconectado" else "Microfone sem permissão"
+        roleRefresh++ // cartão do microfone atualiza após conceder/negar
+        val busyNow = recording || sending || channel.turnId != null || live
+        if (autoArmed) {
+            // Reavalia a matriz inteira antes de gravar: validade, busy, wake e canal
+            // podem ter mudado enquanto o diálogo de permissão estava aberto.
+            val decision = AssistantBridge.autoStartArmed(
+                autoArmedAtMs, SystemClock.elapsedRealtime(), busyNow, wake.active, channel.ready, granted)
+            when (decision.action) {
+                AssistantBridge.AutoStartAction.RECORD -> {
+                    autoArmed = false; autoArmedAtMs = null; autoReason = null
+                    start(AssistantBridge.AUTO_SILENCE_STOP_MS)
+                }
+                AssistantBridge.AutoStartAction.WAIT_CHANNEL -> { autoReason = decision.reason; status = decision.reason }
+                AssistantBridge.AutoStartAction.REQUEST_PERMISSION ->
+                    disarmAuto("Microfone sem permissão — auto-escuta cancelada")
+                else -> disarmAuto(decision.reason) // EXPIRED/BUSY/NONE_WAKE_ACTIVE
+            }
+        } else if (granted && channel.ready && !busyNow && !wake.active) {
+            start(null) // pedido manual
+        } else {
+            status = if (!granted) "Microfone sem permissão" else "Muse desconectado"
+        }
     }
     val wakePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
@@ -191,18 +241,97 @@ fun VoiceModeScreen(onBack: () -> Unit) {
         } else VoiceWakeStatus.denied()
     }
     val livePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        permissionDenied = !granted
+        permissionDenied = !granted; roleRefresh++
         if (granted) startLive() else status = "Microfone sem permissão"
     }
     val busy = recording || sending || channel.turnId != null || live
     val wakeActive = wake.active
 
-    PageScaffold("Modo voz", onBack) {
+    // Consome o autoStart do gesto 1x e arma a auto-escuta.
+    LaunchedEffect(autoStart) {
+        if (autoStart) {
+            autoArmed = true
+            autoArmedAtMs = autoStartAtMs ?: SystemClock.elapsedRealtime()
+            autoPermissionAsked = false
+            onAutoStartConsumed()
+        }
+    }
+    // Validade de 90s do gesto: expira desarmando com motivo visível, mesmo sem mudança de estado.
+    LaunchedEffect(autoArmed, autoArmedAtMs) {
+        val armedAt = autoArmedAtMs
+        if (!autoArmed || armedAt == null) return@LaunchedEffect
+        val remaining = AssistantBridge.AUTO_ARM_TTL_MS - (SystemClock.elapsedRealtime() - armedAt)
+        if (remaining > 0) delay(remaining)
+        if (autoArmed && autoArmedAtMs == armedAt) disarmAuto(AssistantBridge.AUTO_ARM_EXPIRED_REASON)
+    }
+    // Matriz: reavalia a cada mudança de wake/canal/ocupação com a tela aberta.
+    LaunchedEffect(autoArmed, autoArmedAtMs, wakeActive, channel.ready, busy, roleRefresh) {
+        if (!autoArmed) return@LaunchedEffect
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val decision = AssistantBridge.autoStartArmed(
+            autoArmedAtMs, SystemClock.elapsedRealtime(), busy, wakeActive, channel.ready, granted)
+        autoReason = decision.reason
+        when (decision.action) {
+            AssistantBridge.AutoStartAction.NONE_WAKE_ACTIVE,
+            AssistantBridge.AutoStartAction.EXPIRED,
+            AssistantBridge.AutoStartAction.BUSY -> disarmAuto(decision.reason)
+            AssistantBridge.AutoStartAction.WAIT_CHANNEL -> status = decision.reason // segue armado
+            AssistantBridge.AutoStartAction.REQUEST_PERMISSION -> {
+                status = decision.reason
+                if (!autoPermissionAsked) {
+                    autoPermissionAsked = true
+                    permission.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+            AssistantBridge.AutoStartAction.RECORD -> {
+                autoArmed = false; autoArmedAtMs = null; autoReason = null
+                start(AssistantBridge.AUTO_SILENCE_STOP_MS)
+            }
+        }
+    }
+
+    PageScaffold("Modo voz", onBack = { disarmAuto(null); draft = null; onBack() }) {
         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            Text("Conexão privada com a VM")
-            Text(if (channel.ready) "Muse conectado — Tailscale" else "Muse desconectado — aguardando conexão da VM",
-                modifier = Modifier.testTag("voicePrivateConnection"))
-            Text("Toque para gravar. Nenhuma conexão pública é necessária.")
+            val phase = VoiceChannelPhase.of(channel)
+            Text("Canal de voz (separado do homelink)")
+            Text(phase.label, modifier = Modifier.testTag("voicePrivateConnection"))
+            Text(phase.detail, modifier = Modifier.testTag("voiceChannelDetail"))
+            if (!phase.canUseVoice) Text("Gravar e conversa ao vivo só habilitam quando o canal estiver pronto.")
+            if (autoReason != null) Text(autoReason!!, modifier = Modifier.testTag("voiceAutoStartReason"))
+            if (!draft.isNullOrBlank()) {
+                Text("Texto do acionamento (rascunho, não enviado): " + draft,
+                    modifier = Modifier.testTag("voiceAssistantDraft"))
+            }
+            // Cartão estado do papel de assistente padrão (refresh no resume).
+            val roleState = remember(roleRefresh) {
+                val held = runCatching {
+                    context.getSystemService(RoleManager::class.java)
+                        ?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+                }.getOrDefault(false)
+                val label = if (held) runCatching {
+                    val pm = context.packageManager
+                    pm.getApplicationLabel(pm.getApplicationInfo(context.packageName, 0)).toString()
+                }.getOrNull() ?: context.packageName else null
+                val mic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                    PackageManager.PERMISSION_GRANTED
+                Triple(held, label, mic)
+            }
+            Text("Assistente padrão: " + (roleState.second ?: "nenhum") +
+                if (roleState.first) " (este app)" else " (não é este app)",
+                modifier = Modifier.testTag("voiceAssistantRole"))
+            Text("Microfone: " + if (roleState.third) "permitido" else "sem permissão",
+                modifier = Modifier.testTag("voiceMicPermission"))
+            Text("Fase do canal: " + phase.label, modifier = Modifier.testTag("voiceChannelPhaseCard"))
+            OutlinedButton(
+                onClick = {
+                    runCatching {
+                        context.startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)
+                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }.onFailure { status = "Não foi possível abrir as configurações de apps padrão" }
+                },
+                modifier = Modifier.fillMaxWidth().testTag("voiceDefaultAppsSettings"),
+            ) { Text("Trocar assistente padrão nas Configurações") }
             OutlinedButton(
                 onClick = {
                     if (wakeActive) VoiceWakeService.stop(context)
@@ -228,10 +357,11 @@ fun VoiceModeScreen(onBack: () -> Unit) {
                     else if (channel.ready && !busy) {
                         val allowed = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
                             PackageManager.PERMISSION_GRANTED
+                        disarmAuto(null)
                         if (allowed) startLive() else livePermission.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 },
-                enabled = !wakeActive && (live || (channel.ready && !busy)),
+                enabled = !wakeActive && (live || (VoiceChannelPhase.of(channel).canUseVoice && !busy)),
                 modifier = Modifier.fillMaxWidth().height(76.dp).testTag("voiceLiveToggle"),
             ) { Text(if (live) "Encerrar conversa ao vivo" else "Conversa ao vivo (microfone aberto)") }
             if (live) {
@@ -248,10 +378,11 @@ fun VoiceModeScreen(onBack: () -> Unit) {
                     else if (!busy && channel.ready) {
                         val allowed = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
                             PackageManager.PERMISSION_GRANTED
-                        if (allowed) start() else permission.launch(Manifest.permission.RECORD_AUDIO)
+                        disarmAuto(null)
+                        if (allowed) start(null) else permission.launch(Manifest.permission.RECORD_AUDIO)
                     }
                 },
-                enabled = !wakeActive && !live && (recording || (channel.ready && !busy)),
+                enabled = !wakeActive && !live && (recording || (VoiceChannelPhase.of(channel).canUseVoice && !busy)),
                 modifier = Modifier.fillMaxWidth().height(76.dp).testTag("voiceRecordButton"),
             ) { Text(if (recording) "Parar e enviar" else "Gravar pedido") }
 

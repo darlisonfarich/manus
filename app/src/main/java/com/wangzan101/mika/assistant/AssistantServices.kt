@@ -7,27 +7,32 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.service.voice.VoiceInteractionService
 import android.service.voice.VoiceInteractionSession
 import android.service.voice.VoiceInteractionSessionService
 import android.speech.RecognitionService
 import android.speech.SpeechRecognizer
 import android.util.Log
-import com.wangzan101.mika.gadget.DelegationHub
+import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.ui.MainActivity
+import com.wangzan101.mika.voice.wake.VoiceWakeStatus
 
 /**
- * Serviço de assistente digital do Manus (build 81). Só ouvido/gatilho:
- * ao acionar, abre o Manus na tela de voz (VoiceMode), que já fala com o
- * Shaun/Muse pela nuvem; texto vindo no acionamento sobe pela delegação
- * existente ([DelegationHub], mesmo caminho da cápsula). Nenhum cérebro,
- * modelo ou escuta contínua aqui; serviço leve, nada pesado em onCreate.
+ * Serviço de assistente digital do Manus. Só ouvido/gatilho: ao acionar,
+ * abre o Manus na tela de voz (VoiceMode) já em auto-escuta, que fala com o
+ * Shaun/Muse pela nuvem. Texto vindo no acionamento vira rascunho visível
+ * na VoiceMode — nunca delegação silenciosa. Nenhum cérebro/modelo aqui.
  */
 class ManusVoiceInteractionService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
-        // Hotword desligado por padrão; sonda DSP só sob demanda (diagnóstico).
-        Log.i(TAG, "assistente pronto (hotword desligado)")
+        // Canal de voz (listener LAN/Tailscale + relay) sobe com o serviço,
+        // sem depender de tela aberta: McpService.sync() liga RemoteHost e
+        // VoiceRelayClient (reconexão com backoff) se os toggles estiverem on.
+        runCatching { (application as MikaApp).mcp.ensureRunning() }
+            .onFailure { Log.w(TAG, "ensureRunning do canal de voz falhou", it) }
+        Log.i(TAG, "assistente pronto (hotword DSP desligado)")
     }
 
     companion object { private const val TAG = "ManusAssistente" }
@@ -58,29 +63,26 @@ class ManusSession(context: Context) : VoiceInteractionSession(context) {
 
     private fun openManus(args: Bundle?) {
         // Uma abertura por sessão (onShow + onHandleAssist não duplicam) e
-        // trava estática contra acionamentos rápidos em sessões distintas.
-        if (opened || !staticGate.tryLaunch(System.currentTimeMillis())) { finish(); return }
-        opened = true
-        // Texto que porventura venha no acionamento sobe pro Shaun pela
-        // delegação existente; sem link, nada é fingido (só abre a tela).
-        // Na prática o sistema não popula EXTRA_TEXT aqui: o caminho real
-        // é a VoiceMode aberta abaixo.
-        val text = args?.getCharSequence(Intent.EXTRA_TEXT)?.toString()
-        when (val d = AssistantBridge.decide(text, DelegationHub.available())) {
-            is AssistantBridge.Decision.Forward -> {
-                val task = runCatching { DelegationHub.start(d.payload.text) }.getOrNull()
-                Log.i(TAG, "delegação pro Shaun: estado=${task?.state ?: "falhou ao iniciar"}")
-            }
-            is AssistantBridge.Decision.Blocked -> Log.i(TAG, "sem encaminhamento: ${d.reason}")
-        }
+        // trava estática monotônica contra acionamentos rápidos. A trava só
+        // é consumida após abertura com sucesso; falha dupla não consome.
+        val reservedAt = SystemClock.elapsedRealtime()
+        if (opened || !staticGate.tryReserve(reservedAt)) { finish(); return }
+        // Garante listener/relay do canal de voz acordados antes da tela.
+        runCatching { (context.applicationContext as MikaApp).mcp.ensureRunning() }
         val intent = Intent(context, MainActivity::class.java)
             .putExtra(AssistantBridge.EXTRA_OPEN_ASSISTANT, true)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        try {
-            startAssistantActivity(intent)
+        // EXTRA_TEXT não delega em silêncio: vai como rascunho visível.
+        AssistantBridge.draftText(args?.getCharSequence(Intent.EXTRA_TEXT)?.toString())
+            ?.let { intent.putExtra(AssistantBridge.EXTRA_ASSISTANT_TEXT, it) }
+        val launched = try {
+            startAssistantActivity(intent); true
         } catch (e: Exception) {
-            Log.w(TAG, "startAssistantActivity falhou", e)
+            Log.w(TAG, "startAssistantActivity falhou, tentando startActivity", e)
+            try { context.startActivity(intent); true }
+            catch (e2: Exception) { Log.w(TAG, "startActivity também falhou", e2); false }
         }
+        if (launched) opened = true else staticGate.release(reservedAt) // falha não consome
         finish()
     }
 
@@ -118,6 +120,7 @@ object DspProbeCollector {
                 recordAudioGranted = granted(Manifest.permission.RECORD_AUDIO),
                 captureAudioHotwordGranted = granted("android.permission.CAPTURE_AUDIO_HOTWORD"),
                 manageHotwordDetectionGranted = granted("android.permission.MANAGE_HOTWORD_DETECTION"),
+                wakeLocalActive = VoiceWakeStatus.state.value.active,
             ),
         )
         Log.i("ManusAssistente", "sonda DSP: " + lines.joinToString("; ") { "${it.first}=${it.second}" })

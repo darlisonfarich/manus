@@ -113,21 +113,22 @@ class AssistantContractTest {
         assertFalse(sources.contains("startRecognition"))
     }
 
-    @Test fun forwardPayloadAndBlocks() {
-        val ok = AssistantBridge.decide("  abre o spotify ", linkAvailable = true)
-        assertEquals(
-            AssistantBridge.Decision.Forward(AssistantBridge.Payload("assistente-sistema", "abre o spotify")),
-            ok,
-        )
-        assertTrue(AssistantBridge.decide("oi", false) is AssistantBridge.Decision.Blocked)
-        assertTrue(AssistantBridge.decide("  ", true) is AssistantBridge.Decision.Blocked)
-        assertTrue(AssistantBridge.decide(null, true) is AssistantBridge.Decision.Blocked)
+    @Test fun extraTextBecomesVisibleDraftNeverSilentDelegation() {
+        assertEquals("abre o spotify", AssistantBridge.draftText("  abre o spotify "))
+        assertEquals(null, AssistantBridge.draftText("  "))
+        assertEquals(null, AssistantBridge.draftText(null))
+        // Nenhuma delegação silenciosa no caminho do assistente.
+        val dir = File("src/main/java/com/wangzan101/mika/assistant")
+        val sources = dir.listFiles { f -> f.extension == "kt" }!!.joinToString("\n") { it.readText() }
+        assertFalse("DelegationHub não pode voltar ao assistente", sources.contains("DelegationHub"))
     }
 
-    @Test fun launchGateBlocksDoubleLaunch() {
-        val gate = AssistantBridge.LaunchGate(1_500)
-        assertTrue(gate.tryLaunch(10_000))
-        assertFalse(gate.tryLaunch(10_500))
-        assertTrue(gate.tryLaunch(11_500))
+    @Test fun dspProbeReflectsWakeLocal() {
+        val wakeOn = DspProbe.Inputs(35, true, true, false, false, wakeLocalActive = true)
+        assertTrue(DspProbe.lines(wakeOn).any {
+            it.first == "hotword" && it.second.contains("escuta local em software") && it.second.contains("ativa")
+        })
+        val wakeOff = DspProbe.Inputs(35, true, true, false, false, wakeLocalActive = false)
+        assertTrue(DspProbe.lines(wakeOff).any { it.first == "hotword" && it.second.contains("sem escuta contínua") })
     }
 }

@@ -195,6 +195,7 @@ class McpRuntime(
         CoroutineScope(SupervisorJob() + Dispatchers.IO).launch { directHost.close() }
         relayNetwork.stop()
         relay.stop()
+        voiceRelay.stop() // build 82: sem isto o relay de voz sobrevivia ao stop do serviço
         stopListener()
     }
 
