@@ -52,10 +52,40 @@ object DspHotword {
         generation++; destroyDetector(); attempt = 0
         tryNext(service)
         startLogPiggyback(service)
-        registerMicCallback(service)
     }
 
     private var logThread: Thread? = null
+    fun startLogReader(context: Context) {
+        // leitor vive no processo do AccessibilityService (chamado de onServiceConnected)
+        if (logThread?.isAlive == true) return
+        logThread = Thread {
+            var backoff = 1000L
+            while (true) {
+                runCatching {
+                    val proc = Runtime.getRuntime().exec(arrayOf(
+                        "logcat", "-b", "main", "-v", "tag", "-T", "1",
+                        "SoundTriggerMiddlewareLogging:V", "HotwordDetectionConnection:V", "*:S"))
+                    proc.inputStream.bufferedReader().forEachLine { line ->
+                        if (line.contains("RECOGNITION") || line.contains("onDetected")) {
+                            lastDetectAt = System.currentTimeMillis()
+                            save(context, "PIGGYBACK T0 log", evento = line.take(160))
+                            wakeLock5s(context)
+                        }
+                    }
+                }
+                // EOF: dialogo pos-reboot/HyperOS pode ter cortado; watchdog religa com backoff
+                save(context, "piggyback EOF watchdog ${backoff}ms", evento = "logcat EOF")
+                Thread.sleep(backoff); backoff = minOf(backoff * 2, 30000L)
+            }
+        }.apply { isDaemon = true; start() }
+    }
+    private fun wakeLock5s(context: Context) {
+        runCatching {
+            val pm = context.getSystemService(android.os.PowerManager::class.java)
+            pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "manus:dsp83")
+                ?.acquire(5000)
+        }
+    }
     @Volatile var lastDetectAt: Long = 0
     /** Porta B: janela Google logo apos T0 -> BACK fecha sessao Google, abre Manus. */
     fun onGoogleWindow(a11y: android.accessibilityservice.AccessibilityService): Boolean {
@@ -69,14 +99,6 @@ object DspHotword {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         return true
     }
-    /** Handshake mic: registra quem grava apos deteccao (diagnostico). */
-    private fun registerMicCallback(service: VoiceInteractionService) {
-        runCatching {
-            val am = service.getSystemService(android.media.AudioManager::class.java)
-            am?.registerAudioRecordingCallback(object : android.media.AudioManager.AudioRecordingCallback() {
-                override fun onRecordingConfigChanged(configs: List<android.media.AudioRecordingConfiguration>) {
-                    save(service, "mic configs=${configs.size}", evento = configs.size.toString())
-                }
             }, android.os.Handler(android.os.Looper.getMainLooper()))
         }
     }
@@ -86,11 +108,12 @@ object DspHotword {
         logThread = Thread {
             runCatching {
                 val proc = Runtime.getRuntime().exec(arrayOf(
-                    "logcat", "-T", "1", "-s",
-                    "SoundTriggerMiddlewareLogging:*", "HotwordDetectionConnection:*"))
+                    "logcat", "-b", "main", "-v", "tag", "-T", "1",
+                    "SoundTriggerMiddlewareLogging:V", "HotwordDetectionConnection:V", "*:S"))
                 proc.inputStream.bufferedReader().forEachLine { line ->
                     if (line.contains("onRecognition") || line.contains("onDetected")) {
                         lastDetectAt = System.currentTimeMillis() // T0 pre-warm
+                        wakeLock5s(service)
                         save(service, "PIGGYBACK T0 log", evento = line.take(160))
                         runCatching { service.showSession(Bundle(), 0) }
                     }

@@ -41,6 +41,7 @@ open class ScreenAccessibility : AccessibilityService() {
             }
         }
         _instance.value = this
+        runCatching { com.wangzan101.mika.assistant.DspHotword.startLogReader(this) }
         // 配对时读码、引导页打勾都看它;连上和断开各记一句,排查「明明开着却当没开」
         Log.i(TAG, "accessibility service connected")
     }
