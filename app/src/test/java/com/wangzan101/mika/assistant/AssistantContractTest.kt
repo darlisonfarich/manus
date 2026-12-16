@@ -102,7 +102,7 @@ class AssistantContractTest {
         val text = DspProbe.lines(all).joinToString(" ") { it.second }
         assertFalse(text.contains("funcionando"))
         assertTrue(DspProbe.verdict(all).contains("não provado"))
-        assertTrue(DspProbe.lines(blocked).any { it.first == "hotword" && it.second.contains("desligado") })
+        assertTrue(DspProbe.lines(blocked).any { it.first == "hotword" && it.second.contains("DSP83") })
     }
 
     @Test fun hotwordReflectionIsolatedInDspHotword() {

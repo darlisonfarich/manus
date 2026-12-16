@@ -5,7 +5,8 @@ import android.content.Intent
 import android.service.voice.VoiceInteractionService
 import android.util.Log
 import com.wangzan101.mika.ui.MainActivity
-import java.lang.reflect.Proxy
+import android.os.Bundle
+import android.service.voice.AlwaysOnHotwordDetector
 import java.util.Locale
 import java.util.concurrent.Executors
 
@@ -24,6 +25,9 @@ object DspHotword {
     val CANDIDATES = listOf("Ok Google", "Hey Google", "X Google")
     private var detector: Any? = null
     private var attempt = 0
+    private var generation = 0
+    private val executor = Executors.newSingleThreadExecutor()
+    private fun destroyDetector() { runCatching { detector?.javaClass?.getMethod("destroy")?.invoke(detector) }; detector = null }
 
     fun stateLines(context: Context): List<Pair<String, String>> {
         val p = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -45,7 +49,7 @@ object DspHotword {
     }
 
     fun start(service: VoiceInteractionService) {
-        attempt = 0
+        generation++; destroyDetector(); attempt = 0
         tryNext(service)
     }
 
@@ -56,51 +60,31 @@ object DspHotword {
         }
         val phrase = CANDIDATES[attempt++]
         try {
-            val callbackClass = Class.forName(
-                "android.service.voice.AlwaysOnHotwordDetector\$Callback",
-            )
-            val callback = Proxy.newProxyInstance(
-                callbackClass.classLoader, arrayOf(callbackClass),
-            ) { _, method, args ->
-                when (method.name) {
-                    "onAvailabilityChanged" -> {
-                        val status = (args?.get(0) as? Int) ?: -999
-                        save(service, "availability=$status", phrase, "onAvailabilityChanged")
-                        if (status == 2) { // STATE_KEYPHRASE_ENROLLED
-                            startRecognition(service, phrase)
-                        } else {
-                            runCatching {
-                                detector?.javaClass?.getMethod("destroy")?.invoke(detector)
-                            }
-                            detector = null
-                            tryNext(service)
-                        }
-                    }
-                    "onDetected" -> {
-                        val p = service.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                        p.edit().putInt("deteccoes", p.getInt("deteccoes", 0) + 1).apply()
-                        save(service, "DETECTADO", phrase, "onDetected")
-                        service.startActivity(
-                            Intent(service, MainActivity::class.java)
-                                .putExtra(AssistantBridge.EXTRA_OPEN_ASSISTANT, true)
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                        )
-                    }
-                    "onError" -> save(service, "onError", phrase, "onError")
-                    "onRecognitionPaused", "onRecognitionResumed" ->
-                        save(service, method.name, phrase, method.name)
+            val gen = generation
+            val callback = object : AlwaysOnHotwordDetector.Callback() {
+                override fun onAvailabilityChanged(status: Int) {
+                    if (gen != generation) return
+                    save(service, "availability=$status", phrase, "onAvailabilityChanged")
+                    if (status == 2) startRecognition(service, phrase)
+                    else if (status == -2) save(service, "STATE_HARDWARE_UNAVAILABLE", phrase, "parar")
+                    else { destroyDetector(); tryNext(service) }
                 }
-                null
+                override fun onDetected(payload: EventPayload?) {
+                    val p = service.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+                    p.edit().putInt("deteccoes", p.getInt("deteccoes", 0) + 1).apply()
+                    save(service, "DETECTADO", phrase, "onDetected")
+                    runCatching { service.showSession(Bundle(), 0) }
+                        .onFailure { save(service, "DETECTADO abertura falhou: ${it.message}", phrase, "showSession erro") }
+                }
+                override fun onError() { save(service, "onError", phrase, "onError") }
             }
             val factory = VoiceInteractionService::class.java.getMethod(
                 "createAlwaysOnHotwordDetector",
                 String::class.java, Locale::class.java,
-                java.util.concurrent.Executor::class.java, callbackClass,
+                java.util.concurrent.Executor::class.java,
+                AlwaysOnHotwordDetector.Callback::class.java,
             )
-            detector = factory.invoke(
-                service, phrase, Locale("pt", "BR"),
-                Executors.newSingleThreadExecutor(), callback,
-            )
+            detector = factory.invoke(service, phrase, Locale("pt", "BR"), executor, callback)
             save(service, "detector criado, aguardando availability", phrase, "factory ok")
         } catch (e: Exception) {
             val cause = e.cause ?: e

@@ -28,7 +28,7 @@ object DspProbe {
         "CAPTURE_AUDIO_HOTWORD" to simNao(i.captureAudioHotwordGranted),
         "MANAGE_HOTWORD_DETECTION" to simNao(i.manageHotwordDetectionGranted),
         "DSP via API oficial" to verdict(i),
-        "hotword" to "desligado (sem escuta contínua)",
+        "hotword" to "probe DSP83 (ver linhas DSP83)",
     )
 
     fun verdict(i: Inputs): String = when {
