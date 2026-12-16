@@ -106,6 +106,7 @@ object DiagnosticsCollector {
             },
             speech = speech(app),
             gadgetLink = gadgetLink(app),
+            assistant = runCatching { com.wangzan101.mika.assistant.DspProbeCollector.collect(app) }.getOrNull(),
         )
     }
 

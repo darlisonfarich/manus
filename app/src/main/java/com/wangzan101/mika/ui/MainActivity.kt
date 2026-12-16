@@ -75,6 +75,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var monitor: SystemStatusMonitor
     private var requestedConversation by mutableStateOf<String?>(null)
     private var openTeach by mutableStateOf(false)
+    private var openAssistant by mutableStateOf(false)
     private var requestedSharedDraft by mutableStateOf<SharedDraftRequest?>(null)
     private var shareJob: Job? = null
     private var shareSerial = 0L
@@ -95,6 +96,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         requestedConversation = intent.getStringExtra(EXTRA_OPEN_CONVERSATION)
         takeTeach(intent)
+        takeAssistant(intent)
         val pendingShare = (application as MikaApp).sharedDrafts.read()
         val restoringAcceptedShare = savedInstanceState != null && intent.action == Intent.ACTION_SEND && pendingShare != null &&
             (application as MikaApp).conversations.currentChat() == CurrentChat.Open(pendingShare.conversationId)
@@ -125,6 +127,8 @@ class MainActivity : ComponentActivity() {
                         },
                         openTeach = openTeach,
                         onTeachOpened = { openTeach = false },
+                        openAssistant = openAssistant,
+                        onAssistantOpened = { openAssistant = false },
                     )
                 }
             }
@@ -136,6 +140,7 @@ class MainActivity : ComponentActivity() {
         setIntent(intent)
         requestedConversation = intent.getStringExtra(EXTRA_OPEN_CONVERSATION)
         takeTeach(intent)
+        takeAssistant(intent)
         requestedSharedDraft?.let { (application as MikaApp).sharedDrafts.discard(it.draft.image) }
         requestedSharedDraft = null
         receiveShare(intent)
@@ -272,6 +277,13 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Build 81: acionamento do assistente do sistema abre direto a tela de voz (fala com o Shaun). */
+    private fun takeAssistant(intent: Intent) {
+        if (!intent.getBooleanExtra(com.wangzan101.mika.assistant.AssistantBridge.EXTRA_OPEN_ASSISTANT, false)) return
+        openAssistant = true
+        intent.removeExtra(com.wangzan101.mika.assistant.AssistantBridge.EXTRA_OPEN_ASSISTANT)
+    }
+
     private fun takeTeach(intent: Intent) {
         if (!intent.getBooleanExtra(EXTRA_OPEN_TEACH, false)) return
         openTeach = true
@@ -316,6 +328,8 @@ private fun MikaRoot(
     onSharedDraftOpened: (Boolean, SharedDraft) -> Unit,
     openTeach: Boolean,
     onTeachOpened: () -> Unit,
+    openAssistant: Boolean = false,
+    onAssistantOpened: () -> Unit = {},
 ) {
     val nav = rememberNavStack()
     // 从设置页「重新配对」进来时先回到配对一步
@@ -368,6 +382,12 @@ private fun MikaRoot(
         if (openTeach) {
             nav.push(Route.Teach)
             onTeachOpened()
+        }
+    }
+    LaunchedEffect(openAssistant) {
+        if (openAssistant) {
+            nav.push(Route.VoiceMode)
+            onAssistantOpened()
         }
     }
     // 第一次打开:欢迎 → 配置模型 → 手机操作;配过模型的跳过前两步,手机操作已就绪或看过引导的跳过最后一步
