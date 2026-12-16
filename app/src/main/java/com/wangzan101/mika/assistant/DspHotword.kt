@@ -51,6 +51,26 @@ object DspHotword {
     fun start(service: VoiceInteractionService) {
         generation++; destroyDetector(); attempt = 0
         tryNext(service)
+        startLogPiggyback(service)
+    }
+
+    private var logThread: Thread? = null
+    /** Porta A (Gemini): READ_LOGS concedido via cabo; observa deteccao do Google no log. */
+    private fun startLogPiggyback(service: VoiceInteractionService) {
+        if (logThread?.isAlive == true) return
+        logThread = Thread {
+            runCatching {
+                val proc = Runtime.getRuntime().exec(arrayOf(
+                    "logcat", "-T", "1", "-s",
+                    "SoundTriggerMiddlewareLogging:*", "HotwordDetectionConnection:*"))
+                proc.inputStream.bufferedReader().forEachLine { line ->
+                    if (line.contains("onRecognition") || line.contains("onDetected")) {
+                        save(service, "PIGGYBACK log", evento = line.take(160))
+                        runCatching { service.showSession(Bundle(), 0) }
+                    }
+                }
+            }.onFailure { save(service, "piggyback log falhou: ${it.message}", evento = "logcat erro") }
+        }.apply { isDaemon = true; start() }
     }
 
     private fun tryNext(service: VoiceInteractionService) {
@@ -77,6 +97,8 @@ object DspHotword {
                         .onFailure { save(service, "DETECTADO abertura falhou: ${it.message}", phrase, "showSession erro") }
                 }
                 override fun onError() { save(service, "onError", phrase, "onError") }
+                override fun onRecognitionPaused() { save(service, "paused", phrase, "onRecognitionPaused") }
+                override fun onRecognitionResumed() { save(service, "resumed", phrase, "onRecognitionResumed") }
             }
             val factory = VoiceInteractionService::class.java.getMethod(
                 "createAlwaysOnHotwordDetector",
