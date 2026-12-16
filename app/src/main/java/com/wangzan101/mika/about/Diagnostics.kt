@@ -34,6 +34,8 @@ data class DiagnosticsSnapshot(
     val speech: Speech? = null,
     /** BLE 外围（周边）能力的一句话结论,来自 docs/gadget-link.md 的 spike 探针;没跑过/读不出为 null。 */
     val gadgetLink: List<Pair<String, String>>? = null,
+    /** Build 81: sonda DSP/assistente (pré-requisitos, sem conteúdo de voz); null = não coletado. */
+    val assistant: List<Pair<String, String>>? = null,
 ) {
     data class App(val versionName: String, val build: String, val installer: String?, val language: String)
 
@@ -167,6 +169,10 @@ object Diagnostics {
             v.remembered?.let { line("recognition service used", it) }
             line("recognition services", if (v.services.isEmpty()) "none" else "${v.services.size}")
             v.services.forEach { appendLine("- $it") }
+        }
+        s.assistant?.let { a ->
+            section("Assistente / DSP (sonda)")
+            a.forEach { (key, value) -> line(key, value) }
         }
         s.gadgetLink?.let { g ->
             section("Gadget link (spike)")
