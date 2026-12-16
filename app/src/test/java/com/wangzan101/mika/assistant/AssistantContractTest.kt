@@ -104,6 +104,15 @@ class AssistantContractTest {
         assertTrue(DspProbe.lines(blocked).any { it.first == "hotword" && it.second.contains("desligado") })
     }
 
+    @Test fun noHotwordReflectionOrSystemApiUse() {
+        // Juiz build 81: sonda DSP nunca usa/reflete a API @SystemApi.
+        val dir = File("src/main/java/com/wangzan101/mika/assistant")
+        val sources = dir.listFiles { f -> f.extension == "kt" }!!.joinToString("\n") { it.readText() }
+        assertFalse(sources.contains("Class.forName"))
+        assertFalse(sources.contains("createAlwaysOnHotwordDetector"))
+        assertFalse(sources.contains("startRecognition"))
+    }
+
     @Test fun forwardPayloadAndBlocks() {
         val ok = AssistantBridge.decide("  abre o spotify ", linkAvailable = true)
         assertEquals(
