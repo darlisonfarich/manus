@@ -305,19 +305,17 @@ fun VoiceModeScreen(
             }
             // Cartão estado do papel de assistente padrão (refresh no resume).
             val roleState = remember(roleRefresh) {
-                val holder = runCatching {
+                val held = runCatching {
                     context.getSystemService(RoleManager::class.java)
-                        ?.getRoleHolders(RoleManager.ROLE_ASSISTANT)?.firstOrNull()
-                }.getOrNull()
-                val label = holder?.let { pkg ->
-                    runCatching {
-                        val pm = context.packageManager
-                        pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
-                    }.getOrNull() ?: pkg
-                }
+                        ?.isRoleHeld(RoleManager.ROLE_ASSISTANT) == true
+                }.getOrDefault(false)
+                val label = if (held) runCatching {
+                    val pm = context.packageManager
+                    pm.getApplicationLabel(pm.getApplicationInfo(context.packageName, 0)).toString()
+                }.getOrNull() ?: context.packageName else null
                 val mic = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
                     PackageManager.PERMISSION_GRANTED
-                Triple(holder == context.packageName, label, mic)
+                Triple(held, label, mic)
             }
             Text("Assistente padrão: " + (roleState.second ?: "nenhum") +
                 if (roleState.first) " (este app)" else " (não é este app)",
