@@ -24,7 +24,7 @@ try {
     val listener = object : org.gradle.internal.logging.events.OutputEventListener {
         override fun onOutput(event: org.gradle.internal.logging.events.OutputEvent) {
             val m = event.toString()
-            if (m.contains("e: ")) {
+            if (m.contains(".kt") && m.contains("e: ") && !m.contains("::error")) {
                 println("::error::KOTLIN " + m.replace("\n", " | ").take(1000))
             }
         }
