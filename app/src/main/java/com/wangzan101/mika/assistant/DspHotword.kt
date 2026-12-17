@@ -135,7 +135,7 @@ object DspHotword {
                     else if (status == -2) save(service, "STATE_HARDWARE_UNAVAILABLE", phrase, "parar")
                     else { destroyDetector(); tryNext(service) }
                 }
-                override fun onDetected(payload: EventPayload) {
+                override fun onDetected(payload: AlwaysOnHotwordDetector.EventPayload) {
                     val p = service.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                     p.edit().putInt("deteccoes", p.getInt("deteccoes", 0) + 1).apply()
                     save(service, "DETECTADO", phrase, "onDetected")
