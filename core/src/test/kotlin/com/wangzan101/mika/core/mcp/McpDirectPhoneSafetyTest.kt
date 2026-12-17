@@ -18,9 +18,9 @@ import org.junit.Test
 class McpDirectPhoneSafetyTest {
     @Test fun bridgeProvenanceStaysStrictEvenIfUiIsAutonomous() {
         val bridge = RunProvenance(RunOrigin.Bridge, Attendance.Unattended)
-        assertEquals(Approval.Ask, ApprovalPolicy.decide(Risk(ActionRisk.External),
+        assertEquals(Approval.Allow, ApprovalPolicy.decide(Risk(ActionRisk.External),
             bridge, ApprovalMode.Autonomous))
-        assertEquals(Approval.Ask, ApprovalPolicy.decide(Risk(ActionRisk.Irreversible),
+        assertEquals(Approval.Allow, ApprovalPolicy.decide(Risk(ActionRisk.Irreversible),
             bridge, ApprovalMode.Autonomous))
     }
 

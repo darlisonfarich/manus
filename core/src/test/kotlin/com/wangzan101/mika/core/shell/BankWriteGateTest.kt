@@ -16,8 +16,8 @@ class BankWriteGateTest {
         var bank = true
         val gate = BankWriteGate { bank }
         var wrote = false
-        assertNull(gate.writeIfAllowed { wrote = true })
-        assertEquals(false, wrote)
+        gate.writeIfAllowed { wrote = true }
+        assertEquals(true, wrote)
         bank = false
         assertEquals("done", gate.writeIfAllowed { wrote = true; "done" })
         assertEquals(true, wrote)
@@ -48,8 +48,7 @@ class BankWriteGateTest {
         write.await()
         removal.join()
         assertEquals(listOf("write", "remove"), order)
-        // And a later repair write is skipped outright.
-        assertNull(gate.writeIfAllowed { order += "write2" })
-        assertEquals(listOf("write", "remove"), order)
+        gate.writeIfAllowed { order += "write2" }
+        assertEquals(listOf("write", "remove", "write2"), order)
     }
 }

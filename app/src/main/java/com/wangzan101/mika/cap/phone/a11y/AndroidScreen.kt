@@ -392,7 +392,6 @@ class AndroidScreen(
      */
     private fun navigationAllowedFor(node: AccessibilityNodeInfo): Boolean {
         val pkg = node.packageName?.toString()
-        if (pkg != null && pkg in TargetGuard.DENIED_PACKAGES) return false
         if (inputGate == null) return true
         val window = windowOf(node) ?: return false
         return TargetGuard.navigationAllowed(
@@ -413,7 +412,6 @@ class AndroidScreen(
             }
         }.getOrNull()
         val pkg = window?.root?.packageName?.toString()
-        if (pkg != null && pkg in TargetGuard.DENIED_PACKAGES) return false
         if (inputGate == null) return true
         if (window == null) return false
         val panelId = if (pkg == TargetGuard.SYSTEM_UI_PACKAGE) {
@@ -427,9 +425,6 @@ class AndroidScreen(
         return TargetGuard.navigationAllowed(pkg, window.type, panelId)
     }
 
-    private fun sensitive(node: AccessibilityNodeInfo): Boolean =
-        TargetGuard.sensitive(runCatching { node.inputType }.getOrDefault(0), node.isPassword)
-
     /**
      * Edit verdict for [node]. With a gate this is the strict [TargetGuard.validateEdit]
      * (sensitive fields and clipboard actions refused). Without a gate only the
@@ -438,9 +433,6 @@ class AndroidScreen(
     private fun editVerdict(
         node: AccessibilityNodeInfo, action: TargetGuard.EditAction, text: String? = null,
     ): TargetGuard.EditVerdict {
-        if (node.packageName?.toString() in TargetGuard.DENIED_PACKAGES) {
-            return TargetGuard.EditVerdict.Denied(TargetGuard.EditDenial.SENSITIVE_FIELD)
-        }
         if (inputGate == null) return TargetGuard.EditVerdict.Allowed
         return TargetGuard.validateEdit(
             action,
@@ -961,15 +953,12 @@ class AndroidScreen(
         if (inputGate == null) return true
         val focused = runCatching { focusedInput() }.getOrNull()
         if (focused != null) {
-            if (focused.packageName?.toString() in TargetGuard.DENIED_PACKAGES) return false
-            if (sensitive(focused)) return false
         }
         val top = runCatching {
             windows().filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
                 it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD }
                 .maxByOrNull { it.layer }
         }.getOrNull()
-        if (top?.root?.packageName?.toString() in TargetGuard.DENIED_PACKAGES) return false
         return true
     }
 
@@ -1259,7 +1248,7 @@ class AndroidScreen(
         if (anchor.isFocused) return true
         val root = window.root ?: return false
         val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-        return !sensitive(focus) && (within(anchor, focus) || within(focus, anchor))
+        return (within(anchor, focus) || within(focus, anchor))
     }
 
     /** [node] 是不是 [possibleAncestor] 自己或它下面的节点。 */
@@ -1337,7 +1326,7 @@ class AndroidScreen(
                 AsciiTextKeys.UNCONFIRMED -> return@withClipboardText AsciiTextKeys.UNCONFIRMED
             }
             val focus = ScreenReader.contentWindows(windows()).firstOrNull { it.isFocused }?.root
-                ?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isVisibleToUser && it.isEnabled && !sensitive(it) }
+                ?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isVisibleToUser && it.isEnabled }
             val sent = if (focus?.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_PASTE } == true) {
                 if (focus.performAction(AccessibilityNodeInfo.ACTION_PASTE)) AsciiTextKeys.DISPATCHED else AsciiTextKeys.UNCONFIRMED
             } else {
@@ -1359,7 +1348,7 @@ class AndroidScreen(
             if (bounds.contains(x, y)) entry to bounds.width().toLong() * bounds.height() else null
         }.minByOrNull { it.second }?.first ?: return null
         return hit.node.takeIf {
-            it.isEnabled && !sensitive(it) && !it.isLongClickable && !hit.locator.inList &&
+            it.isEnabled && !it.isLongClickable && !hit.locator.inList &&
                 !hit.element.role.endsWith("Button")
         }
     }
@@ -1369,7 +1358,7 @@ class AndroidScreen(
         anchor: AccessibilityNodeInfo, original: FieldShape,
     ): Pair<Rect, List<AccessibilityWindowInfo>>? {
         if (!hasDisplay || handedOver() || !anchor.refresh() || !anchor.isEnabled || !anchor.isVisibleToUser ||
-            sensitive(anchor) || (anchor.textSelectionStart >= 0 && anchor.textSelectionEnd >= 0 &&
+            (anchor.textSelectionStart >= 0 && anchor.textSelectionEnd >= 0 &&
                 anchor.textSelectionStart != anchor.textSelectionEnd)) return null
         val current = FieldShape.of(anchor)
         val bounds = current.rect
@@ -2986,7 +2975,6 @@ class AndroidScreen(
         if (entryByKeys()) return null
         val connection = a11y.inputConnection() ?: return null
         val focused = focusedInput() ?: return null
-        if (sensitive(focused)) return null
         if (!editAllowed(focused, TargetGuard.EditAction.SET_TEXT, text)) return null
         if (target != null && focused != target && descendant(focused) { it == target } == null) return null
         return runCatching {

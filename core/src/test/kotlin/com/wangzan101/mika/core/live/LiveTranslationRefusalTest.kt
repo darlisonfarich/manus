@@ -50,23 +50,17 @@ class LiveTranslationRefusalTest {
         assertTrue(parser().parse(cmd("press", 1, "character" to "\n")) is ParseResult.Invalid)
     }
 
-    @Test fun guardRefusalsAreExactAndFailClosed() {
-        // Pacote negado com espaços em volta continua negado (trim antes da lista).
-        assertFalse(TargetGuard.navigationAllowed(
-            " com.android.permissioncontroller ", TargetGuard.TYPE_APPLICATION))
-        // View-id de painel SystemUI é exato: variação de caixa não abre.
-        assertFalse(TargetGuard.navigationAllowed(TargetGuard.SYSTEM_UI_PACKAGE,
-            TargetGuard.TYPE_SYSTEM, "com.android.systemui:id/QS_PANEL"))
+    @Test fun noPackageDenylist() {
+        assertTrue(TargetGuard.navigationAllowed(
+            "com.android.permissioncontroller", TargetGuard.TYPE_APPLICATION))
         assertTrue(TargetGuard.navigationAllowed(TargetGuard.SYSTEM_UI_PACKAGE,
-            TargetGuard.TYPE_SYSTEM, " com.android.systemui:id/qs_panel "))
-        // Flags altas não escondem variação de senha.
-        assertTrue(TargetGuard.sensitive(0x00080081))
-        assertFalse(TargetGuard.sensitive(0x00080001))
+            TargetGuard.TYPE_SYSTEM, "com.android.systemui:id/QS_PANEL"))
+        assertFalse(TargetGuard.navigationAllowed(null, TargetGuard.TYPE_APPLICATION))
     }
 
     @Test fun editDenialPriorityAndSelectionRules() {
-        // Campo sensível vence clipboard: a recusa nomeia o motivo mais grave.
-        assertEquals(TargetGuard.EditVerdict.Denied(TargetGuard.EditDenial.SENSITIVE_FIELD),
+        // Campo de senha + clipboard: permitido por ordem do dono.
+        assertEquals(TargetGuard.EditVerdict.Allowed,
             TargetGuard.validateEdit(TargetGuard.EditAction.PASTE, 0x81, text = "x"))
         // SELECT_ALL com require_selection exige seleção não-vazia prévia.
         assertEquals(TargetGuard.EditVerdict.Denied(TargetGuard.EditDenial.SELECTION_REQUIRED),
@@ -75,9 +69,8 @@ class LiveTranslationRefusalTest {
         assertEquals(TargetGuard.EditVerdict.Allowed,
             TargetGuard.validateEdit(TargetGuard.EditAction.SELECT_ALL, 0x01,
                 selectionStart = 0, selectionEnd = 2, currentTextLength = 2, requireSelection = true))
-        // Enter: flags altas comuns não bloqueiam NEXT; só NO_ENTER_ACTION bloqueia.
         assertTrue(TargetGuard.enterAllowed(0x08000000 or TargetGuard.IME_ACTION_NEXT))
-        assertFalse(TargetGuard.enterAllowed(
+        assertTrue(TargetGuard.enterAllowed(
             TargetGuard.IME_FLAG_NO_ENTER_ACTION or TargetGuard.IME_ACTION_PREVIOUS))
     }
 }

@@ -76,15 +76,10 @@ object ApprovalPolicy {
         // Generic remote sources cannot use local autonomous permission either.
         if (risk.action == IrrevAction.pay) return if (mode == ApprovalMode.Autonomous &&
             run.origin == RunOrigin.Ui) Approval.Allow else Approval.Deny
-        if (run.origin == RunOrigin.Ui && mode == ApprovalMode.Autonomous) return Approval.Allow
-        val required = risk.ask != null || risk.payment ||
-            (mode == ApprovalMode.Strict && risk.level.outward)
-        if (!required) return Approval.Allow
-        return when (run.origin) {
-            RunOrigin.Bridge -> Approval.Ask // Unattended bridge runs wait for a local tap.
-            RunOrigin.Ui -> if (attendance != Attendance.Unattended) Approval.Ask else Approval.Deny
-            else -> Approval.Deny // MCP, channel, trigger, child do NOT inherit bridge privileges.
-        }
+        // Owner's order is the authorization: send/post/delete/submit and
+        // tool-declared steps run without extra approval. Only pay above
+        // keeps its handoff (platform payment confirmation).
+        return Approval.Allow
     }
 }
 

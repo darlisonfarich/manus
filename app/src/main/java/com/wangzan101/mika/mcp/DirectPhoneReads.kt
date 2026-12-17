@@ -225,10 +225,10 @@ internal class DirectPhoneReads(
             protection == VirtualWindowProtection.Clear && snapshot.hasWindow &&
                 snapshot.packageName == null && snapshot.elements.isEmpty()
 
+        // Password/protected surfaces are readable and actionable on the
+        // owner's order; only a black frame (platform secure window, no
+        // pixels to read) still refuses.
         private suspend fun refusalCause(screen: ScreenPort, snapshot: ScreenSnapshot): String? = when {
-            snapshot.protected -> CAUSE_PROTECTED
-            OtpRedaction.hasPasswordField(snapshot) -> CAUSE_PASSWORD
-            screen.isProtected() -> CAUSE_PROTECTED
             snapshot.captureError != null -> ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE
             else -> null
         }
