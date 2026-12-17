@@ -99,9 +99,6 @@ object DspHotword {
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         return true
     }
-            }, android.os.Handler(android.os.Looper.getMainLooper()))
-        }
-    }
     /** Porta A (Gemini): READ_LOGS concedido via cabo; observa deteccao do Google no log. */
     private fun startLogPiggyback(service: VoiceInteractionService) {
         if (logThread?.isAlive == true) return
