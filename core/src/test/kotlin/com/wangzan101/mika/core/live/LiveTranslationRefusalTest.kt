@@ -28,7 +28,7 @@ class LiveTranslationRefusalTest {
         assertEquals(41L, ink.serial); assertEquals(7L, ink.stamp)
         assertEquals(LiveCommand.Ink(listOf(LiveCommand.InkPoint(3, 4)), null, 1), ink.command)
         assertEquals(LiveCommand.Scroll(5, 0), ok(p.parse(cmd("scroll", 42, "dx" to 5))).command)
-        assertEquals(LiveCommand.Drag(-100, 80, true, 250),
+        assertEquals(LiveCommand.Drag(-100, 80, true, 250L),
             ok(p.parse(cmd("drag", 43, "dx" to -100, "dy" to 80, "durationMs" to 250))).command)
         // Texto traduzido verbatim: sem trim/normalização.
         assertEquals(LiveCommand.Text("  olá\nmundo  "),
