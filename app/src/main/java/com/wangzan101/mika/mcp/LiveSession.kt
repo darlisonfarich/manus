@@ -242,8 +242,8 @@ class LiveSession(
         }
     }
 
-    private suspend fun translate(cmd: LiveCommand, frame: Frame?, p: ParseResult.Ok): JsonObject =
-        when (cmd) {
+    private suspend fun translate(cmd: LiveCommand, frame: Frame?, p: ParseResult.Ok): JsonObject {
+        return when (cmd) {
             is LiveCommand.Move -> {
                 val (x, y) = resolve(cmd.x, cmd.y, cmd.relative, frame)
                     ?: return error("live_invalid", "move_without_cursor_or_frame", p)
@@ -307,9 +307,10 @@ class LiveSession(
             }
             is LiveCommand.Label -> {
                 val f = frame
-                val v: OverlayValidation<*> = if (cmd.x != null && cmd.y != null && f != null)
+                val lx = cmd.x; val ly = cmd.y
+                val v: OverlayValidation<*> = if (lx != null && ly != null && f != null)
                     overlay.addText(
-                        OverlayPoint(cmd.x.toDouble(), cmd.y.toDouble()),
+                        OverlayPoint(lx.toDouble(), ly.toDouble()),
                         cmd.text, LABEL_SIZE, bounds(f),
                     )
                 else overlay.announce(cmd.text)
@@ -321,6 +322,7 @@ class LiveSession(
             }
             LiveCommand.Stop, LiveCommand.Hangup -> ok("noop", p) // tratados em execute()
         }
+    }
 
     /** Drag como gesto contínuo down→move→up; espera o fim (teto curto). */
     private suspend fun drag(cmd: LiveCommand.Drag, frame: Frame?, p: ParseResult.Ok): JsonObject {

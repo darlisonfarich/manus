@@ -2331,8 +2331,9 @@ class AndroidScreen(
                         // Own gestures run on the virtual display, so they should not echo
                         // here; if the agent display ever is the default one, taps inside
                         // the own-gesture window are treated as echo, not the user.
-                        if (inputGate != null && SystemClock.uptimeMillis() > ownGestureUntil) {
-                            inputGate.interruptInput()
+                        val gate = inputGate
+                        if (gate != null && SystemClock.uptimeMillis() > ownGestureUntil) {
+                            gate.interruptInput()
                         }
                         userTaps.addLast(MainScreenSpill.Tap(at, e.packageName?.toString()))
                         while (userTaps.size > MAX_USER_TAPS) userTaps.pollFirst()
