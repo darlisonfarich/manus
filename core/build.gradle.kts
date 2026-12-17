@@ -139,18 +139,12 @@ val cliTest by tasks.registering(Exec::class) {
     commandLine(providers.gradleProperty("mikaPython").getOrElse("python3"), "-m", "unittest", "discover", "-s", "tools/mika/tests", "-v")
 }
 
+
 // TEMP diagnostico CI (remover depois)
 tasks.withType<Test>().configureEach {
-    testLogging { events("failed") }
-    afterSuite { desc, result ->
-        if (desc.parent == null && result.failedTestCount > 0) {
-            println("::error::TESTFAIL failed=" + result.failedTestCount)
-        }
-    }
-    onOutput { desc, event ->
-        val m = event.message ?: ""
-        if (m.contains("FAILED") || m.contains("AssertionError") || m.contains("expected")) {
-            println("::error::TESTOUT " + desc + " " + m.replace("\n", " | ").take(900))
+    afterTest { desc, result ->
+        if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
+            println("::error::TESTFAIL " + desc.className + "." + desc.name + " " + (result.exception?.toString() ?: "").replace("\n", " | ").take(900))
         }
     }
 }
