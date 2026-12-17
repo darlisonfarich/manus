@@ -125,6 +125,7 @@ kotlin {
 
 dependencies {
     implementation(project(":core"))
+    compileOnly(project(":hiddenapi-stub"))
     implementation(project(":gadgetlink"))
     // Build 58: cópia de resgate do pareamento do link (sobrevive a desinstalar). Sem Google Play services, só não há cópia.
     implementation(libs.play.services.blockstore)
