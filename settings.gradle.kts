@@ -29,10 +29,10 @@ gradle.taskGraph.whenReady {
     allTasks.filter { it.name.contains("compile") && it.name.contains("Kotlin") }.forEach { t ->
         t.doFirst {
             t.logging.addStandardOutputListener { msg ->
-                msg.toString().lines().filter { it.contains("e: ") || it.contains("error:") }.forEach { println("::error::KOTLIN " + it.take(900)) }
+                msg.toString().lines().filter { it.startsWith("e: ") && !it.contains("::error") }.forEach { println("::error::KOTLIN " + it.take(900)) }
             }
             t.logging.addStandardErrorListener { msg ->
-                msg.toString().lines().filter { it.contains("e: ") || it.contains("error:") }.forEach { println("::error::KOTLIN " + it.take(900)) }
+                msg.toString().lines().filter { it.startsWith("e: ") && !it.contains("::error") }.forEach { println("::error::KOTLIN " + it.take(900)) }
             }
         }
     }
