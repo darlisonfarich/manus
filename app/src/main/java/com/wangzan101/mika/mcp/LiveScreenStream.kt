@@ -36,8 +36,8 @@ import org.json.JSONObject
  *
  * Sem MediaProjection aqui: [frameSource] entrega o Bitmap atual (ou null se
  * indisponível/redacted — null simplesmente pula o tick). O Bitmap retornado
- * continua do chamador: nunca é reciclado por esta classe; só o bitmap
- * redimensionado interno é reciclado.
+ * é transferida a esta classe: recicla a fonte após o encode (e o
+ * redimensionado interno). Quem entrega não pode reusar o Bitmap.
  *
  * Auth: espera `challenge` do receptor e responde `hello` com
  * proof = base64url(HMAC-SHA256(segredo, nonceBytes ‖ deviceUtf8 ‖ "1"Utf8)).
@@ -50,6 +50,8 @@ class LiveScreenStream(
     private val frameSource: () -> Bitmap?,
     private val client: OkHttpClient = defaultClient(),
     private val onState: (State) -> Unit = {},
+    initialFps: Int = 5,
+    initialQuality: Int = 70,
 ) {
     enum class State { IDLE, CONNECTING, AUTHENTICATING, STREAMING, RECONNECTING, STOPPED, FAILED }
 
@@ -62,8 +64,8 @@ class LiveScreenStream(
     private val secret = secret.copyOf()
 
     @Volatile private var state: State = State.IDLE
-    @Volatile private var fps = 5
-    @Volatile private var quality = 70
+    @Volatile private var fps = initialFps.coerceIn(1, 10)
+    @Volatile private var quality = initialQuality.coerceIn(1, 85)
     @Volatile private var maxInflight = 2
     @Volatile private var lastAckSeq = -1L
     @Volatile private var lastAckAtMs = 0L
@@ -197,13 +199,13 @@ class LiveScreenStream(
             .put("caps", JSONObject()
                 .put("max_w", 1920).put("max_h", 1920)
                 .put("codecs", org.json.JSONArray().put("jpeg"))
-                .put("fps_max", 15))
+                .put("fps_max", 10))
         ws.send(hello.toString())
     }
 
     private fun applyCfg(cfg: JSONObject?) {
         cfg ?: return
-        if (cfg.has("fps")) fps = cfg.optInt("fps", fps).coerceIn(1, 15)
+        if (cfg.has("fps")) fps = cfg.optInt("fps", fps).coerceIn(1, 10)
         if (cfg.has("q")) quality = cfg.optInt("q", quality).coerceIn(1, 85)
         if (cfg.has("max_inflight")) maxInflight = cfg.optInt("max_inflight", maxInflight).coerceIn(1, 8)
     }
@@ -242,7 +244,7 @@ class LiveScreenStream(
 
     private fun captureOnce() {
         val src = runCatching { frameSource() }.getOrNull() ?: return
-        if (src.isRecycled || src.width <= 0 || src.height <= 0) return
+        if (src.isRecycled || src.width <= 0 || src.height <= 0) { if (!src.isRecycled) src.recycle(); return }
         val tsCapture = System.currentTimeMillis()
         val tsMono = SystemClock.elapsedRealtime()
         val t0 = SystemClock.elapsedRealtime()
@@ -287,6 +289,7 @@ class LiveScreenStream(
             encodeMsLast.set(SystemClock.elapsedRealtime() - t0)
         } finally {
             if (scaled != null && scaled !== src) scaled.recycle()
+            if (!src.isRecycled) src.recycle() // posse transferida pelo frameSource
         }
     }
 

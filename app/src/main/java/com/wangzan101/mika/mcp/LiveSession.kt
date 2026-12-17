@@ -148,6 +148,12 @@ class LiveSession(
         return ok("begin")
     }
 
+    /** Stop do stream/sessão: barra input até novo begin, cancela gesto. Idempotente. */
+    fun stop() {
+        stopped = true
+        gate.cancel { cancelGesture() }
+    }
+
     /** Fecha gate+overlay e cancela gesto. Idempotente; `begin` reabre. */
     fun close() {
         cancelGesture()

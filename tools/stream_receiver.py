@@ -34,7 +34,8 @@ class Receiver:
     def __init__(s, max_w=1920, max_h=1920, save_path=None):
         s.max_w, s.max_h, s.save_path = max_w, max_h, save_path
         s.latest = None; s.ages = deque(maxlen=1000)
-        s.ok = s.invalid = s.consec_invalid = s.dropped_stale = 0
+        s.ok = s.invalid = s.consec_invalid = s.dropped_stale = s.bytes_ok = 0
+        s.recv_times = deque(maxlen=1000); s.auth_fail = 0
         s.last_seq = -1; s.lock = threading.Lock()
     def reset_session(s):
         with s.lock: s.last_seq = -1; s.consec_invalid = 0
@@ -61,7 +62,7 @@ class Receiver:
             return None
         with s.lock:
             if seq <= s.last_seq: s.dropped_stale += 1; return None  # fora de ordem/dup
-            s.last_seq = seq; s.ok += 1; s.consec_invalid = 0
+            s.last_seq = seq; s.ok += 1; s.bytes_ok += len(msg); s.recv_times.append(recv_ms); s.consec_invalid = 0
             if age >= 0: s.ages.append(age)  # relogio adiantado: nao polui metrica
             f = Frame(seq=seq, ts_capture=ts_cap, ts_mono=ts_mono, w=w, h=h, q=q,
                       flags=flags, type=typ, payload=payload, recv_ms=recv_ms, age_ms=age)
@@ -70,12 +71,20 @@ class Receiver:
             tmp = s.save_path + ".tmp"
             with open(tmp, "wb") as fh: fh.write(payload)
             os.replace(tmp, s.save_path)  # atomico p/ leitor concorrente
+            meta = dict(seq=f.seq, ts_capture=f.ts_capture, recv_ms=f.recv_ms, age_ms=f.age_ms,
+                        w=f.w, h=f.h, q=f.q, flags=f.flags, bytes=len(payload))
+            with open(s.save_path + ".json.tmp", "w") as fh: json.dump(meta, fh)
+            os.replace(s.save_path + ".json.tmp", s.save_path + ".json")
         return f
     def stats(s):
         with s.lock:
             a = list(s.ages)
+            now = now_ms(); recent = [t for t in s.recv_times if now - t <= 2000]
             return dict(frames_ok=s.ok, invalid=s.invalid, dropped_stale=s.dropped_stale,
+                        bytes_ok=s.bytes_ok, auth_fail=s.auth_fail,
                         latest_seq=s.latest.seq if s.latest else None,
+                        latest_age_now_ms=(now - s.latest.ts_capture) if s.latest else None,
+                        fps_2s=round(len(recent) / 2, 1),
                         age_ms_p50=pct(a, 50), age_ms_p95=pct(a, 95), samples=len(a))
 
 # ---- WebSocket stdlib ----
@@ -89,6 +98,10 @@ def _recv_exact(conn, n, pending=None):
         buf += chunk
     return buf
 
+def _xor_mask(data, mask):
+    if not data: return data
+    k = int.from_bytes((mask * (len(data)//4 + 1))[:len(data)], "big")
+    return (int.from_bytes(data, "big") ^ k).to_bytes(len(data), "big")
 def ws_send(conn, opcode, payload: bytes):
     n = len(payload); hdr = bytes([0x80 | opcode])
     hdr += bytes([n]) if n < 126 else (b"\x7e" + struct.pack(">H", n) if n < 65536 else b"\x7f" + struct.pack(">Q", n))
@@ -102,11 +115,11 @@ def ws_recv_msg(conn, pending=None):
         fin, op = b0 >> 7, b0 & 0x0F
         masked, ln = b1 >> 7, b1 & 0x7F
         if ln == 126: ln = struct.unpack(">H", _recv_exact(conn, 2, pending))[0]
-        elif ln == 127: ln = struct.unpack(">Q", _recv_exact(conn, 8))[0]
+        elif ln == 127: ln = struct.unpack(">Q", _recv_exact(conn, 8, pending))[0]
         if ln > MAX_PAYLOAD + 32 + 4096: raise ValueError("mensagem grande demais")
         mask = _recv_exact(conn, 4, pending) if masked else b""
         payload = _recv_exact(conn, ln, pending) if ln else b""
-        if masked: payload = bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+        if masked: payload = _xor_mask(payload, mask)
         if op == 0x9: ws_send(conn, 0xA, payload); continue
         if op == 0xA: continue
         if op == 0x8: return (0x8, payload)
@@ -131,10 +144,20 @@ def handshake(conn):
                   f"Connection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").encode())
     return leftover
 
+_auth_fails = deque(maxlen=64); _auth_lock = threading.Lock()
+def _auth_blocked():
+    now = time.time()
+    with _auth_lock:
+        while _auth_fails and now - _auth_fails[0] > 60: _auth_fails.popleft()
+        return len(_auth_fails) >= 5
 def serve_conn(conn, rx: Receiver, secret: bytes | None, cfg):
     try:
-        pending = handshake(conn); rx.reset_session()
-        nonce = base64.urlsafe_b64encode(secrets.token_bytes(32)).decode().rstrip("=")
+        pending = handshake(conn)
+        if secret is not None and _auth_blocked():
+            ws_send(conn, 0x8, struct.pack(">H", 4429)); conn.close(); return
+        rx.reset_session()
+        nonce_raw = secrets.token_bytes(32)  # 32B crus: HMAC sobre os bytes, nao sobre o b64 (doc §2)
+        nonce = base64.urlsafe_b64encode(nonce_raw).decode().rstrip("=")
         exp = now_ms() + 30_000
         ws_send(conn, 0x1, json.dumps({"t": "challenge", "nonce": nonce, "exp": exp}).encode())
         authed = secret is None
@@ -148,11 +171,13 @@ def serve_conn(conn, rx: Receiver, secret: bytes | None, cfg):
                 except Exception: continue
                 if m.get("t") == "hello":
                     if secret is not None:
-                        want = hmac.new(secret, f"{nonce}{m.get('device','')}1".encode(), hashlib.sha256).digest()
+                        want = hmac.new(secret, nonce_raw + str(m.get("device","")).encode() + b"1", hashlib.sha256).digest()
                         got = m.get("proof", "")
                         try: got_b = base64.urlsafe_b64decode(got + "=" * (-len(got) % 4))
                         except Exception: got_b = b""
                         if now_ms() > exp or not hmac.compare_digest(want, got_b):
+                            with _auth_lock: _auth_fails.append(time.time())
+                            with rx.lock: rx.auth_fail += 1
                             ws_send(conn, 0x8, struct.pack(">H", 4401)); return
                     authed = True
                     ws_send(conn, 0x1, json.dumps({"t": "welcome", "session": secrets.token_hex(8),
@@ -179,7 +204,12 @@ def serve(host, port, rx, secret=None, cfg=None):
     print(f"stream_receiver ws://{host}:{srv.getsockname()[1]} auth={'on' if secret else 'off(loopback)'}", flush=True)
     return srv, cfg
 
-def run_server(host, port, rx, secret=None):
+def run_server(host, port, rx, secret=None, stats_interval=5):
+    if stats_interval:
+        def _stats():
+            while True:
+                time.sleep(stats_interval); print(json.dumps({"stats": rx.stats()}), flush=True)
+        threading.Thread(target=_stats, daemon=True).start()
     srv, cfg = serve(host, port, rx, secret)
     try:
         while True:
@@ -211,8 +241,8 @@ def ws_client(port):
 
 def ws_client_send(c, opcode, payload):
     mask = secrets.token_bytes(4); n = len(payload)
-    hdr = bytes([0x80 | opcode]) + (bytes([0x80 | n]) if n < 126 else b"\xfe" + struct.pack(">H", n))
-    c.sendall(hdr + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(payload)))
+    hdr = bytes([0x80 | opcode]) + (bytes([0x80 | n]) if n < 126 else b"\xfe" + struct.pack(">H", n) if n < 65536 else b"\xff" + struct.pack(">Q", n))
+    c.sendall(hdr + mask + _xor_mask(payload, mask))
 
 def selftest():
     import tempfile
@@ -224,7 +254,7 @@ def selftest():
     threading.Thread(target=lambda: serve_conn(_nodelay(srv.accept()[0]), rx, secret, cfg), daemon=True).start()
     c, pend = ws_client(port)
     op, data = ws_recv_msg(c, pend); chal = json.loads(data); assert chal["t"] == "challenge"
-    proof = base64.urlsafe_b64encode(hmac.new(secret, f"{chal['nonce']}dev-test1".encode(), hashlib.sha256).digest()).decode().rstrip("=")
+    proof = base64.urlsafe_b64encode(hmac.new(secret, base64.urlsafe_b64decode(chal["nonce"]+"="*(-len(chal["nonce"])%4))+b"dev-test1", hashlib.sha256).digest()).decode().rstrip("=")
     ws_client_send(c, 0x1, json.dumps({"t": "hello", "v": 1, "device": "dev-test", "proof": proof}).encode())
     op, data = ws_recv_msg(c, pend); assert json.loads(data)["t"] == "welcome", data
     N = 200; t0 = time.perf_counter()
@@ -251,10 +281,31 @@ def selftest():
     while rx2.stats()["frames_ok"] < N and time.time() < deadline: time.sleep(0.002)
     send_ms = (time.perf_counter() - t0) * 1000
     st2 = rx2.stats(); assert st2["frames_ok"] == N, st2
-    c.close(); c2.close(); srv.close(); srv2.close()
+    assert json.load(open(save + ".json"))["seq"] == 52  # ultimo jpeg salvo (999=redacted nao salva)
+    # frame realista ~60KiB (540p q70, doc §4): segmentos COM mantem JPEG decodificavel
+    com = b"".join(b"\xff\xfe" + struct.pack(">H", 4002) + b"x" * 4000 for _ in range(15))
+    big = JPEG[:2] + com + JPEG[2:]
+    rx3 = Receiver(); srv3, cfg3 = serve("127.0.0.1", 0, rx3, secret)
+    threading.Thread(target=lambda: serve_conn(_nodelay(srv3.accept()[0]), rx3, secret, cfg3), daemon=True).start()
+    c3, pend3 = ws_client(srv3.getsockname()[1]); ws_recv_msg(c3, pend3)
+    ws_client_send(c3, 0x1, json.dumps({"t":"hello","v":1,"device":"d","proof":"AAAA"}).encode())
+    op, data = ws_recv_msg(c3, pend3)
+    assert op == 0x8 and struct.unpack(">H", data[:2])[0] == 4401, (op, data)  # auth errada
+    threading.Thread(target=lambda: serve_conn(_nodelay(srv3.accept()[0]), rx3, secret, cfg3), daemon=True).start()
+    c3, pend3 = ws_client(srv3.getsockname()[1]); op, data = ws_recv_msg(c3, pend3); chal = json.loads(data)
+    proof = base64.urlsafe_b64encode(hmac.new(secret, base64.urlsafe_b64decode(chal["nonce"]+"="*(-len(chal["nonce"])%4))+b"d1", hashlib.sha256).digest()).decode().rstrip("=")
+    ws_client_send(c3, 0x1, json.dumps({"t":"hello","v":1,"device":"d","proof":proof}).encode()); ws_recv_msg(c3, pend3)
+    t0 = time.perf_counter()
+    for seq in range(100): ws_client_send(c3, 0x2, make_frame(seq, big, w=960, h=540))
+    deadline = time.time() + 5
+    while rx3.stats()["frames_ok"] < 100 and time.time() < deadline: time.sleep(0.002)
+    big_ms = (time.perf_counter() - t0) * 1000; st3 = rx3.stats(); assert st3["frames_ok"] == 100, st3
+    c.close(); c2.close(); c3.close(); srv.close(); srv2.close(); srv3.close()
     print(json.dumps({"selftest": "PASS", "auth+invalid+dup+redacted+save": st,
                       "loopback": {**st2, "frames": N, "wall_ms": round(send_ms, 1),
-                                   "fps_wall": round(N / (send_ms / 1000))}}, indent=1))
+                                   "fps_wall": round(N / (send_ms / 1000))},
+                      "big60k": {**st3, "frame_bytes": len(big), "wall_ms": round(big_ms, 1),
+                                 "mbps_wall": round(len(big) * 100 * 8 / (big_ms / 1000) / 1e6, 1)}}, indent=1))
     return 0
 
 def main():
@@ -263,12 +314,17 @@ def main():
     ap.add_argument("--save"); ap.add_argument("--secret-file")
     ap.add_argument("--max-w", type=int, default=1920); ap.add_argument("--max-h", type=int, default=1920)
     ap.add_argument("--selftest", action="store_true")
+    ap.add_argument("--stats-interval", type=float, default=5, help="s entre linhas JSON de stats (0=off)")
     a = ap.parse_args()
     if a.selftest: return selftest()
-    secret = open(a.secret_file, "rb").read().strip() if a.secret_file else None
+    secret = None
+    if a.secret_file:
+        if os.stat(a.secret_file).st_mode & 0o077: sys.exit("recusado: --secret-file deve ser 0600 (doc §2)")
+        secret = open(a.secret_file, "rb").read().strip()
+        if len(secret) < 16: sys.exit("recusado: segredo <16 bytes (doc §2: >=128 bits)")
     if not secret and a.host not in ("127.0.0.1", "::1", "localhost"):
         sys.exit("recusado: sem --secret-file so loopback (doc §2)")
-    run_server(a.host, a.port, Receiver(a.max_w, a.max_h, a.save), secret)
+    run_server(a.host, a.port, Receiver(a.max_w, a.max_h, a.save), secret, a.stats_interval)
 
 if __name__ == "__main__":
     sys.exit(main())

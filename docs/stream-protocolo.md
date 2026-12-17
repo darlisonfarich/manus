@@ -35,7 +35,7 @@ necessidade real de ≥15 fps contínuos (ex.: modo ao vivo com voz). Não const
   memória do agente ou chat. Rotação: novo pareamento invalida o anterior.
 - **Auth (challenge-response, senha nunca trafega):**
   1. Receptor → `{"t":"challenge","nonce":"<32B base64url, aleatório, uso único>","exp":<unix_ms+30s>}`
-  2. Emissor → `{"t":"hello","v":1,"device":"<id estável, sem nome pessoal>","proof":"<base64url HMAC-SHA256(segredo, nonce‖device‖v)>","caps":{...}}`
+  2. Emissor → `{"t":"hello","v":1,"device":"<id estável, sem nome pessoal>","proof":"<base64url HMAC-SHA256(segredo, nonceBytesCrus32‖deviceUtf8‖\"1\"Utf8)>","caps":{...}}`
   3. Receptor confere em tempo constante, nonce não reusado e não expirado →
      `{"t":"welcome","session":"<id aleatório>","cfg":{...§4}}` ou fecha `4401`.
   - Alternativa aceitável: `Authorization: Bearer <token>` no upgrade WSS (TLS protege);
@@ -173,3 +173,14 @@ JPEG v1 continua como fallback e como fonte de frame p/ OCR (snapshot sob demand
 4. Pós-toque: `want_frame` → frame novo em ≤250 ms p95.
 5. Auth: senha errada/nonce reusado/expirado → `4401`; segredo ausente de logs e do tráfego (captura conferida).
 6. Parar no POCO encerra captura e socket em ≤1 s; indicador visível durante todo o stream.
+
+## 10. Ligação no Manus (implementado)
+
+- `phone.stream_start {url, secret_b64?, fps<=10, quality, lease_ms}` (writes=true) e
+  `phone.stream_stop` (writes=false) via Gadget Link (extraCommands, modelo NowPlaying).
+- Tap: superfície do agente (`AgentDisplay`, já ≤10fps), dedup por `lastFrameAt`,
+  frame >2s ou janela segura = null (pula tick); posse do Bitmap passa ao emissor (recycle pós-encode).
+- Watchdog: lease_ms (renovar chamando start de novo) + lease do link vivo; expirou = stop + LiveSession.stop.
+- URL configurável por chamada: `wss://` qualquer destino; `ws://` só loopback/LAN privada
+  até o rendezvous Oracle fornecer TLS (aí usar wss). Segredo HMAC >=16B fora de loopback, nunca logado.
+- Coordenadas stream<->device: `StreamCoords` no core (testado).

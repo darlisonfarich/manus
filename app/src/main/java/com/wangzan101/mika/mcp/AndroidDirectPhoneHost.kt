@@ -8,6 +8,7 @@ import com.darlisonfarich.gadgetlink.DelegationLog
 import com.darlisonfarich.gadgetlink.commands.CommandException
 import com.darlisonfarich.gadgetlink.commands.ErrorCode
 import com.darlisonfarich.gadgetlink.commands.NowPlaying
+import com.darlisonfarich.gadgetlink.commands.StreamControl
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.PhoneServices
 import com.wangzan101.mika.cap.phone.a11y.AndroidScreen
@@ -178,8 +179,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
 
         /** Sessão live (Joyride) desta tela, criada no primeiro callLive; morre com a sessão. */
         @Volatile var live: LiveSession? = null
+        @Volatile var stream: GadgetStreamController? = null
 
         fun close() {
+            try { stream?.stop(); stream = null } catch (_: Exception) {}
             try { live?.close(); live = null } catch (_: Exception) {}
             try { twin?.let { runCatching { it.close() } }; twin = null } catch (_: Exception) {}
             try { display.all().forEach { runCatching { it.release() } } } finally {
@@ -571,6 +574,26 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      */
     override suspend fun call(owner: String, name: String, args: JsonObject): JsonObject =
         call(owner, name, args, null)
+
+    /** phone.stream_start: tap na superfície do agente da sessão do lease; watchdog no controller. */
+    internal fun streamStartForGadget(link: GadgetPhoneLease, args: StreamControl.StartArgs): JsonObject {
+        if (!allowed(link)) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "link_not_authorized")
+        val s = gadgetSession(link) ?: throw CommandException(ErrorCode.UNAVAILABLE, gadgetSessionBlocker(link))
+        if (s.live?.ended == true) s.live = null
+        val live = s.live ?: LiveSession(s.screen, androidProvider = { s.androidScreen() }).also { s.live = it }
+        val ctl = s.stream ?: GadgetStreamController(
+            surface = { s.display.current }, live = { live }, leaseAlive = { allowed(link) },
+        ).also { s.stream = it }
+        return ctl.start(args)
+    }
+
+    /** phone.stream_stop (writes=false): parar nunca espera permissão de escrita. */
+    internal fun streamStopForGadget(link: GadgetPhoneLease): JsonObject {
+        val s = sessions[link.owner]?.takeIf { it.link === link }
+        return s?.stream?.stop() ?: JsonObject(mapOf(
+            "ok" to JsonPrimitive(true), "state" to JsonPrimitive("stopped"),
+            "sent" to JsonPrimitive(0), "dropped" to JsonPrimitive(0)))
+    }
 
     internal suspend fun callGadget(link: GadgetPhoneLease, name: String, args: JsonObject): JsonObject =
         call(link.owner, name, args, link)
