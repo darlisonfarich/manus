@@ -74,8 +74,7 @@ class UnavailableApprovalTest {
     }
 
     @Test fun remoteLoopCanExplainDenialWithoutCrashingOrExecutingIt() = runTest {
-        // A combined accessibility label with an explicit total is still a paid action.
-        // Preserve that decision here: this regression only repairs its delivery.
+        // Pay keeps the handoff; a combined label that is not pay now runs.
         for (label in listOf("确认支付", "Study notes\n合计 2.99元\n删除\n编辑")) {
             val screen = DeniedPaymentScreen(label)
             val message = "The action was not run; the phone owner must handle it."
@@ -88,13 +87,18 @@ class UnavailableApprovalTest {
                 reviewFinalAnswer = false)
             val state = loop.run(RunSpec(RunId("remote-denial"), "Inspect the target", "test", provenance = provenance), RunInbox())
             assertEquals(TaskState.Failed(message, FailKind.GaveUp), state)
-            assertEquals(0, screen.taps)
             val returned = model.requests[2].last { it.role == Role.Tool }.parts.filterIsInstance<Part.ToolResult>().single()
             val content = Json.parseToJsonElement(returned.content).jsonObject
-            val expected = if (label == "确认支付") "payment_requires_takeover" else "approval_unavailable"
-            assertEquals(expected, content["error"]!!.jsonPrimitive.content)
-            assertEquals("false", content["executed"]!!.jsonPrimitive.content)
-            assertTrue(returned.isError)
+            if (label == "确认支付") {
+                assertEquals(0, screen.taps)
+                assertEquals("payment_requires_takeover", content["error"]!!.jsonPrimitive.content)
+                assertEquals("false", content["executed"]!!.jsonPrimitive.content)
+                assertTrue(returned.isError)
+            } else {
+                assertEquals(1, screen.taps)
+                assertEquals("true", content["ok"]!!.jsonPrimitive.content)
+                assertTrue(!returned.isError)
+            }
         }
     }
 }

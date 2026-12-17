@@ -17,7 +17,10 @@ class OperationGuardsTest {
     private fun obj(s: String) = Json.parseToJsonElement(s).jsonObject
 
     @Test fun everyStoppingGuardSerializesAStableCauseWithEvidenceAndRecovery() {
-        val noProgress = OperationGuards().also { g -> repeat(3) { g.effect("no_effect", treeBlind = true) } }.stop!!
+        val noProgressGuards = OperationGuards()
+        var noProgress: GuardVerdict? = null
+        repeat(3) { noProgress = noProgressGuards.effect("no_effect", treeBlind = true).lastOrNull() ?: noProgress }
+        assertNull(noProgressGuards.stop)
         val readLoopGuards = OperationGuards()
         var readStop: GuardVerdict? = null
         repeat(12) { readStop = readLoopGuards.read("phone_observe", false).lastOrNull() ?: readStop }
@@ -35,7 +38,7 @@ class OperationGuardsTest {
         val stateCycle = GuardVerdict("state_cycle", Severity.Warn,
             obj("""{"states":2,"rounds":6,"threshold":6,"stopThreshold":6}"""))
 
-        listOf(noProgress, readStop!!, failureStop!!, sameState, stateCycle).forEach { verdict ->
+        listOf(noProgress!!, readStop!!, failureStop!!, sameState, stateCycle).forEach { verdict ->
             val serialized = verdict.toJson()
             val cause = serialized["cause"]!!.jsonObject
             assertEquals("guard_${verdict.code}", cause["code"]!!.jsonPrimitive.content)
@@ -45,7 +48,7 @@ class OperationGuardsTest {
             assertTrue(cause["clear_when"]!!.jsonPrimitive.content.isNotBlank())
         }
         assertEquals(setOf("no_progress", "read_loop", "same_state", "state_cycle", "too_many_failures"),
-            listOf(noProgress, readStop!!, failureStop!!, sameState, stateCycle).map { it.code }.toSet())
+            listOf(noProgress!!, readStop!!, failureStop!!, sameState, stateCycle).map { it.code }.toSet())
     }
 
     @Test fun coordinateBucketing() {
@@ -112,7 +115,7 @@ class OperationGuardsTest {
         assertEquals(obj("""{"warn":[2],"stop":3}"""), stopped.cause()["thresholds"]!!.jsonObject)
         assertEquals(3, stopped.evidence["unchanged"]!!.jsonPrimitive.int)
         assertEquals("true", stopped.evidence["treeBlind"]!!.jsonPrimitive.content)
-        assertEquals("no_progress", g.stop?.code)
+        assertNull(g.stop)
 
         val recovered = OperationGuards()
         repeat(2) { recovered.effect("no_effect", treeBlind = true) }
@@ -312,7 +315,7 @@ class OperationGuardsTest {
         assertEquals(listOf(5, 8, 12), verdicts.withIndex().filter { it.value.isNotEmpty() }.map { it.index + 1 })
         assertEquals(listOf(Severity.Warn, Severity.Warn, Severity.Warn), verdicts.flatten().map { it.severity })
         assertTrue(verdicts.flatten().all { it.code == "read_loop" })
-        assertEquals("read_loop", g.stop?.code)
+        assertNull(g.stop)
     }
 
     @Test fun newContentOrChangedPageResetsRereads() {

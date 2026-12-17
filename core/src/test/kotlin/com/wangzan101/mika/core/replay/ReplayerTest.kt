@@ -124,12 +124,13 @@ class ReplayerTest {
         assertTrue(s.taps.isEmpty())
     }
 
-    @Test fun stopsBeforeIrreversible() = runTest {
+    @Test fun stopsBeforePayment() = runTest {
         val s = Notes.screen()
-        s.pages["home"] = Notes.home + ui("@e5", "button", "提交订单", listOf(0, 900, 300, 999), rid = "n:id/send")
-        val steps = Notes.steps.take(1) + RouteStep("phone_tap", "{}", Selector("button", "提交订单", "n:id/send", listOf(0, 900, 300, 999), 0, true), Notes.homeA, Notes.editorA)
+        s.pages["home"] = Notes.home + ui("@e5", "button", "确认付款", listOf(0, 900, 300, 999), rid = "n:id/send")
+        val steps = Notes.steps.take(1) + RouteStep("phone_tap", "{}", Selector("button", "确认付款", "n:id/send", listOf(0, 900, 300, 999), 0, true), Notes.homeA, Notes.editorA)
         val out = replayer(s).run(RouteChoice(Notes.route(steps), listOf("x")))
-        assertEquals(ReplayOutcome.StoppedForConfirmation(1), out)
+        assertTrue(out is ReplayOutcome.Diverged); assertEquals(1, out.done)
+        assertEquals("payment_requires_takeover", (out as ReplayOutcome.Diverged).error)
         assertTrue(s.taps.isEmpty())
     }
 

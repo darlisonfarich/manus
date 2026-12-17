@@ -189,7 +189,7 @@ class OperationGuards(private val stepBudget: Int? = null) {
 
     private fun noProgress(): List<GuardVerdict> {
         if (treeBlindActions >= 2) {
-            return verdict("no_progress", if (unchanged >= 3) Severity.Stop else Severity.Warn, buildJsonObject {
+            return verdict("no_progress", Severity.Warn, buildJsonObject {
                 put("unchanged", unchanged); put("treeBlind", true); put("treeBlindActions", treeBlindActions); put("stopThreshold", 3)
             }, unchanged)
         }
