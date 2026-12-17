@@ -159,8 +159,8 @@ Bateria/thermal: `thermal≥2` ou bateria <20% sem carregador → teto 3 fps e a
 
 ## 8. v2 WebRTC/H.264 (só se §1 provar)
 
-Mesmo signaling/autenticação (challenge-response sobre WSS), mídia vira `MediaStreamTrack`
-H.264 (MediaCodec), `RTCDataChannel` carrega `cfg/ack/want_frame/stats` equivalentes e
+Mesmo signaling/autenticação (challenge-response sobre WSS), mídia vira MediaStreamTrack
+H.264 (MediaCodec), RTCDataChannel carrega `cfg/ack/want_frame/stats` equivalentes e
 metadados por frame via RTP header extension (seq/ts) ou datachannel sincronizado.
 Ganha: fps alto, GCC, FEC/NACK. Custa: ICE/TURN, DTLS, dependência nativa, debug difícil.
 JPEG v1 continua como fallback e como fonte de frame p/ OCR (snapshot sob demanda).
