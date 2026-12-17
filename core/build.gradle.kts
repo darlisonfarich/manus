@@ -140,11 +140,17 @@ val cliTest by tasks.registering(Exec::class) {
 }
 
 
+
 // TEMP diagnostico CI (remover depois)
 tasks.withType<Test>().configureEach {
-    afterTest { desc, result ->
-        if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
-            println("::error::TESTFAIL " + desc.className + "." + desc.name + " " + (result.exception?.toString() ?: "").replace("\n", " | ").take(900))
+    addTestListener(object : org.gradle.api.tasks.testing.TestListener {
+        override fun beforeSuite(suite: org.gradle.api.tasks.testing.TestDescriptor) {}
+        override fun afterSuite(suite: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {}
+        override fun beforeTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor) {}
+        override fun afterTest(testDescriptor: org.gradle.api.tasks.testing.TestDescriptor, result: org.gradle.api.tasks.testing.TestResult) {
+            if (result.resultType == org.gradle.api.tasks.testing.TestResult.ResultType.FAILURE) {
+                println("::error::TESTFAIL " + testDescriptor.className + "." + testDescriptor.name + " " + (result.exception?.toString() ?: "").replace("\n", " | ").take(900))
+            }
         }
-    }
+    })
 }
