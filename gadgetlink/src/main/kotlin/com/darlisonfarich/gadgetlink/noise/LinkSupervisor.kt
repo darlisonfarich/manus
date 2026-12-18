@@ -173,6 +173,7 @@ class LinkSupervisor(
     private var waitDueMs: Long? = null
     private var connectingSinceMs: Long? = null
     private var registeredFlag = false
+    private var generation = 0L
 
     /** Começa o laço. Os passos seguintes se agendam sozinhos. */
     fun start() {
@@ -224,7 +225,7 @@ class LinkSupervisor(
             val connectingSince = connectingSinceMs
             if (current != null && !registeredFlag && connectingSince != null && clock.nowMs() - connectingSince >= CONNECTING_TIMEOUT_MS) {
                 listener.log("watchdog: CONNECTING too long; forcing reconnect")
-                val h = current; current = null; connectingSinceMs = null
+                val h = current; current = null; connectingSinceMs = null; generation++
                 runCatching { h?.stop() }
                 later(backoff.nextDelay()); return@schedule
             }
@@ -247,7 +248,7 @@ class LinkSupervisor(
         try { stepInner() } catch (e: Exception) {
             if (stopped) { announceStopped(); return }
             listener.log("supervisor step failed: ${e.javaClass.simpleName}: ${e.message}; retrying")
-            current = null; connectingSinceMs = null; registeredFlag = false
+            val h=current; current = null; connectingSinceMs = null; registeredFlag = false; generation++; runCatching{h?.stop()}
             later(backoff.nextDelay())
         }
     }
@@ -305,13 +306,13 @@ class LinkSupervisor(
         }
 
         listener.onState(SupervisorState.CONNECTING, vm.vmName.ifEmpty { vm.vmId })
+        val gen = ++generation
         val handle = launcher.launch(vm, fresh, object : SessionLauncher.Events {
             override fun onRegistered() {
-                scheduler.schedule(0) { registered() }
+                scheduler.schedule(0) { if (gen == generation) registered() }
             }
-
             override fun onEnded(outcome: LinkOutcome, lastedMs: Long) {
-                scheduler.schedule(0) { ended(outcome, lastedMs) }
+                scheduler.schedule(0) { if (gen == generation) ended(outcome, lastedMs) }
             }
         })
         current = handle; connectingSinceMs = clock.nowMs(); registeredFlag = false
