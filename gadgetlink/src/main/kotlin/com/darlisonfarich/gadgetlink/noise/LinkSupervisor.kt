@@ -129,7 +129,6 @@ class LinkSupervisor(
 
         /** Uma espera atrasada além disto é rodada pelo vigia ([nudge]); atraso menor é só o agendador normal. */
         const val NUDGE_GRACE_MS = 5_000L
-        const val CONNECTING_TIMEOUT_MS = 60_000L
     }
 
     /** Espera crescente: 2 s, 4 s, ... até 60 s; o piso sobe depois de recusa de auth. */
@@ -171,8 +170,7 @@ class LinkSupervisor(
      */
     private var waitToken = 0L
     private var waitDueMs: Long? = null
-    private var connectingSinceMs: Long? = null
-    private var registeredFlag = false
+    private var stepPending = false
     private var generation = 0L
 
     /** Começa o laço. Os passos seguintes se agendam sozinhos. */
@@ -222,16 +220,11 @@ class LinkSupervisor(
     fun nudge(onLate: (lateMs: Long) -> Unit = {}) {
         scheduler.schedule(0) {
             if (stopped || !started) return@schedule
-            val connectingSince = connectingSinceMs
-            if (current != null && !registeredFlag && connectingSince != null && clock.nowMs() - connectingSince >= CONNECTING_TIMEOUT_MS) {
-                listener.log("watchdog: CONNECTING too long; forcing reconnect")
-                val h = current; current = null; connectingSinceMs = null; generation++
-                runCatching { h?.stop() }
-                later(backoff.nextDelay()); return@schedule
-            }
+            // Sessao viva ou conectando fica em paz: o relogio conta o sono profundo, entao tempo
+            // decorrido nao prova sessao travada. Quem revive e o supervisor zumbi (sem sessao).
             val due = waitDueMs
             if (due == null) {
-                if (current == null) { listener.log("watchdog: idle supervisor revived"); step() }
+                if (current == null && !stepPending) { listener.log("watchdog: idle supervisor revived"); step() }
                 return@schedule
             }
             val late = clock.nowMs() - due
@@ -245,10 +238,11 @@ class LinkSupervisor(
     }
 
     private fun step() {
+        stepPending = false
         try { stepInner() } catch (e: Exception) {
             if (stopped) { announceStopped(); return }
             listener.log("supervisor step failed: ${e.javaClass.simpleName}: ${e.message}; retrying")
-            val h=current; current = null; connectingSinceMs = null; registeredFlag = false; generation++; runCatching{h?.stop()}
+            val h=current; current = null; generation++; runCatching{h?.stop()}
             later(backoff.nextDelay())
         }
     }
@@ -291,7 +285,7 @@ class LinkSupervisor(
                 backoff.floorMs = AUTH_BACKOFF_MIN_MS
                 later(backoff.nextDelay())
             } else {
-                scheduler.schedule(0) { step() }
+                stepPending = true; scheduler.schedule(0) { step() }
             }
             tokenRejected = true
             return
@@ -315,15 +309,15 @@ class LinkSupervisor(
                 scheduler.schedule(0) { if (gen == generation) ended(outcome, lastedMs) }
             }
         })
-        current = handle; connectingSinceMs = clock.nowMs(); registeredFlag = false
+        current = handle
         // Um stop() que chegou entre o launch e esta linha não viu o handle: quem para a sessão é este teste.
         if (stopped) handle.stop()
     }
 
-    private fun registered() { registeredFlag = true; connectingSinceMs = null; if (!stopped) listener.onState(SupervisorState.REGISTERED) }
+    private fun registered() { if (!stopped) listener.onState(SupervisorState.REGISTERED) }
 
     private fun ended(outcome: LinkOutcome, lastedMs: Long) {
-        current = null; connectingSinceMs = null; registeredFlag = false
+        current = null
         listener.log("session ended: ${outcome.name.lowercase()} after ${lastedMs / 1000} s")
         if (outcome == LinkOutcome.STOPPED || stopped) {
             announceStopped()
@@ -332,7 +326,7 @@ class LinkSupervisor(
         if (outcome == LinkOutcome.UNPAIRED) {
             store.delete()
             listener.log("pairing removed; pair again to set up")
-            scheduler.schedule(0) { step() }
+            stepPending = true; scheduler.schedule(0) { step() }
             return
         }
         val healthy = lastedMs >= HEALTHY_SESSION_MS
