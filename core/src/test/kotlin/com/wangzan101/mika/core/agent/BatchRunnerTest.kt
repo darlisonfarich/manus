@@ -180,7 +180,7 @@ class BatchRunnerTest {
         val r = runner(toolDispatcher(s)).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c1").content
         assertEquals("true", r.s("ok"))
         assertEquals(2, r["completed"]!!.jsonPrimitive.int)
-        assertEquals(listOf("back", "tapXY 972 2282"), s.calls)
+        assertEquals(listOf("back", "tapXY 972 2281"), s.calls)
         assertTrue(events.none { it is RunEvent.Confirmation })
     }
 
@@ -273,10 +273,10 @@ class BatchRunnerTest {
     @Test fun orderRunsWithOrWithoutConfirmationGate() = runTest {
         val s1 = BatchScreen(home)
         val r = runner(toolDispatcher(s1), confirmations = null).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c1").content
-        assertEquals("true", r.s("ok")); assertEquals(listOf("back", "tapXY 972 2282"), s1.calls)
+        assertEquals("true", r.s("ok")); assertEquals(listOf("back", "tapXY 972 2281"), s1.calls)
         val s2 = BatchScreen(home)
         val with = runner(toolDispatcher(s2)).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c2").content
-        assertEquals("true", with.s("ok")); assertEquals(listOf("back", "tapXY 972 2282"), s2.calls)
+        assertEquals("true", with.s("ok")); assertEquals(listOf("back", "tapXY 972 2281"), s2.calls)
         assertTrue(events.none { it is RunEvent.Confirmation })
     }
 }

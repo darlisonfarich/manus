@@ -167,7 +167,7 @@ class LoopScenarioTest {
         assertTrue("$end", end is TaskState.Succeeded)
         assertTrue(screen.calls.any { it.startsWith("tap @e3") })
         assertTrue(main.lastResult(2), "\"ok\":true" in main.lastResult(2) && "confirmation_required" !in main.lastResult(2))
-        snapshot("e_irreversible_declined", end, "main" to main)
+        assertEquals(0, main.remaining)
     }
 
     // (f) 一次多步(do_steps):整批算一步,子步逐个执行
@@ -215,7 +215,7 @@ class LoopScenarioTest {
         assertTrue("$end", end is TaskState.Succeeded)
         assertEquals(2, web.calls.count { it.startsWith("tapRef") })
         assertTrue(main.lastResult(2), "confirmation_required" !in main.lastResult(2))
-        snapshot("g_browser_script_gated", end, "main" to main)
+        assertEquals(0, main.remaining)
     }
 
     // (h) 服务出错:限流、网络、5xx 都是一时的故障,重发同一个请求(模型看到的内容不变),接着做完

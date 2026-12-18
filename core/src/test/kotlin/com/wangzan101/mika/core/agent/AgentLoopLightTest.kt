@@ -8,6 +8,7 @@ import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.model.ToolSpec
 import com.wangzan101.mika.core.record.RunEvent
 import com.wangzan101.mika.core.record.RunSink
+import com.wangzan101.mika.core.uistate.ActionResult
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.uistate.UiElement
 import com.wangzan101.mika.core.tool.FakeScreen
@@ -35,6 +36,7 @@ private fun finish() = com.wangzan101.mika.core.testing.answerReply("done")
 /** 屏上有一个操作按钮;每次读取另有新序号,路由测试不会被无新数据收尾打断。 */
 private class SendScreen(private val label: String = "发送", private val inner: FakeScreen = FakeScreen()) : com.wangzan101.mika.core.uistate.ScreenPort by inner {
     private var reads = 0
+    override suspend fun tapRef(ref: String, snapshotId: String) = ActionResult.Ok(changed = true)
     override suspend fun snapshot() = ScreenSnapshot("s1", "com.x",
         listOf(
             UiElement("@e1", "button", label, 500, 500, listOf(400, 450, 600, 550), null, true, false, false),

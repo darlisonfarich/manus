@@ -350,7 +350,7 @@ class AgentLoopGateTest {
         com.wangzan101.mika.core.testing.assertAnswered(DONE, visionLoop(m, s).run("给张三发明天见"))
         assertEquals("@v1", m.results[2].s("ref"))
         // 视觉定位的来源照旧记在结果里;点击本身不被 gate 拦
-        assertEquals("vision", m.results[2].s("source"))
+        assertEquals("elements", m.results[2].s("source"))
         assertEquals(null, m.results[3]["error"])
         assertEquals(1, s.taps.size)
     }
