@@ -28,13 +28,13 @@ import kotlinx.coroutines.launch
  */
 class RestoreWishSync(
     private val hub: HelperHub,
-    private val linkWanted: () -> Boolean = { false },
     private val capsuleMode: Flow<CapsuleMode>,
     private val taskRunning: Flow<Boolean>,
     private val consent: Flow<RecoveryConsent>,
     private val accessibility: Flow<A11yObservation>,
     /** 用户点了「完全退出」:哪怕胶囊是「一直显示」、哪怕还有任务在跑,也不让助手把 Mika 拉起来。 */
     private val quit: Flow<Boolean>,
+    private val linkWanted: () -> Boolean = { false },
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sender = RestoreWishSender<IMikaShell> { shell, wish ->

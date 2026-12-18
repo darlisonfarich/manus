@@ -600,11 +600,11 @@ class LinkSupervisorTest {
     }
 
     @Test
-    fun theWatchdogLeavesALiveOrConnectingSessionAlone() {
+    fun theWatchdogLeavesARegisteredSessionWithoutPongCountAlone() {
+        // Build 85: CONNECTING travado morre (teste próprio); REGISTERED sem contagem de pong
+        // não é morto por idade — sem prova de silêncio, não mata sessão saudável.
         val r = rig()
         r.start()
-        r.world.sleep(10 * 60_000L) // connecting, nothing pending
-        r.supervisor.nudge(); r.world.runDue()
         r.last().events.onRegistered(); r.world.runDue()
         r.world.sleep(10 * 60_000L)
         r.supervisor.nudge(); r.world.runDue()
