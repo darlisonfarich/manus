@@ -129,6 +129,7 @@ class LinkSupervisor(
 
         /** Uma espera atrasada além disto é rodada pelo vigia ([nudge]); atraso menor é só o agendador normal. */
         const val NUDGE_GRACE_MS = 5_000L
+        const val CONNECTING_TIMEOUT_MS = 60_000L
     }
 
     /** Espera crescente: 2 s, 4 s, ... até 60 s; o piso sobe depois de recusa de auth. */
@@ -170,6 +171,8 @@ class LinkSupervisor(
      */
     private var waitToken = 0L
     private var waitDueMs: Long? = null
+    private var connectingSinceMs: Long? = null
+    private var registeredFlag = false
 
     /** Começa o laço. Os passos seguintes se agendam sozinhos. */
     fun start() {
@@ -217,8 +220,19 @@ class LinkSupervisor(
      */
     fun nudge(onLate: (lateMs: Long) -> Unit = {}) {
         scheduler.schedule(0) {
-            val due = waitDueMs ?: return@schedule
-            if (stopped) return@schedule
+            if (stopped || !started) return@schedule
+            val connectingSince = connectingSinceMs
+            if (current != null && !registeredFlag && connectingSince != null && clock.nowMs() - connectingSince >= CONNECTING_TIMEOUT_MS) {
+                listener.log("watchdog: CONNECTING too long; forcing reconnect")
+                val h = current; current = null; connectingSinceMs = null
+                runCatching { h?.stop() }
+                later(backoff.nextDelay()); return@schedule
+            }
+            val due = waitDueMs
+            if (due == null) {
+                if (current == null) { listener.log("watchdog: idle supervisor revived"); step() }
+                return@schedule
+            }
             val late = clock.nowMs() - due
             if (late < NUDGE_GRACE_MS) return@schedule
             waitToken++ // o temporizador parado vira nada quando enfim disparar
@@ -230,6 +244,15 @@ class LinkSupervisor(
     }
 
     private fun step() {
+        try { stepInner() } catch (e: Exception) {
+            if (stopped) { announceStopped(); return }
+            listener.log("supervisor step failed: ${e.javaClass.simpleName}: ${e.message}; retrying")
+            current = null; connectingSinceMs = null; registeredFlag = false
+            later(backoff.nextDelay())
+        }
+    }
+
+    private fun stepInner() {
         if (stopped) {
             announceStopped()
             return
@@ -291,17 +314,15 @@ class LinkSupervisor(
                 scheduler.schedule(0) { ended(outcome, lastedMs) }
             }
         })
-        current = handle
+        current = handle; connectingSinceMs = clock.nowMs(); registeredFlag = false
         // Um stop() que chegou entre o launch e esta linha não viu o handle: quem para a sessão é este teste.
         if (stopped) handle.stop()
     }
 
-    private fun registered() {
-        if (!stopped) listener.onState(SupervisorState.REGISTERED)
-    }
+    private fun registered() { registeredFlag = true; connectingSinceMs = null; if (!stopped) listener.onState(SupervisorState.REGISTERED) }
 
     private fun ended(outcome: LinkOutcome, lastedMs: Long) {
-        current = null
+        current = null; connectingSinceMs = null; registeredFlag = false
         listener.log("session ended: ${outcome.name.lowercase()} after ${lastedMs / 1000} s")
         if (outcome == LinkOutcome.STOPPED || stopped) {
             announceStopped()
