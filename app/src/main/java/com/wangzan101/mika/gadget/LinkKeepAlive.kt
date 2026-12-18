@@ -8,6 +8,11 @@ import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
+import android.content.ComponentName
 
 /**
  * O que o vigia do link faz quando o alarme dele toca (build 61). Puro, para as decisões rodarem na JVM.
@@ -68,7 +73,9 @@ internal class LinkCpuHold(context: Context, private val note: (String) -> Unit)
 
     @Synchronized fun release() {
         lock?.let { wake -> runCatching { if (wake.isHeld) wake.release() } }
-        LinkWatchdog.cancel(app)
+        // Build 85: soltar a trava NÃO cancela o vigia. Ele é independente do ciclo de vida do
+        // serviço/trava; só acaba em disconnect explícito ou link desligado/sem pareamento
+        // (decisão no disparo, LinkWatchdogPlan.onFire -> END).
         val started = since ?: return
         since = null
         val heldMs = SystemClock.elapsedRealtime() - started
@@ -76,7 +83,7 @@ internal class LinkCpuHold(context: Context, private val note: (String) -> Unit)
         GadgetBackgroundLog.record(app, "cpu_awake_off", "min=${heldMs / 60_000}")
     }
 
-    /** O serviço acabou: solta e não segura mais (um estado atrasado do link não pode religar a trava). */
+    /** O serviço acabou: solta a trava e não segura mais; o vigia continua armado (build 85). */
     @Synchronized fun close() {
         closed = true
         release()
@@ -128,4 +135,49 @@ class LinkWatchdogReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         GadgetConnectService.onWatchdog(context)
     }
+}
+
+/**
+ * Build 85, plano C: JobScheduler periódico (15 min, mínimo do Android) guardado pelo sistema.
+ * Sobrevive à morte do processo e a reboot mesmo se o alarme de 2 min e o sticky caírem juntos.
+ * Não substitui o vigia de 2 min (principal); só acorda, confere e religa se o link devia estar de pé.
+ * Force-stop continua limite duro: o sistema cancela jobs e nada aqui desfaz isso.
+ */
+internal object LinkRescueJob {
+    private const val JOB_ID = 0x6d78
+    const val PERIOD_MS = 15 * 60_000L
+
+    fun schedule(context: Context) {
+        runCatching {
+            val app = context.applicationContext
+            val scheduler = app.getSystemService(JobScheduler::class.java) ?: return
+            val info = JobInfo.Builder(JOB_ID, ComponentName(app, LinkRescueJobService::class.java))
+                .setPeriodic(PERIOD_MS)
+                .setPersisted(true)
+                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
+                .build()
+            scheduler.schedule(info)
+        }.onFailure { GadgetBackgroundLog.record(context, "rescue_job_schedule_failed", it.javaClass.simpleName) }
+    }
+
+    fun cancel(context: Context) {
+        runCatching { context.applicationContext.getSystemService(JobScheduler::class.java)?.cancel(JOB_ID) }
+    }
+}
+
+class LinkRescueJobService : JobService() {
+    override fun onStartJob(params: JobParameters?): Boolean {
+        val app = applicationContext
+        GadgetBackgroundLog.record(app, "rescue_job_fire")
+        // Mesma decisão do vigia: link desligado/sem pareamento encerra as camadas; senão religa
+        // (se já estiver de pé, resume é inofensivo) e rearma o vigia de 2 min.
+        when (LinkWatchdogPlan.onFire(false, GadgetLink.linkEnabled(app), GadgetLink.hasPairing(app))) {
+            LinkWatchdogPlan.Fire.END -> { LinkWatchdog.cancel(app); LinkRescueJob.cancel(app) }
+            else -> { LinkWatchdog.arm(app); GadgetLink.resumeLinkAfterBoot(app, "rescue_job") }
+        }
+        jobFinished(params, false)
+        return false
+    }
+
+    override fun onStopJob(params: JobParameters?): Boolean = false
 }

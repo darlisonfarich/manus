@@ -20,6 +20,13 @@ class HelperRestoreTest {
         assertTrue(accessibility.revive)
         assertTrue(accessibility.accessibility)
         assertEquals(RestoreWish.NONE, RestoreWish.of(capsuleAlways = false, taskRunning = false, accessibilityWanted = true, accessibilityOn = false))
+        // Build 85: link ligado e pareado, sozinho, já pede ressurreição (bit LINK=4).
+        val linkOnly = RestoreWish.of(capsuleAlways = false, taskRunning = false, accessibilityWanted = false, accessibilityOn = false, linkWanted = true)
+        assertTrue(linkOnly.revive)
+        assertTrue(linkOnly.link)
+        assertEquals(5, linkOnly.flags)
+        assertEquals(linkOnly, RestoreWish.fromFlags(linkOnly.flags))
+        assertEquals(RestoreWish.NONE, RestoreWish.of(capsuleAlways = false, taskRunning = false, accessibilityWanted = false, accessibilityOn = false, userExited = true, linkWanted = true))
     }
 
     @Test

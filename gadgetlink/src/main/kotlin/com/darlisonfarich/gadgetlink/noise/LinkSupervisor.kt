@@ -70,6 +70,10 @@ interface SessionLauncher {
     interface Handle {
         fun stop()
 
+        /** Build 85: pongs recebidos nesta conexão (null = launcher não expõe). O supervisor usa a
+         * variação da contagem para saber quando foi o último pong ([LinkSupervisor.lastPongAtMs]). */
+        fun pongCount(): Long? = null
+
         /**
          * Build 78 (delegação Mika -> Shaun): abre POST /chat/stream NA sessão registrada desta
          * conexão (openRequest), sem canal novo. null = sessão não ativa / rota não suportada.
@@ -129,6 +133,13 @@ class LinkSupervisor(
 
         /** Uma espera atrasada além disto é rodada pelo vigia ([nudge]); atraso menor é só o agendador normal. */
         const val NUDGE_GRACE_MS = 5_000L
+
+        /** Build 85: teto de sessão travada. CONNECTING sem registrar, ou REGISTERED sem pong novo,
+         * além disto = sessão zumbi: o vigia mata e reconecta. 90 s = 4-5 pings de 20 s perdidos. */
+        const val SESSION_DEADLINE_MS = 90_000L
+
+        /** Build 85: 401 no refresh só apaga o pareamento após este número de confirmações espaçadas. */
+        const val AUTH_CONFIRMATIONS = 3
     }
 
     /** Espera crescente: 2 s, 4 s, ... até 60 s; o piso sobe depois de recusa de auth. */
@@ -172,6 +183,17 @@ class LinkSupervisor(
     private var waitDueMs: Long? = null
     private var stepPending = false
     private var generation = 0L
+
+    // Build 85: relógio da sessão em curso, para o deadline do vigia. Só a thread do agendador mexe.
+    private var connectingSinceMs: Long? = null
+    private var registeredSinceMs: Long? = null
+    private var lastPongCount: Long? = null
+    private var authRejections = 0
+    private var tokenTimerToken = 0L
+
+    /** Quando o último pong desta sessão foi visto pelo vigia (null = nenhum ainda / sem contagem). */
+    @Volatile var lastPongAtMs: Long? = null
+        private set
 
     /** Começa o laço. Os passos seguintes se agendam sozinhos. */
     fun start() {
@@ -220,8 +242,17 @@ class LinkSupervisor(
     fun nudge(onLate: (lateMs: Long) -> Unit = {}) {
         scheduler.schedule(0) {
             if (stopped || !started) return@schedule
-            // Sessao viva ou conectando fica em paz: o relogio conta o sono profundo, entao tempo
-            // decorrido nao prova sessao travada. Quem revive e o supervisor zumbi (sem sessao).
+            // Build 85: sessão travada tem teto. O relógio conta o sono, mas o vigia só roda com a
+            // CPU acordada (alarme + wake lock) e o ping é de 20 s: 90 s sem registrar / sem pong
+            // novo, com o vigia passando a cada 2 min, é zumbi — mata e reconecta pelo backoff.
+            if (current != null && sessionStuck()) {
+                val h = current; current = null; generation++
+                connectingSinceMs = null; registeredSinceMs = null; lastPongCount = null; lastPongAtMs = null
+                listener.log("watchdog: stuck session killed; reconnecting")
+                runCatching { h?.stop() }
+                later(backoff.nextDelay())
+                return@schedule
+            }
             val due = waitDueMs
             if (due == null) {
                 if (current == null && !stepPending) { listener.log("watchdog: idle supervisor revived"); step() }
@@ -234,6 +265,37 @@ class LinkSupervisor(
             listener.log("watchdog: wait ${late / 1000} s late; running it now")
             runCatching { onLate(late) }
             step()
+        }
+    }
+
+    /** Build 85: true se a sessão em curso passou do teto (ver [SESSION_DEADLINE_MS]). Atualiza
+     * [lastPongAtMs] quando a contagem de pongs avança. Sem contagem de pong, REGISTERED não é
+     * morto por idade: só CONNECTING tem teto nesse caso. */
+    private fun sessionStuck(): Boolean {
+        val now = clock.nowMs()
+        connectingSinceMs?.let { return now - it >= SESSION_DEADLINE_MS }
+        val reg = registeredSinceMs ?: return false
+        val count = runCatching { current?.pongCount() }.getOrNull() ?: return false
+        if (lastPongCount == null || count > (lastPongCount ?: Long.MIN_VALUE)) {
+            if (lastPongCount != null) lastPongAtMs = now
+            lastPongCount = count
+            return false
+        }
+        val last = lastPongAtMs ?: reg
+        return now - last >= SESSION_DEADLINE_MS
+    }
+
+    /** Build 85: gira o token também com a sessão registrada, sem reusar step()/later(): timer
+     * próprio que só renova e se reagenda enquanto houver sessão registrada. */
+    private fun armTokenTimer() {
+        val token = ++tokenTimerToken
+        scheduler.schedule(TOKEN_RETRY_MS) {
+            if (token != tokenTimerToken || stopped || registeredSinceMs == null) return@schedule
+            runCatching {
+                val loaded = store.load()
+                if (loaded is PairingLoad.Paired) maybeRefresh(loaded.record, force = false)
+            }.onFailure { listener.log("token timer failed: ${it.javaClass.simpleName}") }
+            if (!stopped && registeredSinceMs != null) armTokenTimer()
         }
     }
 
@@ -310,14 +372,24 @@ class LinkSupervisor(
             }
         })
         current = handle
+        connectingSinceMs = clock.nowMs(); registeredSinceMs = null; lastPongCount = null; lastPongAtMs = null
         // Um stop() que chegou entre o launch e esta linha não viu o handle: quem para a sessão é este teste.
         if (stopped) handle.stop()
     }
 
-    private fun registered() { if (!stopped) listener.onState(SupervisorState.REGISTERED) }
+    private fun registered() {
+        if (stopped) return
+        connectingSinceMs = null; registeredSinceMs = clock.nowMs()
+        lastPongCount = runCatching { current?.pongCount() }.getOrNull(); lastPongAtMs = null
+        authRejections = 0
+        listener.onState(SupervisorState.REGISTERED)
+        armTokenTimer()
+    }
 
     private fun ended(outcome: LinkOutcome, lastedMs: Long) {
         current = null
+        connectingSinceMs = null; registeredSinceMs = null; lastPongCount = null; lastPongAtMs = null
+        tokenTimerToken++
         listener.log("session ended: ${outcome.name.lowercase()} after ${lastedMs / 1000} s")
         if (outcome == LinkOutcome.STOPPED || stopped) {
             announceStopped()
@@ -365,12 +437,20 @@ class LinkSupervisor(
                 accessTokenSavedAt = clock.wallSeconds(),
             )
             store.save(updated)
+            authRejections = 0
             listener.log("device token rotated")
             return updated
         }
         if (result.status == 401) {
-            store.delete()
-            listener.log("pairing revoked; pair again to set up")
+            // Build 85: um 401 isolado não apaga o pareamento (pode ser rotação concorrente/servidor).
+            // Só apaga após AUTH_CONFIRMATIONS confirmações espaçadas pelo retry; sucesso zera a conta.
+            authRejections++
+            if (authRejections >= AUTH_CONFIRMATIONS) {
+                store.delete()
+                listener.log("pairing revoked after $authRejections confirmations; pair again to set up")
+            } else {
+                listener.log("token refresh rejected ($authRejections/$AUTH_CONFIRMATIONS); keeping pairing, retrying")
+            }
             return null
         }
         // Falha passageira: segue com o token atual enquanto ele ainda funcionar.

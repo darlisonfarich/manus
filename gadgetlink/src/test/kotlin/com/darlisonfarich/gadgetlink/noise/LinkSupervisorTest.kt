@@ -87,7 +87,9 @@ private class FakeApi : MuseApiPort {
 private class FakeLauncher : SessionLauncher {
     class Launch(val vm: Vm, val pairing: PairingRecord, val events: SessionLauncher.Events) : SessionLauncher.Handle {
         var stopped = false
+        var pongs: Long? = null
         override fun stop() { stopped = true }
+        override fun pongCount(): Long? = pongs
     }
 
     val launches = ArrayList<Launch>()
@@ -400,16 +402,68 @@ class LinkSupervisorTest {
     }
 
     @Test
-    fun aRevokedPairingOnRefreshDeletesItAndWaitsFiveMinutes() {
+    fun aRevokedPairingOnRefreshDeletesItOnlyAfterThreeConfirmations() {
+        // Build 85: um 401 isolado não apaga o pareamento; só a 3ª confirmação espaçada apaga.
         val r = rig(record(savedAt = 1_000_000L - 4 * 3600))
         r.api.defaultRefresh = RefreshResult(null, 401)
         r.start()
-        assertEquals(1, r.store.deletes)
+        assertEquals(0, r.store.deletes)
         assertTrue(r.launcher.launches.isEmpty())
-        assertTrue(r.api.fetches.isEmpty())
         assertEquals(300_000L, r.world.delays.last())
         r.world.advance(300_000)
+        assertEquals(0, r.store.deletes)
+        r.world.advance(300_000)
+        assertEquals(1, r.store.deletes)
+        r.world.advance(300_000)
         assertEquals(SupervisorState.NOT_PAIRED, r.spy.last())
+    }
+
+    // ---- build 85: deadline de sessão travada -------------------------------------------------------
+    @Test
+    fun aConnectingSessionStuckPastNinetySecondsIsKilledByTheWatchdog() {
+        val r = rig()
+        r.start()
+        assertEquals(SupervisorState.CONNECTING, r.spy.last())
+        r.world.sleep(89_000)
+        r.supervisor.nudge(); r.world.runDue()
+        assertFalse(r.last().stopped)
+        r.world.sleep(2_000)
+        r.supervisor.nudge(); r.world.runDue()
+        assertTrue("sessão zumbi morta pelo vigia", r.last().stopped)
+        assertEquals(SupervisorState.WAITING_TO_RECONNECT, r.spy.last())
+        r.world.advance(2_000)
+        assertEquals(2, r.launcher.launches.size)
+    }
+
+    @Test
+    fun aRegisteredSessionWithoutNewPongsPastNinetySecondsIsKilled() {
+        val r = rig()
+        r.start()
+        r.last().pongs = 5
+        r.last().events.onRegistered(); r.world.runDue()
+        r.world.sleep(60_000)
+        r.last().pongs = 8
+        r.supervisor.nudge(); r.world.runDue()
+        assertFalse(r.last().stopped)
+        assertEquals(60_000L, r.supervisor.lastPongAtMs)
+        r.world.sleep(91_000)
+        r.supervisor.nudge(); r.world.runDue()
+        assertTrue(r.last().stopped)
+    }
+
+    @Test
+    fun aRegisteredSessionWithFreshPongsIsLeftAlone() {
+        val r = rig()
+        r.start()
+        r.last().pongs = 1
+        r.last().events.onRegistered(); r.world.runDue()
+        repeat(5) {
+            r.world.sleep(60_000)
+            r.last().pongs = (r.last().pongs ?: 0) + 3
+            r.supervisor.nudge(); r.world.runDue()
+            assertFalse(r.last().stopped)
+        }
+        assertEquals(SupervisorState.REGISTERED, r.spy.last())
     }
 
     // ---- 401 na lista de VMs -----------------------------------------------------------------------

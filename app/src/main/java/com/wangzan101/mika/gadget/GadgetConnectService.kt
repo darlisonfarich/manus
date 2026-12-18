@@ -142,7 +142,11 @@ class GadgetConnectService : Service() {
      * (`LinkSupervisor.nudge`). With nothing to keep alive (not paired, link stopped) the watchdog simply ends here.
      */
     private fun watchdogTick() {
-        if (destroyed || !LinkWake.needsCpu(lastState)) return
+        // Build 85: rearma antes de qualquer decisão — o vigia nunca depende do serviço estar bem.
+        LinkWatchdog.arm(applicationContext)
+        LinkRescueJob.schedule(applicationContext)
+        if (destroyed) { GadgetLink.resumeLinkAfterBoot(applicationContext, "watchdog"); return }
+        if (!LinkWake.needsCpu(lastState)) return
         cpuHold?.hold()
         supervisor?.nudge { late -> GadgetBackgroundLog.record(this, "watchdog_nudge", "late_s=${late / 1000}") }
     }
@@ -175,9 +179,14 @@ class GadgetConnectService : Service() {
             val reason = foreground.exceptionOrNull()?.javaClass?.simpleName
             GadgetLink.setLinkError("foreground refused: $reason")
             GadgetBackgroundLog.record(this, "foreground_refused", reason)
+            // Build 85: camadas ficam armadas — vigia/job tentam de novo; recusar FGS não é disconnect.
+            LinkWatchdog.arm(applicationContext)
+            LinkRescueJob.schedule(applicationContext)
             stopSelf()
             return START_NOT_STICKY
         }
+        LinkWatchdog.arm(applicationContext)
+        LinkRescueJob.schedule(applicationContext)
         if (!started) {
             started = true
             begin()
@@ -215,16 +224,15 @@ class GadgetConnectService : Service() {
     private fun scheduleRestartInsurance() {
         runCatching {
             val alarms = getSystemService(AlarmManager::class.java)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && !alarms.canScheduleExactAlarms()) {
-                GadgetBackgroundLog.record(this, "restart_insurance_skipped", "exact_alarm_not_allowed")
-                return
-            }
+            val exact = Build.VERSION.SDK_INT < Build.VERSION_CODES.S || alarms.canScheduleExactAlarms()
             val restart = PendingIntent.getForegroundService(
                 this, 0, Intent(this, GadgetConnectService::class.java).setAction(ACTION_RESTART),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
-            alarms.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + RESTART_INSURANCE_MS, restart)
-            GadgetBackgroundLog.record(this, "restart_insurance_set")
+            // Build 85: sem permissão de alarme exato, cai para o inexato em vez de desistir.
+            if (exact) alarms.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + RESTART_INSURANCE_MS, restart)
+            else alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + RESTART_INSURANCE_MS, restart)
+            GadgetBackgroundLog.record(this, "restart_insurance_set", if (exact) "exact" else "inexact")
         }.onFailure { GadgetBackgroundLog.record(this, "restart_insurance_failed", it.javaClass.simpleName) }
     }
 
@@ -316,6 +324,12 @@ class GadgetConnectService : Service() {
             listener = object : SupervisorListener {
                 override fun onState(state: SupervisorState, detail: String) {
                     lastState = state
+                    // Build 85: estado terminal (sem pareamento/inválido) encerra as camadas;
+                    // qualquer outro estado as mantém armadas.
+                    if (state == SupervisorState.NOT_PAIRED || state == SupervisorState.INVALID_PAIRING) {
+                        LinkWatchdog.cancel(applicationContext)
+                        LinkRescueJob.cancel(applicationContext)
+                    }
                     // First the CPU: a session that just dropped with the screen off must not lose the CPU before
                     // its reconnect is even scheduled.
                     if (!destroyed && LinkWake.needsCpu(state)) cpuHold?.hold() else cpuHold?.release()

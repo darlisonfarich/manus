@@ -211,6 +211,9 @@ object HelperProcess {
         private fun idleCheck() {
             if (upgrading) return
             if (orphanSince == 0L) checkInstall()
+            // Build 85: app ausente com desejo de ressurreição (inclui link ligado) — tenta
+            // restaurar também no idle, não só no aviso de morte. A política limita tentativas.
+            if (orphanSince == 0L && appToken == null && wish.revive) maybeRestore()
             worker.postDelayed(::idleCheck, HelperOrphanWait.IDLE_CHECK_MS)
         }
 

@@ -145,15 +145,26 @@ object GadgetLink {
     }
 
     /** Liga o celular ao Muse e o mantém registrado. Só depois de conferir as permissões (a UI faz isso no toque). */
+    /** Build 85: link ligado E pareado — o desejo que o helper e as camadas de ressurreição leem. */
+    internal fun linkWanted(context: Context): Boolean =
+        linkEnabled(context.applicationContext) && hasPairing(context.applicationContext)
+
     fun connect(context: Context) {
         val app = context.applicationContext
         setLinkEnabled(app, true)
+        // Build 85: arma as camadas ANTES de subir o serviço — se ele morrer no caminho, o
+        // vigia de 2 min e o job de 15 min já existem para trazer de volta.
+        LinkWatchdog.arm(app)
+        LinkRescueJob.schedule(app)
         app.startForegroundService(Intent(app, GadgetConnectService::class.java).setAction(GadgetConnectService.ACTION_START))
     }
 
     fun disconnect(context: Context) {
         val app = context.applicationContext
         setLinkEnabled(app, false)
+        // Disconnect explícito é o único fim das camadas (build 85).
+        LinkWatchdog.cancel(app)
+        LinkRescueJob.cancel(app)
         app.startService(Intent(app, GadgetConnectService::class.java).setAction(GadgetConnectService.ACTION_STOP))
     }
 
@@ -174,6 +185,8 @@ object GadgetLink {
             GadgetBackgroundLog.record(app, "${reason}_resume_skipped", if (hasPairing) "link_off" else "no_pairing")
             return
         }
+        LinkWatchdog.arm(app)
+        LinkRescueJob.schedule(app)
         log("LINK resume after $reason")
         GadgetBackgroundLog.record(app, "${reason}_resume")
         // A refusal of the foreground start (Android 14+ checks the service type's prerequisites) must leave a trace

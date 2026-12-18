@@ -389,8 +389,16 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         // back with it, once per process, under the same rule as after a boot (link left on, pairing saved). A link
         // already up just stays up.
         scope.launch {
-            com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility.instance.first { it != null }
-            runCatching { com.wangzan101.mika.gadget.GadgetLink.resumeLinkAfterBoot(this@MikaApp, "accessibility") }
+            // Build 85: âncora contínua — toda vez que a acessibilidade (re)liga, confere o link
+            // (dedup por transição null->instância; resume com link já de pé é inofensivo).
+            var wasOn = false
+            com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility.instance.collect { instance ->
+                val on = instance != null
+                if (on && !wasOn) {
+                    runCatching { com.wangzan101.mika.gadget.GadgetLink.resumeLinkAfterBoot(this@MikaApp, "accessibility") }
+                }
+                wasOn = on
+            }
         }
         // 上次进程在复制或绑定分享草稿途中退出时留下的临时文件;目录至多保留一份有效草稿。
         runCatching { sharedDrafts.cleanup() }
@@ -420,6 +428,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         com.wangzan101.mika.cap.phone.setup.RestoreWishSync(
             phone.hub, flags.capsuleModeChanges(), taskState.busy, phone.recoverySettings.consent,
             phone.recovery.accessibility, combine(flags.quitChanges(), flags.bankModeChanges()) { q, b -> q || b },
+            linkWanted = { com.wangzan101.mika.gadget.GadgetLink.linkWanted(this) },
         ).start()
         // 上次异常退出时留下的改动(App 被静音)在这里恢复
         scope.launch { taskRecovery.recover() }

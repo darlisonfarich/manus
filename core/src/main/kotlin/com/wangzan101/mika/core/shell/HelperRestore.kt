@@ -4,18 +4,20 @@ package com.wangzan101.mika.core.shell
  * Mika 交给内置助手的心愿:自己的进程被杀后要不要把它拉起来([revive]),拉起来之前要不要把 Mika 的无障碍服务写回系统列表([accessibility])。
  * 助手读不到 Mika 的设置,只认 Mika 最后一次经 Binder 交来的这一份(见 [RestoreWishSender])。
  */
-data class RestoreWish(val revive: Boolean, val accessibility: Boolean) {
+data class RestoreWish(val revive: Boolean, val accessibility: Boolean, val link: Boolean = false) {
     /** 经 AIDL 传的整数。 */
-    val flags: Int get() = (if (revive) REVIVE else 0) or (if (accessibility) ACCESSIBILITY else 0)
+    val flags: Int get() = (if (revive) REVIVE else 0) or (if (accessibility) ACCESSIBILITY else 0) or (if (link) LINK else 0)
 
     companion object {
         const val REVIVE = 1
         const val ACCESSIBILITY = 2
+        /** Build 85: link ligado e pareado — sozinho já justifica ressuscitar o app. */
+        const val LINK = 4
 
         /** 助手刚起来、Mika 还没交来心愿时:什么都不做。 */
         val NONE = RestoreWish(revive = false, accessibility = false)
 
-        fun fromFlags(flags: Int) = RestoreWish(flags and REVIVE != 0, flags and ACCESSIBILITY != 0)
+        fun fromFlags(flags: Int) = RestoreWish(flags and REVIVE != 0, flags and ACCESSIBILITY != 0, flags and LINK != 0)
 
         /**
          * 异常死亡时恢复用户还在用的能力:胶囊一直显示、任务在跑、或无障碍服务已打开。
@@ -30,10 +32,11 @@ data class RestoreWish(val revive: Boolean, val accessibility: Boolean) {
             accessibilityWanted: Boolean,
             accessibilityOn: Boolean,
             userExited: Boolean = false,
+            linkWanted: Boolean = false,
         ): RestoreWish {
             if (userExited) return NONE
-            val revive = capsuleAlways || taskRunning || accessibilityOn
-            return RestoreWish(revive, revive && accessibilityWanted && accessibilityOn)
+            val revive = capsuleAlways || taskRunning || accessibilityOn || linkWanted
+            return RestoreWish(revive, revive && accessibilityWanted && accessibilityOn, linkWanted)
         }
     }
 }

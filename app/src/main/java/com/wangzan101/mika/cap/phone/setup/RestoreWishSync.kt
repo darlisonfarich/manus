@@ -28,6 +28,7 @@ import kotlinx.coroutines.launch
  */
 class RestoreWishSync(
     private val hub: HelperHub,
+    private val linkWanted: () -> Boolean = { false },
     private val capsuleMode: Flow<CapsuleMode>,
     private val taskRunning: Flow<Boolean>,
     private val consent: Flow<RecoveryConsent>,
@@ -53,7 +54,7 @@ class RestoreWishSync(
             on
         }
         val wishes = combine(capsuleMode, taskRunning, consent, accessibilityOn, quit) { mode, busy, c, on, quit ->
-            RestoreWish.of(mode == CapsuleMode.Always && !quit, busy && !quit, c.wants(RecoveryCapability.Accessibility), on, quit)
+            RestoreWish.of(mode == CapsuleMode.Always && !quit, busy && !quit, c.wants(RecoveryCapability.Accessibility), on, quit, linkWanted = runCatching { linkWanted() }.getOrDefault(false))
         }.distinctUntilChanged()
         scope.launch { combine(hub.shell, wishes, ::Pair).collect { (shell, wish) -> sender.update(shell, wish) } }
     }
