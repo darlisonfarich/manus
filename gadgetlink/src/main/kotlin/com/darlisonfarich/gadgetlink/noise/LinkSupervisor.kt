@@ -296,6 +296,11 @@ class LinkSupervisor(
                 if (loaded is PairingLoad.Paired) maybeRefresh(loaded.record, force = false)
             }.onFailure { listener.log("token timer failed: ${it.javaClass.simpleName}") }
             // maybeRefresh anuncia REFRESHING_TOKEN; com a sessão de pé, o estado volta a REGISTERED.
+            // Se o refresh apagou o pareamento (3º 401), não mascara: anuncia NOT_PAIRED e para o timer.
+            if (store.load() is PairingLoad.NotPaired) {
+                listener.onState(SupervisorState.NOT_PAIRED)
+                return@schedule
+            }
             if (!stopped && registeredSinceMs != null) listener.onState(SupervisorState.REGISTERED)
             if (!stopped && registeredSinceMs != null) armTokenTimer()
         }

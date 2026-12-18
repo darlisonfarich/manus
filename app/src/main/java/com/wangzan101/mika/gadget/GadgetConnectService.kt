@@ -335,6 +335,7 @@ class GadgetConnectService : Service() {
                     if (state == SupervisorState.NOT_PAIRED || state == SupervisorState.INVALID_PAIRING) {
                         LinkWatchdog.cancel(applicationContext)
                         LinkRescueJob.cancel(applicationContext)
+                        GadgetLink.publishLinkWanted(applicationContext)
                     }
                     // First the CPU: a session that just dropped with the screen off must not lose the CPU before
                     // its reconnect is even scheduled.
