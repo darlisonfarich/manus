@@ -142,6 +142,12 @@ class GadgetConnectService : Service() {
      * (`LinkSupervisor.nudge`). With nothing to keep alive (not paired, link stopped) the watchdog simply ends here.
      */
     private fun watchdogTick() {
+        // Estado terminal encerra as camadas; rearmar aqui desfaria o cancelamento.
+        if (lastState == SupervisorState.NOT_PAIRED || lastState == SupervisorState.INVALID_PAIRING) {
+            LinkWatchdog.cancel(applicationContext)
+            LinkRescueJob.cancel(applicationContext)
+            return
+        }
         // Build 85: rearma antes de qualquer decisão — o vigia nunca depende do serviço estar bem.
         LinkWatchdog.arm(applicationContext)
         LinkRescueJob.schedule(applicationContext)

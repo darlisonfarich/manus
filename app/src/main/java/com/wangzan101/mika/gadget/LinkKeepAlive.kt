@@ -151,6 +151,7 @@ internal object LinkRescueJob {
         runCatching {
             val app = context.applicationContext
             val scheduler = app.getSystemService(JobScheduler::class.java) ?: return
+            if (scheduler.getPendingJob(JOB_ID) != null) return
             val info = JobInfo.Builder(JOB_ID, ComponentName(app, LinkRescueJobService::class.java))
                 .setPeriodic(PERIOD_MS)
                 .setPersisted(true)

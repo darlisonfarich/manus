@@ -149,9 +149,15 @@ object GadgetLink {
     internal fun linkWanted(context: Context): Boolean =
         linkEnabled(context.applicationContext) && hasPairing(context.applicationContext)
 
+    /** Build 85: mudanças do desejo do link, para o RestoreWish não ficar velho no helper. */
+    private val _linkWanted = MutableStateFlow<Boolean?>(null)
+    val linkWantedChanges: StateFlow<Boolean?> = _linkWanted
+    internal fun publishLinkWanted(context: Context) { _linkWanted.value = linkWanted(context) }
+
     fun connect(context: Context) {
         val app = context.applicationContext
         setLinkEnabled(app, true)
+        publishLinkWanted(app)
         // Build 85: arma as camadas ANTES de subir o serviço — se ele morrer no caminho, o
         // vigia de 2 min e o job de 15 min já existem para trazer de volta.
         LinkWatchdog.arm(app)
@@ -162,6 +168,7 @@ object GadgetLink {
     fun disconnect(context: Context) {
         val app = context.applicationContext
         setLinkEnabled(app, false)
+        publishLinkWanted(app)
         // Disconnect explícito é o único fim das camadas (build 85).
         LinkWatchdog.cancel(app)
         LinkRescueJob.cancel(app)

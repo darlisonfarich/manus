@@ -295,6 +295,8 @@ class LinkSupervisor(
                 val loaded = store.load()
                 if (loaded is PairingLoad.Paired) maybeRefresh(loaded.record, force = false)
             }.onFailure { listener.log("token timer failed: ${it.javaClass.simpleName}") }
+            // maybeRefresh anuncia REFRESHING_TOKEN; com a sessão de pé, o estado volta a REGISTERED.
+            if (!stopped && registeredSinceMs != null) listener.onState(SupervisorState.REGISTERED)
             if (!stopped && registeredSinceMs != null) armTokenTimer()
         }
     }

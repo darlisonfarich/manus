@@ -429,6 +429,7 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
             phone.hub, flags.capsuleModeChanges(), taskState.busy, phone.recoverySettings.consent,
             phone.recovery.accessibility, combine(flags.quitChanges(), flags.bankModeChanges()) { q, b -> q || b },
             linkWanted = { com.wangzan101.mika.gadget.GadgetLink.linkWanted(this) },
+            linkChanges = com.wangzan101.mika.gadget.GadgetLink.linkWantedChanges,
         ).start()
         // 上次异常退出时留下的改动(App 被静音)在这里恢复
         scope.launch { taskRecovery.recover() }
