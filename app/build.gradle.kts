@@ -18,9 +18,9 @@ android {
         applicationId = "com.darlisonfarich.musemanus"
         minSdk = 30
         targetSdk = 35
-        // versionName acompanha o número da build (85 = 0.1.85); não deixar defasar.
-        versionCode = providers.gradleProperty("museManusVersionCode").orNull?.toInt() ?: 85
-        versionName = "0.1.85"
+        // versionName acompanha o número da build (86 = 0.1.86); não deixar defasar.
+        versionCode = providers.gradleProperty("museManusVersionCode").orNull?.toInt() ?: 86
+        versionName = "0.1.86"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
         // 关于页版本号后的 Beta 标记;出正式版时改成 false

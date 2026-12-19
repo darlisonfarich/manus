@@ -600,17 +600,47 @@ class LinkSupervisorTest {
     }
 
     @Test
-    fun theWatchdogLeavesARegisteredSessionWithoutPongCountAlone() {
-        // Build 85: CONNECTING travado morre (teste próprio); REGISTERED sem contagem de pong
-        // não é morto por idade — sem prova de silêncio, não mata sessão saudável.
+    fun aRegisteredSessionThatNeverPingsDiesByAge() {
+        // Build 86 (6): REGISTERED com pongCount=null não é imortal: morre após ~10 min.
         val r = rig()
         r.start()
         r.last().events.onRegistered(); r.world.runDue()
-        r.world.sleep(10 * 60_000L)
+        r.world.sleep(9 * 60_000L)
         r.supervisor.nudge(); r.world.runDue()
-        assertEquals(1, r.launcher.launches.size)
         assertFalse(r.last().stopped)
-        assertEquals(SupervisorState.REGISTERED, r.spy.last())
+        r.world.sleep(2 * 60_000L)
+        r.supervisor.nudge(); r.world.runDue()
+        assertTrue("REGISTERED sem pong morto por idade", r.last().stopped)
+    }
+
+    @Test
+    fun anExpiredTokenRefreshesAfterProcessDeath() {
+        // Build 86 (4): processo novo, token velho (idade pela parede) -> gira antes de conectar.
+        val r = rig(record(savedAt = 1_000_000L - 4 * 3600))
+        r.start()
+        assertEquals(1, r.api.refreshes.size)
+        assertEquals("new-access", r.last().pairing.accessToken)
+    }
+
+    @Test
+    fun auth401IsSpacedEvenUnderNudge() {
+        // Build 86 (5): 401 contado uma vez; nudge/force dentro do espaçamento não chama a API.
+        val backing = object : AuthRejectionStore {
+            var v: Pair<Int, Long> = 0 to 0L
+            override fun load() = v
+            override fun save(count: Int, lastWallMs: Long) { v = count to lastWallMs }
+            override fun clear() { v = 0 to 0L }
+        }
+        val world = FakeWorld(); val store = FakeStore(PairingLoad.Paired(record(savedAt = 1_000_000L - 4 * 3600)))
+        val api = FakeApi(); api.defaultRefresh = RefreshResult(null, 401); api.defaultFetch = VmList(listOf(vmA), 200)
+        val launcher = FakeLauncher(); val spy = Spy()
+        val sup = LinkSupervisor("dev", null, null, store, api, launcher, world.scheduler, world.clock, spy, backing)
+        sup.start(); world.runDue()
+        assertEquals(1, api.refreshes.size)
+        assertEquals(1, backing.v.first)
+        repeat(5) { sup.nudge(); world.runDue(); world.sleep(60_000) }
+        assertEquals("nudge não fura o espaçamento do 401", 1, api.refreshes.size)
+        assertEquals(0, store.deletes)
     }
 
     @Test

@@ -78,17 +78,27 @@ class GadgetConnectService : Service() {
         @Volatile private var live: GadgetConnectService? = null
 
         /** O alarme do vigia do link (build 61, ver [LinkWatchdogPlan]). */
+        /** Build 86: vivo de verdade = instância presente, não destruída e já iniciada. */
+        internal fun isLive(): Boolean = live?.let { !it.destroyed && it.started } ?: false
+
         internal fun onWatchdog(context: Context) {
             val app = context.applicationContext
             val service = live
-            when (LinkWatchdogPlan.onFire(service != null, GadgetLink.linkEnabled(app), GadgetLink.hasPairing(app))) {
+            GadgetBackgroundLog.record(app, "watchdog_fire", "live=${isLive()} state=${service?.lastState}")
+            GadgetBackgroundLog.heartbeat(app, "watchdog state=${service?.lastState}")
+            when (LinkWatchdogPlan.onFire(isLive(), GadgetLink.linkEnabled(app), GadgetLink.pairingPresence(app))) {
                 LinkWatchdogPlan.Fire.NUDGE -> service?.watchdogTick()
-                // O processo morreu sem o serviço parar: o link volta sozinho; o vigia segue até o serviço assumir.
+                // Sem serviço vivo (morto ou zumbi started/destroyed): religa; resume mata o zumbi
+                // porque onStartCommand com started=true mas supervisor morto reinicia (ver abaixo).
                 LinkWatchdogPlan.Fire.RESUME -> {
-                    GadgetLink.resumeLinkAfterBoot(app, "watchdog")
-                    LinkWatchdog.arm(app)
+                    if (service != null && !service.destroyed) service.restartLink()
+                    else GadgetLink.resumeLinkAfterBoot(app, "watchdog")
+                    LinkWatchdog.arm(app, "watchdog_resume")
+                    LinkRescueJob.schedule(app, "watchdog_resume")
                 }
-                LinkWatchdogPlan.Fire.END -> LinkWatchdog.cancel(app)
+                LinkWatchdogPlan.Fire.END -> {
+                    LinkWatchdog.cancel(app, "watchdog_end"); LinkRescueJob.cancel(app, "watchdog_end")
+                }
             }
         }
 
@@ -104,7 +114,8 @@ class GadgetConnectService : Service() {
     }
 
     private fun restartLink() {
-        if (destroyed || !started) return
+        if (destroyed) return
+        started = true
         GadgetLink.log("link: restarting with the rescued pairing")
         stopControl(lease)
         supervisor?.stop()
@@ -142,18 +153,15 @@ class GadgetConnectService : Service() {
      * (`LinkSupervisor.nudge`). With nothing to keep alive (not paired, link stopped) the watchdog simply ends here.
      */
     private fun watchdogTick() {
-        // Estado terminal encerra as camadas; rearmar aqui desfaria o cancelamento.
-        if (lastState == SupervisorState.NOT_PAIRED || lastState == SupervisorState.INVALID_PAIRING) {
-            LinkWatchdog.cancel(applicationContext)
-            LinkRescueJob.cancel(applicationContext)
-            return
-        }
-        // Build 85: rearma antes de qualquer decisão — o vigia nunca depende do serviço estar bem.
-        LinkWatchdog.arm(applicationContext)
-        LinkRescueJob.schedule(applicationContext)
+        // Build 86: estado terminal NÃO cancela vigia/job (pareamento pode voltar/resgate);
+        // só disconnect explícito ou link-off/sem-pareamento no disparo encerra.
+        LinkWatchdog.arm(applicationContext, "tick")
+        LinkRescueJob.schedule(applicationContext, "tick")
+        GadgetBackgroundLog.heartbeat(applicationContext, "tick state=$lastState")
         if (destroyed) { GadgetLink.resumeLinkAfterBoot(applicationContext, "watchdog"); return }
-        if (!LinkWake.needsCpu(lastState)) return
-        cpuHold?.hold()
+        // Build 86: nudge sempre (gate needsCpu barraria estados mortos); CPU só quando precisa.
+        if (LinkWake.needsCpu(lastState)) cpuHold?.hold()
+        if (supervisor == null) { restartLink(); return }
         supervisor?.nudge { late -> GadgetBackgroundLog.record(this, "watchdog_nudge", "late_s=${late / 1000}") }
     }
 
@@ -165,7 +173,7 @@ class GadgetConnectService : Service() {
             stopRequested = intent?.action == ACTION_STOP,
             explicitStart = intent?.action == ACTION_START,
             linkEnabled = GadgetLink.linkEnabled(this),
-            hasPairing = GadgetLink.hasPairing(this),
+            hasPairing = GadgetLink.pairingPresence(this) != LinkWatchdogPlan.PairingPresence.Absent,
         )
         if (decision == BackgroundSurvival.StartDecision.Stop) {
             if (intent?.action == ACTION_STOP) GadgetBackgroundLog.record(this, "user_disconnect")
@@ -184,7 +192,7 @@ class GadgetConnectService : Service() {
         if (foreground.isFailure) {
             val reason = foreground.exceptionOrNull()?.javaClass?.simpleName
             GadgetLink.setLinkError("foreground refused: $reason")
-            GadgetBackgroundLog.record(this, "foreground_refused", reason)
+            GadgetBackgroundLog.record(this, "foreground_refused", "$reason:${foreground.exceptionOrNull()?.message?.take(80)}", critical = true)
             // Build 85: camadas ficam armadas — vigia/job tentam de novo; recusar FGS não é disconnect.
             LinkWatchdog.arm(applicationContext)
             LinkRescueJob.schedule(applicationContext)
@@ -193,7 +201,8 @@ class GadgetConnectService : Service() {
         }
         LinkWatchdog.arm(applicationContext)
         LinkRescueJob.schedule(applicationContext)
-        if (!started) {
+        if (!started || supervisor == null) {
+            // Build 86: started=true com supervisor morto é zumbi — RESUME reinicia de verdade.
             started = true
             begin()
         }
@@ -250,6 +259,7 @@ class GadgetConnectService : Service() {
         val x25519Problem = X25519.unavailableReason()
         if (x25519Problem != null) {
             GadgetLink.setLinkError("X25519 unavailable: $x25519Problem")
+            started = false // saída precoce não deixa started=true zumbi (build 86)
             stopSelf()
             return
         }
@@ -264,6 +274,7 @@ class GadgetConnectService : Service() {
             state.loadOrCreateIdentity()
         } catch (e: IOException) {
             GadgetLink.setLinkError("identity unreadable (${e.javaClass.simpleName})")
+            started = false
             stopSelf()
             return
         }
@@ -276,6 +287,12 @@ class GadgetConnectService : Service() {
                     exec.schedule({
                         runCatching(task).onFailure { GadgetLink.log("link: step failed (${it.javaClass.simpleName})") }
                     }, delayMs, TimeUnit.MILLISECONDS)
+                }.onFailure {
+                    // Build 86: executor morto não engole o heartbeat em silêncio.
+                    GadgetBackgroundLog.record(applicationContext, "executor_rejected", it.javaClass.simpleName, critical = true)
+                    GadgetBackgroundLog.heartbeat(applicationContext, "executor_dead")
+                    LinkWatchdog.arm(applicationContext, "executor_dead")
+                    LinkRescueJob.schedule(applicationContext, "executor_dead")
                 }
             }
         }
@@ -327,16 +344,26 @@ class GadgetConnectService : Service() {
             launcher = launcher,
             scheduler = scheduler,
             clock = clock,
+            authStore = object : com.darlisonfarich.gadgetlink.noise.AuthRejectionStore {
+                private val prefs get() = applicationContext.getSharedPreferences("gadget_link_auth", Context.MODE_PRIVATE)
+                override fun load(): Pair<Int, Long> = prefs.getInt("count", 0) to prefs.getLong("last_wall_ms", 0L)
+                override fun save(count: Int, lastWallMs: Long) {
+                    prefs.edit().putInt("count", count).putLong("last_wall_ms", lastWallMs).commit()
+                }
+                override fun clear() { prefs.edit().clear().commit() }
+            },
             listener = object : SupervisorListener {
                 override fun onState(state: SupervisorState, detail: String) {
                     lastState = state
                     // Build 85: estado terminal (sem pareamento/inválido) encerra as camadas;
                     // qualquer outro estado as mantém armadas.
                     if (state == SupervisorState.NOT_PAIRED || state == SupervisorState.INVALID_PAIRING) {
-                        LinkWatchdog.cancel(applicationContext)
-                        LinkRescueJob.cancel(applicationContext)
+                        // Build 86: terminal não cancela as camadas; só publica o desejo.
                         GadgetLink.publishLinkWanted(applicationContext)
+                        LinkWatchdog.arm(applicationContext, "terminal_state")
+                        LinkRescueJob.schedule(applicationContext, "terminal_state")
                     }
+                    GadgetBackgroundLog.heartbeat(applicationContext, "state=$state")
                     // First the CPU: a session that just dropped with the screen off must not lose the CPU before
                     // its reconnect is even scheduled.
                     if (!destroyed && LinkWake.needsCpu(state)) cpuHold?.hold() else cpuHold?.release()
@@ -430,7 +457,13 @@ class GadgetConnectService : Service() {
     }
 
     override fun onDestroy() {
-        GadgetBackgroundLog.record(this, "service_destroyed")
+        GadgetBackgroundLog.record(this, "service_destroyed", critical = true)
+        // Build 86: morte limpa não cancela o resgate — vigia/job trazem de volta.
+        val actions = LinkWatchdogPlan.onServiceDeath(GadgetLink.linkEnabled(this), GadgetLink.pairingPresence(this))
+        if (LinkWatchdogPlan.LayerAction.KEEP in actions) {
+            LinkWatchdog.arm(applicationContext, "service_death")
+            LinkRescueJob.schedule(applicationContext, "service_death")
+        }
         destroyed = true
         cpuHold?.close()
         if (live === this) live = null

@@ -83,6 +83,7 @@ internal object PairingRescue {
     @Volatile internal var vaultFactory: (Context) -> RescueVault = { BlockStoreVault(it) }
 
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "gadget-rescue").apply { isDaemon = true } }
+    private val retryTimer = Executors.newSingleThreadScheduledExecutor { Thread(it, "gadget-rescue-retry").apply { isDaemon = true } }
     private val main by lazy { Handler(Looper.getMainLooper()) }
     /** Como um resultado volta para a thread principal; os testes rodam direto. */
     @Volatile internal var post: (() -> Unit) -> Unit = { main.post(it) }
@@ -92,6 +93,7 @@ internal object PairingRescue {
     /** Já houve uma tentativa nesta execução, com ou sem resposta do cofre: o link não espera de novo. */
     private var attempted = false
     private var running = false
+    private var unavailableRetries = 0
     private val waiting = mutableListOf<() -> Unit>()
     @Volatile private var lastMirror: String? = null
 
@@ -142,6 +144,13 @@ internal object PairingRescue {
                 runCatching { then(outcome) }
                 queued.forEach { runCatching(it) }
             }
+            // Build 86: UNAVAILABLE tem retry com backoff (antes: só na próxima abertura/helper).
+            if (outcome == Outcome.UNAVAILABLE && unavailableRetries < 5) {
+                unavailableRetries++
+                val delay = 30_000L * unavailableRetries
+                synchronized(lock) { attempted = false }
+                retryTimer.schedule({ restoreThen(dir, vault) { } }, delay, TimeUnit.MILLISECONDS)
+            } else if (outcome != Outcome.UNAVAILABLE) unavailableRetries = 0
             // A cópia teve sua chance: daqui em diante ela acompanha o estado local.
             if (outcome != Outcome.UNAVAILABLE) mirrorDir(dir, vault)
         }
@@ -296,6 +305,9 @@ internal object PairingRescue {
             if (!setupIdle()) return@execute
             val outcome = runCatching { helperOnUnpaired(state, helperVaultFactory(app), markFactory(app)) }.getOrDefault(Outcome.UNAVAILABLE)
             noteHelper(outcome.word)
+            if (outcome == Outcome.UNAVAILABLE) {
+                retryTimer.schedule({ onHelperUp(app) }, 60_000L, TimeUnit.MILLISECONDS)
+            }
             if (outcome == Outcome.RESTORED) {
                 // A Block Store passa a acompanhar o gadget trazido.
                 synchronized(lock) { settled = true }

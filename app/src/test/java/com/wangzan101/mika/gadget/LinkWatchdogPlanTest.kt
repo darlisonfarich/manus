@@ -23,6 +23,28 @@ class LinkWatchdogPlanTest {
         }
     }
 
+    // Build 86 (1): job reagenda após fire quando o link devia estar de pé.
+    @Test fun jobReschedulesAfterFire() {
+        val a = LinkWatchdogPlan.onJobFire(false, true, LinkWatchdogPlan.PairingPresence.Paired)
+        assertTrue(LinkWatchdogPlan.LayerAction.RESCHEDULE_JOB in a)
+        assertTrue(LinkWatchdogPlan.LayerAction.RESUME_OR_NUDGE in a)
+    }
+
+    // Build 86 (2): serviço zumbi (não vivo de verdade) -> RESUME, não NUDGE.
+    @Test fun resumeKillsZombieService() {
+        assertEquals(Fire.RESUME, LinkWatchdogPlan.onFire(false, true, LinkWatchdogPlan.PairingPresence.Paired))
+        assertEquals(Fire.NUDGE, LinkWatchdogPlan.onFire(true, true, LinkWatchdogPlan.PairingPresence.Paired))
+    }
+
+    // Build 86 (3): morte limpa/terminal/ilegível não cancela o resgate.
+    @Test fun cleanDeathAndUnknownDoNotCancelRescue() {
+        assertTrue(LinkWatchdogPlan.LayerAction.CANCEL_ALL !in
+            LinkWatchdogPlan.onServiceDeath(true, LinkWatchdogPlan.PairingPresence.Paired))
+        assertTrue(LinkWatchdogPlan.LayerAction.CANCEL_ALL !in LinkWatchdogPlan.onTerminalState())
+        assertEquals(Fire.RESUME, LinkWatchdogPlan.onFire(false, true, LinkWatchdogPlan.PairingPresence.Unknown))
+        assertEquals(Fire.END, LinkWatchdogPlan.onFire(false, true, LinkWatchdogPlan.PairingPresence.Absent))
+    }
+
     @Test fun theAlarmIsExactWheneverTheSystemAllowsIt() {
         assertTrue("Android 11 has no exact-alarm permission", LinkWatchdogPlan.exact(30) { false })
         assertTrue(LinkWatchdogPlan.exact(34) { true })

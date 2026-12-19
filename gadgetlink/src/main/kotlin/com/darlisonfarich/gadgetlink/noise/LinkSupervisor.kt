@@ -53,6 +53,13 @@ class RealMuseApi : MuseApiPort {
 }
 
 /** Passos agendados sempre na MESMA thread, um por vez. */
+/** Build 86: contador de 401 persistido (sobrevive à morte do processo) + último instante (parede, ms). */
+interface AuthRejectionStore {
+    fun load(): Pair<Int, Long>
+    fun save(count: Int, lastWallMs: Long)
+    fun clear()
+}
+
 interface LinkScheduler {
     fun schedule(delayMs: Long, task: () -> Unit)
 }
@@ -118,6 +125,7 @@ class LinkSupervisor(
     private val scheduler: LinkScheduler,
     private val clock: LinkClock,
     private val listener: SupervisorListener = object : SupervisorListener {},
+    private val authStore: AuthRejectionStore? = null,
 ) {
     companion object {
         const val BACKOFF_BASE_MS = 2_000L
@@ -140,6 +148,12 @@ class LinkSupervisor(
 
         /** Build 85: 401 no refresh só apaga o pareamento após este número de confirmações espaçadas. */
         const val AUTH_CONFIRMATIONS = 3
+
+        /** Build 86: espaçamento mínimo entre tentativas que podem contar 401 (nudge não fura). */
+        const val AUTH_SPACING_MS = 300_000L
+
+        /** Build 86: REGISTERED sem contagem de pong (null) morre por idade além disto. */
+        const val REGISTERED_NO_PONG_DEADLINE_MS = 10 * 60_000L
     }
 
     /** Espera crescente: 2 s, 4 s, ... até 60 s; o piso sobe depois de recusa de auth. */
@@ -189,6 +203,7 @@ class LinkSupervisor(
     private var registeredSinceMs: Long? = null
     private var lastPongCount: Long? = null
     private var authRejections = 0
+    private var lastAuthWallMs = 0L
     private var tokenTimerToken = 0L
 
     /** Quando o último pong desta sessão foi visto pelo vigia (null = nenhum ainda / sem contagem). */
@@ -200,6 +215,9 @@ class LinkSupervisor(
         scheduler.schedule(0) {
             if (started || stopped) return@schedule
             started = true
+            runCatching { authStore?.load() }.getOrNull()?.let { (c, last) ->
+                authRejections = c; if (last > 0) lastAuthWallMs = last
+            }
             listener.onState(SupervisorState.IDLE)
             step()
         }
@@ -275,7 +293,13 @@ class LinkSupervisor(
         val now = clock.nowMs()
         connectingSinceMs?.let { return now - it >= SESSION_DEADLINE_MS }
         val reg = registeredSinceMs ?: return false
-        val count = runCatching { current?.pongCount() }.getOrNull() ?: return false
+        val count = runCatching { current?.pongCount() }.getOrNull()
+        if (count == null) {
+            // Build 86: sem contagem, REGISTERED não é imortal — teto por idade com log.
+            val stuck = now - reg >= REGISTERED_NO_PONG_DEADLINE_MS
+            if (stuck) listener.log("watchdog: registered without pong count for ${(now - reg) / 1000} s; killing")
+            return stuck
+        }
         if (lastPongCount == null || count > (lastPongCount ?: Long.MIN_VALUE)) {
             if (lastPongCount != null) lastPongAtMs = now
             lastPongCount = count
@@ -291,18 +315,24 @@ class LinkSupervisor(
         val token = ++tokenTimerToken
         scheduler.schedule(TOKEN_RETRY_MS) {
             if (token != tokenTimerToken || stopped || registeredSinceMs == null) return@schedule
-            runCatching {
-                val loaded = store.load()
-                if (loaded is PairingLoad.Paired) maybeRefresh(loaded.record, force = false)
-            }.onFailure { listener.log("token timer failed: ${it.javaClass.simpleName}") }
-            // maybeRefresh anuncia REFRESHING_TOKEN; com a sessão de pé, o estado volta a REGISTERED.
-            // Se o refresh apagou o pareamento (3º 401), não mascara: anuncia NOT_PAIRED e para o timer.
-            if (store.load() is PairingLoad.NotPaired) {
-                listener.onState(SupervisorState.NOT_PAIRED)
-                return@schedule
+            // Build 86: try/finally — exceção fora do runCatching não mata o timer sem rearmar.
+            try {
+                runCatching {
+                    val loaded = store.load()
+                    if (loaded is PairingLoad.Paired) maybeRefresh(loaded.record, force = false)
+                }.onFailure { listener.log("token timer failed: ${it.javaClass.simpleName}") }
+                if (runCatching { store.load() }.getOrNull() is PairingLoad.NotPaired) {
+                    listener.onState(SupervisorState.NOT_PAIRED)
+                    return@schedule
+                }
+                if (!stopped && registeredSinceMs != null) listener.onState(SupervisorState.REGISTERED)
+            } catch (e: Exception) {
+                listener.log("token timer failed: ${e.javaClass.simpleName}")
+            } finally {
+                if (token == tokenTimerToken && !stopped && registeredSinceMs != null &&
+                    runCatching { store.load() }.getOrNull() !is PairingLoad.NotPaired
+                ) armTokenTimer()
             }
-            if (!stopped && registeredSinceMs != null) listener.onState(SupervisorState.REGISTERED)
-            if (!stopped && registeredSinceMs != null) armTokenTimer()
         }
     }
 
@@ -388,7 +418,8 @@ class LinkSupervisor(
         if (stopped) return
         connectingSinceMs = null; registeredSinceMs = clock.nowMs()
         lastPongCount = runCatching { current?.pongCount() }.getOrNull(); lastPongAtMs = null
-        authRejections = 0
+        authRejections = 0; lastAuthWallMs = 0L
+        runCatching { authStore?.clear() }
         listener.onState(SupervisorState.REGISTERED)
         armTokenTimer()
     }
@@ -433,6 +464,13 @@ class LinkSupervisor(
         if (!force && pairing.accessTokenSavedAt > clock.wallSeconds() - TOKEN_REFRESH_AGE_S) return pairing
         val last = lastRefreshAttemptMs
         if (!force && last != null && clock.nowMs() - last < TOKEN_RETRY_MS) return pairing
+        // Build 86: 401 recente (persistido) espaça qualquer nova tentativa, mesmo force/nudge.
+        if (authRejections > 0 && lastAuthWallMs > 0 &&
+            clock.wallSeconds() * 1000 - lastAuthWallMs < AUTH_SPACING_MS
+        ) {
+            listener.log("token refresh spaced after 401 ($authRejections/$AUTH_CONFIRMATIONS)")
+            return null
+        }
         lastRefreshAttemptMs = clock.nowMs()
         listener.onState(SupervisorState.REFRESHING_TOKEN)
         val result = api.refreshDeviceToken(pairing.refreshToken, deviceId, MuseApi.apiRoot(pairing.apiUrlV2), sdkToken)
@@ -444,7 +482,8 @@ class LinkSupervisor(
                 accessTokenSavedAt = clock.wallSeconds(),
             )
             store.save(updated)
-            authRejections = 0
+            authRejections = 0; lastAuthWallMs = 0L
+            runCatching { authStore?.clear() }
             listener.log("device token rotated")
             return updated
         }
@@ -452,7 +491,10 @@ class LinkSupervisor(
             // Build 85: um 401 isolado não apaga o pareamento (pode ser rotação concorrente/servidor).
             // Só apaga após AUTH_CONFIRMATIONS confirmações espaçadas pelo retry; sucesso zera a conta.
             authRejections++
+            lastAuthWallMs = clock.wallSeconds() * 1000
+            runCatching { authStore?.save(authRejections, lastAuthWallMs) }
             if (authRejections >= AUTH_CONFIRMATIONS) {
+                runCatching { authStore?.clear() }
                 store.delete()
                 listener.log("pairing revoked after $authRejections confirmations; pair again to set up")
             } else {

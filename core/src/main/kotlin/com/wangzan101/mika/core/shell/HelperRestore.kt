@@ -111,6 +111,22 @@ class HelperRestorePolicy(
         return Decision.Restore
     }
 
+    /** Build 86: estado persistível (tentativas/janela) — helper reiniciado não zera o BackedOff. */
+    data class Snapshot(val attempts: List<Long>, val lastRestoredAt: Long, val gaveUpAt: Long)
+
+    @Synchronized fun snapshot(): Snapshot = Snapshot(attempts.toList(), lastRestoredAt, gaveUpAt)
+
+    @Synchronized fun restore(s: Snapshot) {
+        attempts.clear(); attempts.addAll(s.attempts); lastRestoredAt = s.lastRestoredAt; gaveUpAt = s.gaveUpAt
+    }
+
+    /** Build 86: quando rechecar após BackedOff (fim da janela da tentativa mais velha); null = sem espera. */
+    @Synchronized fun nextRecheckMs(now: Long): Long? {
+        prune(now)
+        if (attempts.size < maxAttempts) return null
+        return (attempts.first() + windowMs - now).coerceAtLeast(1_000L)
+    }
+
     @Synchronized
     fun report(now: Long): HelperRestoreReport {
         prune(now)

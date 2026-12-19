@@ -25,13 +25,35 @@ import android.content.ComponentName
 internal object LinkWatchdogPlan {
     enum class Fire { NUDGE, RESUME, END }
 
+    /** Build 86: ilegível (Unknown) NÃO é ausência — nunca encerra as camadas por erro de leitura. */
+    enum class PairingPresence { Paired, Absent, Unknown }
+
     const val INTERVAL_MS = 2 * 60_000L
 
-    fun onFire(serviceAlive: Boolean, linkEnabled: Boolean, hasPairing: Boolean): Fire = when {
-        !linkEnabled || !hasPairing -> Fire.END
+    fun onFire(serviceAlive: Boolean, linkEnabled: Boolean, presence: PairingPresence): Fire = when {
+        !linkEnabled || presence == PairingPresence.Absent -> Fire.END
         serviceAlive -> Fire.NUDGE
         else -> Fire.RESUME
     }
+
+    fun onFire(serviceAlive: Boolean, linkEnabled: Boolean, hasPairing: Boolean): Fire =
+        onFire(serviceAlive, linkEnabled, if (hasPairing) PairingPresence.Paired else PairingPresence.Absent)
+
+    /** Build 86, seam puro do job/cancelamentos: o que cada disparo/morte faz com as camadas. */
+    enum class LayerAction { RESCHEDULE_JOB, ARM_WATCHDOG, RESUME_OR_NUDGE, CANCEL_ALL, KEEP }
+
+    fun onJobFire(serviceAlive: Boolean, linkEnabled: Boolean, presence: PairingPresence): Set<LayerAction> =
+        if (onFire(serviceAlive, linkEnabled, presence) == Fire.END) setOf(LayerAction.CANCEL_ALL)
+        else setOf(LayerAction.RESCHEDULE_JOB, LayerAction.ARM_WATCHDOG, LayerAction.RESUME_OR_NUDGE)
+
+    /** Morte limpa do serviço não cancela o resgate; só disconnect/link-off/sem-pareamento cancela. */
+    fun onServiceDeath(linkEnabled: Boolean, presence: PairingPresence): Set<LayerAction> =
+        if (!linkEnabled || presence == PairingPresence.Absent) setOf(LayerAction.CANCEL_ALL)
+        else setOf(LayerAction.KEEP, LayerAction.RESCHEDULE_JOB, LayerAction.ARM_WATCHDOG)
+
+    /** Estado terminal do supervisor (NOT_PAIRED/INVALID) não cancela: pareamento pode voltar. */
+    fun onTerminalState(): Set<LayerAction> = setOf(LayerAction.KEEP, LayerAction.RESCHEDULE_JOB, LayerAction.ARM_WATCHDOG)
+
 
     /** O alarme exato quando o sistema deixa (Android 11, permissão de alarme exato ou app fora da otimização de bateria). */
     fun exact(sdk: Int, canScheduleExact: () -> Boolean): Boolean = sdk < Build.VERSION_CODES.S || canScheduleExact()
@@ -107,7 +129,7 @@ internal object LinkWatchdog {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    fun arm(context: Context) {
+    fun arm(context: Context, reason: String = "arm") {
         runCatching {
             val alarms = context.getSystemService(AlarmManager::class.java)
             val at = SystemClock.elapsedRealtime() + LinkWatchdogPlan.INTERVAL_MS
@@ -121,10 +143,11 @@ internal object LinkWatchdog {
                 lastMode = mode
                 GadgetLink.log("link: watchdog armed ($mode, every ${LinkWatchdogPlan.INTERVAL_MS / 60_000} min)")
             }
-        }.onFailure { GadgetBackgroundLog.record(context, "watchdog_arm_failed", it.javaClass.simpleName) }
+        }.onFailure { GadgetBackgroundLog.record(context, "watchdog_arm_failed", "$reason:${it.javaClass.simpleName}", critical = true) }
     }
 
-    fun cancel(context: Context) {
+    fun cancel(context: Context, reason: String = "cancel") {
+        GadgetBackgroundLog.record(context, "watchdog_cancel", reason, critical = true)
         runCatching { context.getSystemService(AlarmManager::class.java).cancel(pending(context)) }
         lastMode = null
     }
@@ -147,21 +170,29 @@ internal object LinkRescueJob {
     private const val JOB_ID = 0x6d78
     const val PERIOD_MS = 15 * 60_000L
 
-    fun schedule(context: Context) {
-        runCatching {
-            val app = context.applicationContext
-            val scheduler = app.getSystemService(JobScheduler::class.java) ?: return
-            if (scheduler.getPendingJob(JOB_ID) != null) return
+    /** Build 86: sem constraint de rede (job não pode esperar rede p/ ressuscitar), sempre
+     * reagenda substituindo o velho (getPendingJob!=null mantinha job com constraint antiga)
+     * e o retorno do schedule() é conferido/logado. */
+    fun schedule(context: Context, reason: String = "schedule"): Boolean {
+        val app = context.applicationContext
+        return runCatching {
+            val scheduler = app.getSystemService(JobScheduler::class.java)
+                ?: run { GadgetBackgroundLog.record(app, "rescue_job_schedule", "$reason:no_scheduler", critical = true); return false }
             val info = JobInfo.Builder(JOB_ID, ComponentName(app, LinkRescueJobService::class.java))
                 .setPeriodic(PERIOD_MS)
                 .setPersisted(true)
-                .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
                 .build()
-            scheduler.schedule(info)
-        }.onFailure { GadgetBackgroundLog.record(context, "rescue_job_schedule_failed", it.javaClass.simpleName) }
+            val result = scheduler.schedule(info)
+            GadgetBackgroundLog.record(app, "rescue_job_schedule", "$reason:result=$result")
+            result == JobScheduler.RESULT_SUCCESS
+        }.getOrElse {
+            GadgetBackgroundLog.record(app, "rescue_job_schedule_failed", "$reason:${it.javaClass.simpleName}", critical = true)
+            false
+        }
     }
 
-    fun cancel(context: Context) {
+    fun cancel(context: Context, reason: String = "cancel") {
+        GadgetBackgroundLog.record(context, "rescue_job_cancel", reason, critical = true)
         runCatching { context.applicationContext.getSystemService(JobScheduler::class.java)?.cancel(JOB_ID) }
     }
 }
@@ -169,16 +200,37 @@ internal object LinkRescueJob {
 class LinkRescueJobService : JobService() {
     override fun onStartJob(params: JobParameters?): Boolean {
         val app = applicationContext
-        GadgetBackgroundLog.record(app, "rescue_job_fire")
-        // Mesma decisão do vigia: link desligado/sem pareamento encerra as camadas; senão religa
-        // (se já estiver de pé, resume é inofensivo) e rearma o vigia de 2 min.
-        when (LinkWatchdogPlan.onFire(false, GadgetLink.linkEnabled(app), GadgetLink.hasPairing(app))) {
-            LinkWatchdogPlan.Fire.END -> { LinkWatchdog.cancel(app); LinkRescueJob.cancel(app) }
-            else -> { LinkWatchdog.arm(app); GadgetLink.resumeLinkAfterBoot(app, "rescue_job") }
-        }
-        jobFinished(params, false)
-        return false
+        // Build 86: assíncrono (return true + jobFinished) e decisão com serviceAlive REAL
+        // (antes onFire(false,...) hardcoded -> RESUME caía em started=true zumbi).
+        Thread {
+            try {
+                GadgetBackgroundLog.record(app, "rescue_job_fire", "alive=${GadgetConnectService.isLive()}")
+                GadgetBackgroundLog.heartbeat(app, "rescue_job_fire")
+                val actions = LinkWatchdogPlan.onJobFire(
+                    GadgetConnectService.isLive(), GadgetLink.linkEnabled(app), GadgetLink.pairingPresence(app),
+                )
+                if (LinkWatchdogPlan.LayerAction.CANCEL_ALL in actions) {
+                    LinkWatchdog.cancel(app, "job_end"); LinkRescueJob.cancel(app, "job_end")
+                } else {
+                    // Reagenda explicitamente após o fire: periódico sozinho já volta, mas
+                    // job substituído/cancelado por engano não pode deixar a camada morta.
+                    LinkRescueJob.schedule(app, "after_fire")
+                    LinkWatchdog.arm(app, "job_fire")
+                    GadgetConnectService.onWatchdog(app)
+                }
+            } catch (e: Exception) {
+                GadgetBackgroundLog.record(app, "rescue_job_fire_failed", e.javaClass.simpleName, critical = true)
+            } finally {
+                runCatching { jobFinished(params, false) }
+            }
+        }.start()
+        return true
     }
 
-    override fun onStopJob(params: JobParameters?): Boolean = false
+    /** Build 86: parar pede reagendamento (true), não desiste da camada. */
+    override fun onStopJob(params: JobParameters?): Boolean {
+        val reason = if (Build.VERSION.SDK_INT >= 31) "stop_reason=${params?.stopReason}" else "stop"
+        GadgetBackgroundLog.record(applicationContext, "rescue_job_stop", reason, critical = true)
+        return true
+    }
 }

@@ -370,6 +370,16 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         // Build 58: reinstalado (ou dados apagados)? Antes de qualquer coisa tocar no estado do link, traz de volta a
         // cópia de resgate do pareamento e religa o link sozinho (o Android não manda boot para um app recém-instalado).
         runCatching { com.wangzan101.mika.gadget.PairingRescue.onAppStart(this) }
+        // Build 86 âncora: processo nasceu -> camadas armadas se o link devia estar de pé.
+        runCatching {
+            if (com.wangzan101.mika.gadget.GadgetLink.linkEnabled(this) &&
+                com.wangzan101.mika.gadget.GadgetLink.pairingPresence(this) !=
+                com.wangzan101.mika.gadget.LinkWatchdogPlan.PairingPresence.Absent
+            ) {
+                com.wangzan101.mika.gadget.LinkWatchdog.arm(this, "app_create")
+                com.wangzan101.mika.gadget.LinkRescueJob.schedule(this, "app_create")
+            }
+        }
         // Build 65: instalou do zero, sai funcionando. Cada vez que o ajudante (shell) sobe: as permissões de execução que
         // o app nunca recebeu (uma vez por instalação) e a segunda cópia do pareamento, gravada com o link pareado e
         // trazida de volta quando uma reinstalação subiu sem pareamento (o link religa sozinho).

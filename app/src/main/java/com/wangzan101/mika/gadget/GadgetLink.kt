@@ -170,8 +170,8 @@ object GadgetLink {
         setLinkEnabled(app, false)
         publishLinkWanted(app)
         // Disconnect explícito é o único fim das camadas (build 85).
-        LinkWatchdog.cancel(app)
-        LinkRescueJob.cancel(app)
+        LinkWatchdog.cancel(app, "user_disconnect")
+        LinkRescueJob.cancel(app, "user_disconnect")
         app.startService(Intent(app, GadgetConnectService::class.java).setAction(GadgetConnectService.ACTION_STOP))
     }
 
@@ -187,11 +187,15 @@ object GadgetLink {
      */
     fun resumeLinkAfterBoot(context: Context, reason: String = "boot") {
         val app = context.applicationContext
-        val hasPairing = hasPairing(app)
-        if (!shouldResumeLink(linkEnabled(app), hasPairing)) {
-            GadgetBackgroundLog.record(app, "${reason}_resume_skipped", if (hasPairing) "link_off" else "no_pairing")
+        val presence = pairingPresence(app)
+        // Build 86: Unknown (ilegível) não é ausência: arma as camadas e tenta subir;
+        // o supervisor faz poll e se recupera quando a leitura voltar.
+        if (!linkEnabled(app) || presence == LinkWatchdogPlan.PairingPresence.Absent) {
+            GadgetBackgroundLog.record(app, "${reason}_resume_skipped", if (presence != LinkWatchdogPlan.PairingPresence.Absent) "link_off" else "no_pairing")
             return
         }
+        if (presence == LinkWatchdogPlan.PairingPresence.Unknown)
+            GadgetBackgroundLog.record(app, "${reason}_resume", "pairing_unknown", critical = true)
         LinkWatchdog.arm(app)
         LinkRescueJob.schedule(app)
         log("LINK resume after $reason")
@@ -199,13 +203,20 @@ object GadgetLink {
         // A refusal of the foreground start (Android 14+ checks the service type's prerequisites) must leave a trace
         // that survives the process: nobody is looking at the screen when this runs.
         runCatching { connect(app) }.onFailure {
-            GadgetBackgroundLog.record(app, "${reason}_resume_failed", it.javaClass.simpleName)
+            GadgetBackgroundLog.record(app, "${reason}_resume_failed", "${it.javaClass.simpleName}:${it.message?.take(80)}", critical = true)
             log("LINK resume failed: ${it.javaClass.simpleName}")
         }
     }
 
     internal fun hasPairing(context: Context): Boolean =
-        runCatching { state(context.applicationContext).pairing() != null }.getOrDefault(false)
+        pairingPresence(context) == LinkWatchdogPlan.PairingPresence.Paired
+
+    /** Build 86 tri-state: exceção de leitura = Unknown, nunca Absent. */
+    internal fun pairingPresence(context: Context): LinkWatchdogPlan.PairingPresence =
+        runCatching {
+            if (state(context.applicationContext).pairing() != null) LinkWatchdogPlan.PairingPresence.Paired
+            else LinkWatchdogPlan.PairingPresence.Absent
+        }.getOrDefault(LinkWatchdogPlan.PairingPresence.Unknown)
 
     internal fun onLinkState(state: SupervisorState, detail: String) {
         _link.value = if (state == SupervisorState.STOPPED) null else state

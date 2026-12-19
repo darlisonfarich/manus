@@ -96,8 +96,30 @@ object HelperProcess {
         /** A successor from the updated APK has been started; this process only waits to be stopped. */
         private var upgrading = false
         /** Mika 最后交来的心愿;助手刚起来时什么都不做。 */
+        // Build 86: wish/attempts persistidos em arquivo do shell — helper morto não esquece.
+        private val restoreFile = File("/data/local/tmp/mika-helper-restore-$packageName.txt")
         private var wish = RestoreWish.NONE
         private val restorePolicy = HelperRestorePolicy()
+
+        private fun persistRestore() {
+            runCatching {
+                val s = restorePolicy.snapshot()
+                restoreFile.writeText("${wish.flags}\n${s.attempts.joinToString(",")}\n${s.lastRestoredAt}\n${s.gaveUpAt}\n")
+            }.onFailure { Log.w(TAG, "cannot persist restore state", it) }
+        }
+
+        private fun loadRestore() {
+            runCatching {
+                val lines = restoreFile.readLines()
+                wish = RestoreWish.fromFlags(lines.getOrNull(0)?.toIntOrNull() ?: 0)
+                restorePolicy.restore(HelperRestorePolicy.Snapshot(
+                    lines.getOrNull(1)?.split(",")?.mapNotNull { it.toLongOrNull() } ?: emptyList(),
+                    lines.getOrNull(2)?.toLongOrNull() ?: 0L,
+                    lines.getOrNull(3)?.toLongOrNull() ?: 0L,
+                ))
+                Log.i(TAG, "restore state loaded: wish=$wish attempts=${restorePolicy.snapshot().attempts.size}")
+            }
+        }
         /** 每次 Mika 死去加一:等的这一会儿里 Mika 回来又死了,前一次的等待作废。 */
         private var deaths = 0
         /** The install this helper was started for (read at start); a reinstall changes its uid or first-install time. */
@@ -108,11 +130,13 @@ object HelperProcess {
         private var orphanWaits = 0
 
         init {
+            loadRestore()
             service.onRestoreWish = { flags ->
                 worker.post {
                     val next = RestoreWish.fromFlags(flags)
                     if (next != wish) Log.i(TAG, "restore wish: $next")
                     wish = next
+                    persistRestore()
                 }
             }
         }
@@ -423,11 +447,20 @@ object HelperProcess {
         private fun maybeRestore() {
             if (upgrading || orphanSince != 0L) return
             val now = System.currentTimeMillis()
-            when (val d = restorePolicy.decide(wish, appBack = appToken != null || retrying, now, forceStopped = forceStopped())) {
+            val decision = restorePolicy.decide(wish, appBack = appToken != null || retrying, now, forceStopped = forceStopped())
+            persistRestore()
+            when (decision) {
                 HelperRestorePolicy.Decision.Restore -> Unit
                 HelperRestorePolicy.Decision.AppBack -> return
+                HelperRestorePolicy.Decision.BackedOff -> {
+                    // Build 86: BackedOff agenda recheck no fim da janela, não desiste p/ sempre.
+                    val delay = restorePolicy.nextRecheckMs(now) ?: HelperRestorePolicy.WINDOW_MS
+                    Log.i(TAG, "restore backed off; rechecking in ${delay / 1000} s")
+                    worker.postDelayed({ maybeRestore() }, delay)
+                    return
+                }
                 else -> {
-                    Log.i(TAG, "not restoring $packageName: $d")
+                    Log.i(TAG, "not restoring $packageName: $decision")
                     return
                 }
             }
