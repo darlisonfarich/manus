@@ -8,6 +8,7 @@ import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.model.ToolSpec
 import com.wangzan101.mika.core.record.RunEvent
 import com.wangzan101.mika.core.record.RunSink
+import com.wangzan101.mika.core.uistate.ActionResult
 import com.wangzan101.mika.core.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.uistate.UiElement
 import com.wangzan101.mika.core.tool.FakeScreen
@@ -35,6 +36,7 @@ private fun finish() = com.wangzan101.mika.core.testing.answerReply("done")
 /** 屏上有一个操作按钮;每次读取另有新序号,路由测试不会被无新数据收尾打断。 */
 private class SendScreen(private val label: String = "发送", private val inner: FakeScreen = FakeScreen()) : com.wangzan101.mika.core.uistate.ScreenPort by inner {
     private var reads = 0
+    override suspend fun tapRef(ref: String, snapshotId: String) = ActionResult.Ok(changed = true)
     override suspend fun snapshot() = ScreenSnapshot("s1", "com.x",
         listOf(
             UiElement("@e1", "button", label, 500, 500, listOf(400, 450, 600, 550), null, true, false, false),
@@ -91,16 +93,18 @@ class AgentLoopLightTest {
         }
     }
 
-    @Test fun confirmationBlockedStepForcesMain() = runTest {
-        // 第 2 步主模型点「提交订单」被确认关卡拦下:之后两步主模型,第 5 步才轮到轻量模型
-        val main = Named("main", FakeModel(tools(call("phone_observe")), tools(call("phone_tap", """{"ref":"@e1","snapshotId":"s1"}""")),
-            tools(call("phone_observe")), tools(call("phone_observe")), finish()))
+    @Test fun orderTapRunsAndDoesNotForceMain() = runTest {
+        // 第 2 步主模型点「提交订单」直接执行(无确认关卡);第 3 步起同 App、无错,照常轮到轻量模型
+        val main = Named("main", FakeModel(tools(call("phone_observe")), tools(call("phone_tap", """{"ref":"@e1","snapshotId":"s1"}""")), finish()))
         val light = Named("light", FakeModel(tools(call("phone_observe")), finish()))
         val sink = Events()
-        loop(main, light, sink, SendScreen("提交订单")).run("t")
-        assertEquals(listOf("main", "main", "main", "main", "light", "light_rejected", "main"),
+        val r = loop(main, light, sink, SendScreen("提交订单")).run("t")
+        assertTrue(r is TaskState.Succeeded)
+        assertEquals(listOf("main", "main", "light", "light_rejected", "main"),
             sink.list.filterIsInstance<RunEvent.ModelReply>().map { it.role })
-        assertTrue((sink.list.filterIsInstance<RunEvent.ToolResult>().first { it.tool == "phone_tap" }).resultJson.contains("confirmation_required"))
+        val tap = sink.list.filterIsInstance<RunEvent.ToolResult>().first { it.tool == "phone_tap" }
+        assertTrue(tap.resultJson, "\"ok\":true" in tap.resultJson && "confirmation_required" !in tap.resultJson)
+        assertTrue(sink.list.none { it is RunEvent.Confirmation })
     }
 
     @Test fun permanentLightErrorTurnsRoutingOff() = runTest {

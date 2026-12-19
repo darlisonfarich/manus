@@ -196,16 +196,16 @@ class GadgetPhoneReadCommandsTest {
     @Test fun eachRefusalNamesItsSignalForTheLogWhileTheWireStaysTheSame() {
         val phone = TestPhone().apply { snapshot = { sample("OTP 827364", password = true) } }
         phone.dispatcher().withDispatcher { dispatcher ->
-            assertEquals("needs_user", dispatcher.invoke("pw", "phone.get_tree").detail())
+            // Password fields are readable on the owner's order: no refusal, no cause logged.
+            dispatcher.invoke("pw", "phone.get_tree").payload()
             phone.protection = { VirtualWindowProtection.Secure }
             assertEquals("needs_user", dispatcher.invoke("secure", "phone.get_tree").detail())
             phone.protection = { VirtualWindowProtection.Clear }
             phone.snapshot = { sample("dark page").copy(captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) }
             assertEquals("display_capture_unavailable", dispatcher.invoke("black", "phone.get_tree").detail())
         }
-        assertEquals(listOf(DirectPhoneReads.CAUSE_PASSWORD, DirectPhoneReads.CAUSE_WINDOW_SECURE,
+        assertEquals(listOf(DirectPhoneReads.CAUSE_WINDOW_SECURE,
             ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE), phone.causes.toList())
-        assertEquals("needs_user", DirectPhoneReads.wire(DirectPhoneReads.CAUSE_PASSWORD))
         assertEquals("needs_user", DirectPhoneReads.wire(DirectPhoneReads.CAUSE_WINDOW_SECURE))
     }
 
@@ -246,16 +246,17 @@ class GadgetPhoneReadCommandsTest {
         }
     }
 
-    @Test fun passwordOutranksBlackFrame() {
+    @Test fun blackFrameRefusesEvenWithPasswordField() {
         val phone = TestPhone().apply {
             snapshot = { sample("OTP 827364", password = true).copy(captureError = ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE) }
         }
         phone.dispatcher().withDispatcher { dispatcher ->
-            assertEquals("needs_user", dispatcher.invoke("both", "phone.get_tree").detail())
+            // Only the black frame refuses now, by its own name, password field or not.
+            assertEquals("display_capture_unavailable", dispatcher.invoke("both", "phone.get_tree").detail())
         }
     }
 
-    @Test fun protectsPasswordFlagSecureAndBlockedApps() {
+    @Test fun passwordReadableWhileSecureVerdictAndBlockedAppsStillRefuse() {
         val phone = TestPhone().apply { snapshot = { sample("OTP 827364", password = true) } }
         phone.dispatcher().withDispatcher { dispatcher ->
             for ((id, command, detail) in listOf(
@@ -263,12 +264,10 @@ class GadgetPhoneReadCommandsTest {
                 Triple("password-full", "phone.get_tree", "full"),
                 Triple("password-shot", "phone.get_screenshot", null),
             )) {
-                val result = dispatcher.invoke(id, command, detail)
-                assertEquals("local_gate_denied", result.error())
-                assertEquals("needs_user", result.detail())
-                assertFalse(result.toString().contains("827364"))
+                // Password surface is readable (tree elements/full and screenshot alike).
+                dispatcher.invoke(id, command, detail).payload()
             }
-            assertEquals(0, phone.captures.get())
+            assertEquals(1, phone.captures.get())
             phone.protection = { VirtualWindowProtection.Secure }
             phone.snapshot = { sample("protected text") }
             for (command in listOf("phone.get_tree", "phone.get_screenshot")) {
@@ -277,7 +276,7 @@ class GadgetPhoneReadCommandsTest {
                 assertEquals("needs_user", result.detail())
                 assertFalse(result.toString().contains("protected text"))
             }
-            assertEquals(3, phone.peeks.get())
+            assertEquals(6, phone.peeks.get())
         }
         phone.protection = { VirtualWindowProtection.Clear }
         val policy = AppAccessScreenPort(phone.screen, AppAccessPolicy { AppAccessState(blocked = setOf("test.app")) },

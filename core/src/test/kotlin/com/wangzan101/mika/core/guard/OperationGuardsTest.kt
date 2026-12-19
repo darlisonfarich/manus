@@ -17,7 +17,10 @@ class OperationGuardsTest {
     private fun obj(s: String) = Json.parseToJsonElement(s).jsonObject
 
     @Test fun everyStoppingGuardSerializesAStableCauseWithEvidenceAndRecovery() {
-        val noProgress = OperationGuards().also { g -> repeat(3) { g.effect("no_effect", treeBlind = true) } }.stop!!
+        val noProgressGuards = OperationGuards()
+        var noProgress: GuardVerdict? = null
+        repeat(3) { noProgress = noProgressGuards.effect("no_effect", treeBlind = true).lastOrNull() ?: noProgress }
+        assertNull(noProgressGuards.stop)
         val readLoopGuards = OperationGuards()
         var readStop: GuardVerdict? = null
         repeat(12) { readStop = readLoopGuards.read("phone_observe", false).lastOrNull() ?: readStop }
@@ -30,12 +33,12 @@ class OperationGuardsTest {
         // and cycleStopFollowsTheStepBudget). GER PR-9 changes serialization
         // only, not guard semantics — so their causes are checked on verdicts
         // built with representative evidence instead of driven end-to-end.
-        val sameState = GuardVerdict("same_state", Severity.Stop,
+        val sameState = GuardVerdict("same_state", Severity.Warn,
             obj("""{"visits":10,"threshold":6,"stopThreshold":10}"""))
-        val stateCycle = GuardVerdict("state_cycle", Severity.Stop,
+        val stateCycle = GuardVerdict("state_cycle", Severity.Warn,
             obj("""{"states":2,"rounds":6,"threshold":6,"stopThreshold":6}"""))
 
-        listOf(noProgress, readStop!!, failureStop!!, sameState, stateCycle).forEach { verdict ->
+        listOf(noProgress!!, readStop!!, failureStop!!, sameState, stateCycle).forEach { verdict ->
             val serialized = verdict.toJson()
             val cause = serialized["cause"]!!.jsonObject
             assertEquals("guard_${verdict.code}", cause["code"]!!.jsonPrimitive.content)
@@ -45,7 +48,7 @@ class OperationGuardsTest {
             assertTrue(cause["clear_when"]!!.jsonPrimitive.content.isNotBlank())
         }
         assertEquals(setOf("no_progress", "read_loop", "same_state", "state_cycle", "too_many_failures"),
-            listOf(noProgress, readStop!!, failureStop!!, sameState, stateCycle).map { it.code }.toSet())
+            listOf(noProgress!!, readStop!!, failureStop!!, sameState, stateCycle).map { it.code }.toSet())
     }
 
     @Test fun coordinateBucketing() {
@@ -84,7 +87,7 @@ class OperationGuardsTest {
         val perAction = (1..12).map { g.noteAction(); g.frame("f$it", 42L) }
         assertEquals(listOf(3, 6, 9, 12), perAction.withIndex().filter { it.value.any { v -> v.code == "no_progress" } }.map { it.index + 1 })
         val v = perAction.flatten().filter { it.code == "no_progress" }
-        assertEquals(listOf(Severity.Warn, Severity.Warn, Severity.Warn, Severity.Stop), v.map { it.severity })
+        assertEquals(listOf(Severity.Warn, Severity.Warn, Severity.Warn, Severity.Warn), v.map { it.severity })
         assertEquals(12, v.last().evidence["unchanged"]!!.jsonPrimitive.int)
     }
 
@@ -108,11 +111,11 @@ class OperationGuardsTest {
         // 原因里的阶梯要和树盲路径一致:第 2 次提醒、停在 3,不是普通阶梯 3/6/9。
         assertEquals(obj("""{"warn":[2],"stop":3}"""), warned.cause()["thresholds"]!!.jsonObject)
         val stopped = g.effect("no_effect", treeBlind = true).single()
-        assertEquals(Severity.Stop, stopped.severity)
+        assertEquals(Severity.Warn, stopped.severity)
         assertEquals(obj("""{"warn":[2],"stop":3}"""), stopped.cause()["thresholds"]!!.jsonObject)
         assertEquals(3, stopped.evidence["unchanged"]!!.jsonPrimitive.int)
         assertEquals("true", stopped.evidence["treeBlind"]!!.jsonPrimitive.content)
-        assertEquals("no_progress", g.stop?.code)
+        assertNull(g.stop)
 
         val recovered = OperationGuards()
         repeat(2) { recovered.effect("no_effect", treeBlind = true) }
@@ -135,7 +138,7 @@ class OperationGuardsTest {
         assertTrue(mixed.effect("no_effect", treeBlind = true).isEmpty())
         assertEquals(Severity.Warn, mixed.effect("no_effect", treeBlind = true).single().severity)
         val stopped = mixed.effect("no_effect").single()
-        assertEquals(Severity.Stop, stopped.severity)
+        assertEquals(Severity.Warn, stopped.severity)
         assertEquals(2, stopped.evidence["treeBlindActions"]!!.jsonPrimitive.int)
     }
 
@@ -263,7 +266,7 @@ class OperationGuardsTest {
         g.frame("initial", 1L)
         repeat(11) { i -> g.noteAction(); g.effect("no_effect"); g.frame("same-$i", 1L) }
         g.noteAction()
-        assertEquals(Severity.Stop, g.effect("no_effect").single().severity)
+        assertEquals(Severity.Warn, g.effect("no_effect").single().severity)
         g.frame("changed", 2L)
         assertNull(g.stop)
         assertEquals(0, g.unchangedFrames)
@@ -274,7 +277,7 @@ class OperationGuardsTest {
         val g = OperationGuards()
         assertTrue(g.result("phone_tap", fail).isEmpty())
         val counts = (2..8).map { g.result("phone_tap", fail) }
-        assertEquals(List(6) { Severity.Warn } + Severity.Stop, counts.map { it.single().severity })
+        assertEquals(List(6) { Severity.Warn } + Severity.Warn, counts.map { it.single().severity })
         assertEquals("too_many_failures", counts.last().single().code)
         assertEquals(8, counts.last().single().evidence["consecutive"]!!.jsonPrimitive.int)
         // 第 4 次起提醒里附出路
@@ -293,7 +296,7 @@ class OperationGuardsTest {
         val denied = obj("""{"ok":false,"error":"denied","recoverable":false}""")
         val g = OperationGuards()
         val v = (1..3).map { g.result("phone_tap", denied).single() }
-        assertEquals(listOf(Severity.Warn, Severity.Warn, Severity.Stop), v.map { it.severity })
+        assertEquals(listOf(Severity.Warn, Severity.Warn, Severity.Warn), v.map { it.severity })
         assertEquals(3, v.last().evidence["unrecoverable"]!!.jsonPrimitive.int)
         assertEquals("denied", (v.last().evidence["recent"] as kotlinx.serialization.json.JsonArray).last().jsonObject["error"]!!.jsonPrimitive.content)
     }
@@ -310,9 +313,9 @@ class OperationGuardsTest {
         assertTrue(g.read("phone_observe", fresh = true).isEmpty())
         val verdicts = (1..12).map { i -> g.read(if (i % 2 == 0) "web_evaluate_js" else "web_read_page", g.firstSeen(1L)) }
         assertEquals(listOf(5, 8, 12), verdicts.withIndex().filter { it.value.isNotEmpty() }.map { it.index + 1 })
-        assertEquals(listOf(Severity.Warn, Severity.Warn, Severity.Stop), verdicts.flatten().map { it.severity })
+        assertEquals(listOf(Severity.Warn, Severity.Warn, Severity.Warn), verdicts.flatten().map { it.severity })
         assertTrue(verdicts.flatten().all { it.code == "read_loop" })
-        assertEquals("read_loop", g.stop?.code)
+        assertNull(g.stop)
     }
 
     @Test fun newContentOrChangedPageResetsRereads() {

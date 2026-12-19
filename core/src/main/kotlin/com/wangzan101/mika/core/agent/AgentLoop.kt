@@ -695,9 +695,6 @@ class AgentLoop(
                 override suspend fun approve(request: ConfirmationRequest): ToolExecution =
                     user.confirm(Outcome.Confirm(request, request.app), step, running)
 
-                override suspend fun passwordTakeover(): ToolExecution? =
-                    user.takeover(Outcome.Takeover("login", "A password or PIN field requires your direct input on the phone."), running)
-
                 override suspend fun paymentTakeover(): ToolExecution? {
                     if (provenance.origin == RunOrigin.Bridge &&
                         approvals.attendance(provenance) == com.wangzan101.mika.core.run.Attendance.Unattended) return null

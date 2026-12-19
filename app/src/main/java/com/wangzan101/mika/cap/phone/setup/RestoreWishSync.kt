@@ -34,6 +34,8 @@ class RestoreWishSync(
     private val accessibility: Flow<A11yObservation>,
     /** 用户点了「完全退出」:哪怕胶囊是「一直显示」、哪怕还有任务在跑,也不让助手把 Mika 拉起来。 */
     private val quit: Flow<Boolean>,
+    private val linkWanted: () -> Boolean = { false },
+    private val linkChanges: Flow<Boolean?> = kotlinx.coroutines.flow.flowOf(null),
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val sender = RestoreWishSender<IMikaShell> { shell, wish ->
@@ -52,8 +54,12 @@ class RestoreWishSync(
             lastOn = on
             on
         }
-        val wishes = combine(capsuleMode, taskRunning, consent, accessibilityOn, quit) { mode, busy, c, on, quit ->
-            RestoreWish.of(mode == CapsuleMode.Always && !quit, busy && !quit, c.wants(RecoveryCapability.Accessibility), on, quit)
+        val base = combine(capsuleMode, taskRunning, consent, accessibilityOn, quit) { mode, busy, c, on, quit ->
+            listOf(mode == CapsuleMode.Always && !quit, busy && !quit, c.wants(RecoveryCapability.Accessibility), on, quit)
+        }
+        // Build 85: ligar/desligar o link sozinho também reemite o desejo (antes ficava velho).
+        val wishes = combine(base, linkChanges) { b, link ->
+            RestoreWish.of(b[0], b[1], b[2], b[3], b[4], linkWanted = link ?: runCatching { linkWanted() }.getOrDefault(false))
         }.distinctUntilChanged()
         scope.launch { combine(hub.shell, wishes, ::Pair).collect { (shell, wish) -> sender.update(shell, wish) } }
     }

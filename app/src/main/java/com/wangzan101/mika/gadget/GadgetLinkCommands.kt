@@ -8,6 +8,7 @@ import com.darlisonfarich.gadgetlink.commands.CommandSpec
 import com.darlisonfarich.gadgetlink.commands.InvokeAuditLog
 import com.darlisonfarich.gadgetlink.commands.LocalGate
 import com.darlisonfarich.gadgetlink.commands.NowPlaying
+import com.darlisonfarich.gadgetlink.commands.StreamControl
 import com.darlisonfarich.gadgetlink.commands.PhoneMacro
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.shell.ExceptionLine
@@ -88,6 +89,16 @@ object GadgetLinkCommands {
                 // Build 70: o que está tocando, pela rota de sessões de mídia do ajudante (sem permissão
                 // nova), com fallback de acessibilidade na janela do agente. Leitura leve, sem
                 // parâmetros nem request_id; o escopo amarra lease + AppAccess, sem exigir sessão virtual.
+                StreamControl.startSpec(
+                    start = { args -> host.streamStartForGadget(lease, args) },
+                    replayScope = { host.nowPlayingScope(lease) },
+                    note = { GadgetLink.log(it) },
+                ),
+                StreamControl.stopSpec(
+                    stop = { host.streamStopForGadget(lease) },
+                    replayScope = { host.nowPlayingScope(lease) },
+                    note = { GadgetLink.log(it) },
+                ),
                 NowPlaying.spec(
                     reader = { runBlocking { host.nowPlayingForGadget(lease) } },
                     replayScope = { host.nowPlayingScope(lease) },

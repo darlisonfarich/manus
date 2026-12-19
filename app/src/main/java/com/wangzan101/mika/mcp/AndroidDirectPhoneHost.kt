@@ -8,6 +8,7 @@ import com.darlisonfarich.gadgetlink.DelegationLog
 import com.darlisonfarich.gadgetlink.commands.CommandException
 import com.darlisonfarich.gadgetlink.commands.ErrorCode
 import com.darlisonfarich.gadgetlink.commands.NowPlaying
+import com.darlisonfarich.gadgetlink.commands.StreamControl
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.PhoneServices
 import com.wangzan101.mika.cap.phone.a11y.AndroidScreen
@@ -176,7 +177,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
          */
         @Volatile var twin: Session? = null
 
+        /** Sessão live (Joyride) desta tela, criada no primeiro callLive; morre com a sessão. */
+        @Volatile var live: LiveSession? = null
+        @Volatile var stream: GadgetStreamController? = null
+
         fun close() {
+            try { stream?.stop(); stream = null } catch (_: Exception) {}
+            try { live?.close(); live = null } catch (_: Exception) {}
             try { twin?.let { runCatching { it.close() } }; twin = null } catch (_: Exception) {}
             try { display.all().forEach { runCatching { it.release() } } } finally {
                 try { releaseParked() } finally {
@@ -568,8 +575,87 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
     override suspend fun call(owner: String, name: String, args: JsonObject): JsonObject =
         call(owner, name, args, null)
 
+    /** phone.stream_start: tap na superfície do agente da sessão do lease; watchdog no controller. */
+    internal fun streamStartForGadget(link: GadgetPhoneLease, args: StreamControl.StartArgs): JsonObject {
+        if (!allowed(link)) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "link_not_authorized")
+        val s = gadgetSession(link) ?: throw CommandException(ErrorCode.UNAVAILABLE, gadgetSessionBlocker(link))
+        if (s.live?.ended == true) s.live = null
+        val live = s.live ?: LiveSession(s.screen, androidProvider = { s.androidScreen() }).also { s.live = it }
+        val ctl = s.stream ?: GadgetStreamController(
+            surface = { s.display.current }, live = { live }, leaseAlive = { allowed(link) },
+        ).also { s.stream = it }
+        return ctl.start(args)
+    }
+
+    /** phone.stream_stop (writes=false): parar nunca espera permissão de escrita. */
+    internal fun streamStopForGadget(link: GadgetPhoneLease): JsonObject {
+        val s = sessions[link.owner]?.takeIf { it.link === link }
+        return s?.stream?.stop() ?: JsonObject(mapOf(
+            "ok" to JsonPrimitive(true), "state" to JsonPrimitive("stopped"),
+            "sent" to JsonPrimitive(0), "dropped" to JsonPrimitive(0)))
+    }
+
     internal suspend fun callGadget(link: GadgetPhoneLease, name: String, args: JsonObject): JsonObject =
         call(link.owner, name, args, link)
+
+    /**
+     * Entrada live (Joyride), ao lado de [call]: mesmo auth (owner + lease do
+     * gadget + remote/writes) e mesma fila serial do host (mutex — live não
+     * entra na fila GER de intenções, que é por request_id e mataria a
+     * latência do gesto; o mutex garante que live e call nunca agem juntos).
+     * Journal: uma linha de auditoria por comando (digest do owner, tipo,
+     * serial, desfecho) — nunca o conteúdo (text/label ficam fora).
+     * Stop/hangup passam mesmo com writes desligado: parar nunca espera permissão.
+     * [args] é o comando live, ou `{"command": {...}}`.
+     */
+    internal suspend fun callLive(owner: String, args: JsonObject, link: GadgetPhoneLease? = null): JsonObject {
+        val command = (args["command"] as? JsonObject) ?: args
+        val type = (command["type"] as? JsonPrimitive)?.contentOrNull
+        val emergency = type == "stop" || type == "hangup"
+        if (owner.isBlank()) return fail("unauthenticated")
+        if (link != null && !allowed(link)) return fail("phone_unavailable", "link_not_authorized")
+        if (emergency) {
+            // Emergency never waits for the host lock (a sleep/drag may hold
+            // it) and never creates a session just to stop it.
+            if (link != null && !allowed(link)) return fail("phone_unavailable", "link_not_authorized")
+            val s = sessions[owner]?.takeIf { link == null || it.link === link }
+            val live = s?.live ?: return buildJsonObject {
+                put("ok", true); put("type", type); put("executed", false); put("noop", true)
+            }
+            val result = live.handle(LiveSession.fromJson(command))
+            runCatching { audit(digest("live|" + owner), "live",
+                "type=" + (type ?: "?") + ";emergency=true;ok=" + (result["ok"] == JsonPrimitive(true))) }
+            return result
+        }
+        if (!remoteEnabled(link)) return fail("remote_access_disabled")
+        if (!writesEnabled(link)) return fail("write_disabled")
+        return lock.withLock {
+            if (link != null && !allowed(link)) return@withLock fail("phone_unavailable", "link_not_authorized")
+            val now = System.currentTimeMillis()
+            val s = sessions[owner]?.takeIf { link == null || it.link === link }
+                ?: if (link != null) return@withLock fail("phone_unavailable", SESSION_PENDING)
+                else try {
+                    create(owner, now).also { sessions[owner] = it }
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { return@withLock fail("phone_unavailable", "session_create_failed") }
+            s.lastUsed = now
+            // Hangup/fatal encerram a sessão live; o próximo comando (não-emergência)
+            // nasce numa LiveSession nova, com parser/serial novos.
+            if (s.live?.ended == true) s.live = null
+            val live = s.live ?: LiveSession(s.screen, androidProvider = { s.androidScreen() }).also { s.live = it }
+            val result = live.handle(LiveSession.fromJson(command))
+            runCatching {
+                audit(
+                    digest("live|" + owner), "live",
+                    "type=" + (type ?: "?") +
+                        ";serial=" + ((command["serial"] as? JsonPrimitive)?.contentOrNull ?: "-") +
+                        ";ok=" + (result["ok"] == JsonPrimitive(true)) +
+                        ";error=" + ((result["error"] as? JsonPrimitive)?.contentOrNull ?: "-"),
+                )
+            }
+            result
+        }
+    }
 
     /**
      * Build 64: the Muse's work on the owner's screen ends with the owner back where they were (see [MainScreenReturn]):

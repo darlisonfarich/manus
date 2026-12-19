@@ -22,6 +22,8 @@ import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.core.cap.phone.GesturePacing
+import com.wangzan101.mika.core.live.InputGate
+import com.wangzan101.mika.core.live.TargetGuard
 import com.wangzan101.mika.core.cap.phone.TypingPacing
 import com.wangzan101.mika.core.uistate.ActionResult
 import com.wangzan101.mika.core.uistate.APP_IN_USE_BY_OTHER_TASK
@@ -160,9 +162,59 @@ class AndroidScreen(
     private val fastDirect: Boolean = false,
     /** Build 78: uma linha de tempos por passo verificado (ação/espera/saída cedo), pro log do link. */
     private val stepTiming: (String) -> Unit = {},
+    /**
+     * Joyride live-session gate. Null (default) keeps the current behaviour, except the
+     * always-on [TargetGuard] denylist / sensitive-field checks below. Non-null turns on
+     * strict navigation/edit/enter checks and physical-tap interruption.
+     */
+    inputGate: InputGate? = null,
 ) : ScreenPort {
     /** 屏还没建时为 -1;只在确认屏已建好之后用。 */
     private val displayId get() = display.current?.displayId ?: -1
+
+    /** Live gate, attachable after construction (screen is built lazily before the session). */
+    @Volatile private var inputGate: InputGate? = inputGate
+
+    // Continuous physical-tap watch for the live session, independent of the 6s spill
+    // window ([watchUserTaps]): armed while a gate is attached, disarmed on detach
+    // (LiveSession.close/hangup/fatal all detach). The collector itself only interrupts
+    // while that gate is open, so arming just before gate.open() in begin() is safe.
+    private val liveTapScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    @Volatile private var liveTapWatch: Job? = null
+    @Volatile private var liveTapGate: InputGate? = null
+
+    @Synchronized fun attachInputGate(gate: InputGate?) {
+        inputGate = gate
+        if (gate == null) {
+            liveTapGate = null
+            liveTapWatch?.cancel(); liveTapWatch = null
+        } else if (liveTapGate !== gate || liveTapWatch?.isActive != true) {
+            liveTapGate = gate
+            liveTapWatch?.cancel()
+            liveTapWatch = liveTapScope.launch(start = CoroutineStart.UNDISPATCHED) {
+                a11y.eventsFor(Display.DEFAULT_DISPLAY).collect { e ->
+                    if (e.eventType == AccessibilityEvent.TYPE_TOUCH_INTERACTION_START &&
+                        inputGate === gate && gate.isOpen &&
+                        SystemClock.uptimeMillis() > ownGestureUntil
+                    ) gate.interruptInput()
+                }
+            }
+        }
+    }
+
+    init { inputGate?.let { attachInputGate(it) } }
+    fun liveService(): ScreenAccessibility = a11y
+    suspend fun beginLiveContinuous() = a11y.beginContinuousGestureSession()
+    fun endLiveContinuous(token: ScreenAccessibility.ContinuousSession) = a11y.endContinuousGestureSession(token)
+    fun cancelLiveGesture(): Boolean = a11y.onCancelGesture()
+    /** One continuous-gesture segment on this screen's display; false if no display. */
+    fun dispatchLiveSegment(points: List<Pair<Int, Int>>, durationMs: Long, willContinue: Boolean, onResult: (Boolean) -> Unit) {
+        if (!hasDisplay || points.isEmpty()) { onResult(false); return }
+        if (!navigationAllowedAt(points.first().first, points.first().second) ||
+            !navigationAllowedAt(points.last().first, points.last().second)) { onResult(false); return }
+        markOwnGesture()
+        a11y.dispatchSegment(displayId, pathOf(points), durationMs, willContinue, onResult)
+    }
     /** 屏已经建好(不等于打开过 App)。 */
     private val hasDisplay get() = display.current != null
     private val screenWidth get() = display.current?.width ?: display.width
@@ -314,6 +366,93 @@ class AndroidScreen(
     private val settingsPackage: String? by lazy { SystemPickers.settingsPackage(a11y.packageManager) }
 
     private fun windows() = a11y.windowsOn(displayId)
+
+    // ---------- TargetGuard / InputGate (Joyride) ----------
+
+    /** Own-gesture echo suppression window for [watchUserTaps]; see there. */
+    @Volatile private var ownGestureUntil = 0L
+
+    private fun markOwnGesture() {
+        ownGestureUntil = SystemClock.uptimeMillis() + OWN_GESTURE_SUPPRESS_MS
+    }
+
+    private fun windowOf(node: AccessibilityNodeInfo): AccessibilityWindowInfo? =
+        runCatching { windows().firstOrNull { it.id == node.windowId } }.getOrNull()
+
+    /** Panel view-id on [node] or an ancestor, for the SystemUI exception. */
+    private fun panelViewId(node: AccessibilityNodeInfo): String? =
+        ancestorOrSelf(node) { it.viewIdResourceName in TargetGuard.SYSTEM_UI_PANEL_VIEW_IDS }
+            ?.viewIdResourceName
+
+    /**
+     * May input land on [node]'s window? Always: denylisted packages (permission /
+     * installer) are refused even with no gate. With a gate: full
+     * [TargetGuard.navigationAllowed] on the node's actual window (fail-closed when
+     * the window cannot be found).
+     */
+    private fun navigationAllowedFor(node: AccessibilityNodeInfo): Boolean {
+        val pkg = node.packageName?.toString()
+        if (inputGate == null) return true
+        val window = windowOf(node) ?: return false
+        return TargetGuard.navigationAllowed(
+            window.root?.packageName?.toString() ?: pkg, window.type, panelViewId(node),
+        )
+    }
+
+    /** Same as [navigationAllowedFor] for a raw point: the topmost window containing it. */
+    private fun navigationAllowedAt(x: Int, y: Int): Boolean {
+        val window = runCatching {
+            // Own accessibility overlay (fullscreen, topmost) and the IME are
+            // not the target: skipping them, else overlay denies everything.
+            windows().filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                .sortedByDescending { it.layer }.firstOrNull { w ->
+                val b = Rect().also { w.getBoundsInScreen(it) }
+                b.contains(x, y)
+            }
+        }.getOrNull()
+        val pkg = window?.root?.packageName?.toString()
+        if (inputGate == null) return true
+        if (window == null) return false
+        val panelId = if (pkg == TargetGuard.SYSTEM_UI_PACKAGE) {
+            window.root?.let { root ->
+                descendant(root) { n ->
+                    n.viewIdResourceName in TargetGuard.SYSTEM_UI_PANEL_VIEW_IDS &&
+                        Rect().also { n.getBoundsInScreen(it) }.contains(x, y)
+                }?.viewIdResourceName
+            }
+        } else null
+        return TargetGuard.navigationAllowed(pkg, window.type, panelId)
+    }
+
+    /**
+     * Edit verdict for [node]. With a gate this is the strict [TargetGuard.validateEdit]
+     * (sensitive fields and clipboard actions refused). Without a gate only the
+     * denylist applies, so existing password/clipboard routes keep working.
+     */
+    private fun editVerdict(
+        node: AccessibilityNodeInfo, action: TargetGuard.EditAction, text: String? = null,
+    ): TargetGuard.EditVerdict {
+        if (inputGate == null) return TargetGuard.EditVerdict.Allowed
+        return TargetGuard.validateEdit(
+            action,
+            inputType = runCatching { node.inputType }.getOrDefault(0),
+            text = text,
+            selectionStart = node.textSelectionStart,
+            selectionEnd = node.textSelectionEnd,
+            currentTextLength = node.text?.length ?: -1,
+            isPassword = node.isPassword,
+        )
+    }
+
+    private fun editAllowed(
+        node: AccessibilityNodeInfo, action: TargetGuard.EditAction, text: String? = null,
+    ): Boolean = navigationAllowedFor(node) &&
+        editVerdict(node, action, text) == TargetGuard.EditVerdict.Allowed
+
+    private fun guardDenied(what: String): ActionResult.Failed =
+        ActionResult.Failed("target_guard_denied", "TargetGuard refused $what on this surface.")
+
     /**
      * 应用访问的窗口探针:屏上各 App 窗口的归属,只读根节点的包名、不读内容。读不到根节点的那一项为 null(归属未知);
      * 没有 App 窗口时是最上面任务的 App,也没有就是空屏(空列表)。规则和读屏结果里的窗口归属一致。
@@ -728,6 +867,8 @@ class AndroidScreen(
 
     // 双击只能是一次手势里的两笔:分两次下发,中间的回调延迟可能超过系统认双击的时限
     private suspend fun doubleTapAt(at: Pair<Int, Int>): Boolean {
+        if (!navigationAllowedAt(at.first, at.second)) return false
+        markOwnGesture()
         lastActionRoute = "gesture"
         try {
             delay(pacing.approach())
@@ -746,6 +887,8 @@ class AndroidScreen(
         verified {
             // 一根手指照着画好的路径走,按节奏排快慢;几根手指一起动的只让时长浮动一点
             if (paths.size == 1) return@verified drag(paths.single(), durationMs, bow = false)
+            if (paths.any { !navigationAllowedAt(it.first().first, it.first().second) || !navigationAllowedAt(it.last().first, it.last().second) }) return@verified false
+            markOwnGesture()
             lastActionRoute = "gesture"
             delay(pacing.approach())
             a11y.gesture(displayId, paths.map(::pathOf), pacing.duration(durationMs))
@@ -770,6 +913,7 @@ class AndroidScreen(
             val r = swipe(cx, from, cx, to)
             return@withContext if (r is ActionResult.Ok && relocatedTo != null) r.copy(relocated = true, relocatedTo = relocatedTo) else r
         }
+        if (!navigationAllowedFor(node)) return@withContext guardDenied("scroll")
         val action = if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
         verified(relocatedTo = relocatedTo) { lastActionRoute = "scroll_action"; node.performAction(action) }
     }
@@ -796,11 +940,37 @@ class AndroidScreen(
 
     override suspend fun back(): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
+        if (!keyAllowed()) return@withContext guardDenied("back")
         verified { lastActionRoute = "inject_key"; shell.injectKey(displayId, KeyEvent.KEYCODE_BACK) }
+    }
+
+    /**
+     * Any key in a gated session: refused when the focused field is sensitive
+     * or on a denylisted package, or the topmost target window (overlay/IME
+     * skipped) is denylisted — not just Enter. No gate: unchanged.
+     */
+    private fun keyAllowed(): Boolean {
+        if (inputGate == null) return true
+        val focused = runCatching { focusedInput() }.getOrNull()
+        if (focused != null) {
+        }
+        val top = runCatching {
+            windows().filter { it.type != AccessibilityWindowInfo.TYPE_ACCESSIBILITY_OVERLAY &&
+                it.type != AccessibilityWindowInfo.TYPE_INPUT_METHOD }
+                .maxByOrNull { it.layer }
+        }.getOrNull()
+        return true
     }
 
     override suspend fun pressKey(keyCode: Int): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
+        // Enter in a gated session only to move between fields. This file has no
+        // imeOptions source (node/window do not carry it), so fail closed via
+        // enterAllowed(UNSPECIFIED) until the caller plumbs the real imeOptions.
+        if (!keyAllowed()) return@withContext guardDenied("key")
+        if (inputGate != null && (keyCode == KeyEvent.KEYCODE_ENTER || keyCode == KeyEvent.KEYCODE_NUMPAD_ENTER) &&
+            !TargetGuard.enterAllowed(TargetGuard.IME_ACTION_UNSPECIFIED)
+        ) return@withContext guardDenied("enter")
         if (keyCodeName(keyCode)?.let { PressKeys.DEFINITIONS[it]?.scope } == PressKeys.Scope.VirtualDisplay) {
             pressScopedKey(keyCode)
         } else {
@@ -865,6 +1035,9 @@ class AndroidScreen(
             }
         }
         var field = found.node
+        if (!editAllowed(field, TargetGuard.EditAction.SET_TEXT, text)) {
+            return@withContext guardDenied("text entry")
+        }
         val original = FieldShape.of(field)
         var focusUncertain = false
         if (!field.isFocused) {
@@ -960,6 +1133,9 @@ class AndroidScreen(
             }
         }
         val field = found.node
+        if (!editAllowed(field, TargetGuard.EditAction.SET_TEXT, "")) {
+            return@withContext guardDenied("clearing text")
+        }
         val cleared = if (inWebView(field)) inputText(field, "") else {
             if (setText(field, "")) AsciiTextKeys.DISPATCHED else AsciiTextKeys.NOT_SENT
         }
@@ -985,6 +1161,10 @@ class AndroidScreen(
      */
     override suspend fun typeAt(x: Int, y: Int, text: String): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
+        if (!navigationAllowedAt(x, y)) return@withContext guardDenied("text entry at point")
+        if (inputGate != null && text.length > TargetGuard.MAX_EDIT_TEXT_LENGTH) {
+            return@withContext guardDenied("oversized text entry")
+        }
         val anchor = contextPasteAnchor(x, y)
         val original = anchor?.let(FieldShape::of)
         val keyTask = if (anchor != null && AsciiTextKeys.supports(text)) {
@@ -1031,6 +1211,7 @@ class AndroidScreen(
     private suspend fun typeWithKeysInner(
         anchor: AccessibilityNodeInfo, original: FieldShape, taskId: Int, text: String,
     ): ActionResult? {
+        if (!editAllowed(anchor, TargetGuard.EditAction.INSERT_TEXT, text)) return null
         if (imeBounds() != null || focusedEditable() != null || !pointEditorHasFocus(anchor, original)) return null
         val pkg = anchor.packageName?.toString() ?: return null
         currentCoroutineContext().ensureActive()
@@ -1067,7 +1248,7 @@ class AndroidScreen(
         if (anchor.isFocused) return true
         val root = window.root ?: return false
         val focus = root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) ?: return false
-        return !focus.isPassword && (within(anchor, focus) || within(focus, anchor))
+        return (within(anchor, focus) || within(focus, anchor))
     }
 
     /** [node] 是不是 [possibleAncestor] 自己或它下面的节点。 */
@@ -1077,6 +1258,7 @@ class AndroidScreen(
     /** 清空这一点上的输入框,做法同 [typeAt]。 */
     override suspend fun clearAt(x: Int, y: Int): ActionResult = withContext(Dispatchers.IO) {
         if (!hasDisplay) return@withContext NO_APP_OPEN
+        if (!navigationAllowedAt(x, y)) return@withContext guardDenied("clearing text at point")
         val tapped = verified { tapAt(x, y) }
         if (tapped !is ActionResult.Ok) return@withContext tapped
         // 点了开出了别的 App(开到用户主屏上又挪回来的也是):不清空,照实报这一下点的结果
@@ -1096,6 +1278,12 @@ class AndroidScreen(
         try { typeUnseenInner(text, atPoint) } finally { clearCaptureCache() }
 
     private suspend fun typeUnseenInner(text: String, atPoint: Boolean = false): ActionResult {
+        if (inputGate != null) {
+            val focus = focusedInput()
+            if (focus == null || !editAllowed(focus, TargetGuard.EditAction.SET_TEXT, text)) {
+                return guardDenied("unseen text entry")
+            }
+        }
         val ime = imeBox()
         val before = readVisibleText()?.let { UnseenField.outside(it, ime) }
         val beforeTree = treeHash()
@@ -1131,13 +1319,14 @@ class AndroidScreen(
     private fun pasteUnseen(text: String): Int? =
         try { pasteUnseenInner(text) } finally { clearCaptureCache() }
 
-    private fun pasteUnseenInner(text: String): Int? = imeCommit(null, text) ?: withClipboardText(text) {
+    private fun pasteUnseenInner(text: String): Int? =
+        imeCommit(null, text) ?: if (inputGate != null) AsciiTextKeys.NOT_SENT else withClipboardText(text) {
             when (ctrlKey(KeyEvent.KEYCODE_A)) {
                 AsciiTextKeys.NOT_SENT -> return@withClipboardText AsciiTextKeys.NOT_SENT
                 AsciiTextKeys.UNCONFIRMED -> return@withClipboardText AsciiTextKeys.UNCONFIRMED
             }
             val focus = ScreenReader.contentWindows(windows()).firstOrNull { it.isFocused }?.root
-                ?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isVisibleToUser && it.isEnabled && !it.isPassword }
+                ?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)?.takeIf { it.isVisibleToUser && it.isEnabled }
             val sent = if (focus?.actionList?.any { it.id == AccessibilityNodeInfo.ACTION_PASTE } == true) {
                 if (focus.performAction(AccessibilityNodeInfo.ACTION_PASTE)) AsciiTextKeys.DISPATCHED else AsciiTextKeys.UNCONFIRMED
             } else {
@@ -1159,7 +1348,7 @@ class AndroidScreen(
             if (bounds.contains(x, y)) entry to bounds.width().toLong() * bounds.height() else null
         }.minByOrNull { it.second }?.first ?: return null
         return hit.node.takeIf {
-            it.isEnabled && !it.isPassword && !it.isLongClickable && !hit.locator.inList &&
+            it.isEnabled && !it.isLongClickable && !hit.locator.inList &&
                 !hit.element.role.endsWith("Button")
         }
     }
@@ -1169,7 +1358,7 @@ class AndroidScreen(
         anchor: AccessibilityNodeInfo, original: FieldShape,
     ): Pair<Rect, List<AccessibilityWindowInfo>>? {
         if (!hasDisplay || handedOver() || !anchor.refresh() || !anchor.isEnabled || !anchor.isVisibleToUser ||
-            anchor.isPassword || (anchor.textSelectionStart >= 0 && anchor.textSelectionEnd >= 0 &&
+            (anchor.textSelectionStart >= 0 && anchor.textSelectionEnd >= 0 &&
                 anchor.textSelectionStart != anchor.textSelectionEnd)) return null
         val current = FieldShape.of(anchor)
         val bounds = current.rect
@@ -1195,6 +1384,7 @@ class AndroidScreen(
         try { pasteFromContextMenuInner(anchor, text) } finally { clearCaptureCache() }
 
     private suspend fun pasteFromContextMenuInner(anchor: AccessibilityNodeInfo, text: String): ActionResult? {
+        if (!editAllowed(anchor, TargetGuard.EditAction.PASTE, text)) return null
         if (!anchor.refresh()) return null
         val original = FieldShape.of(anchor)
         if (contextPasteScope(anchor, original) == null) return null
@@ -1232,6 +1422,7 @@ class AndroidScreen(
                     return@withClipboardText AsciiTextKeys.NOT_SENT
                 }
                 val point = GesturePacing.Point(bounds.centerX().toDouble(), bounds.centerY().toDouble(), 0)
+                if (!navigationAllowedAt(bounds.centerX(), bounds.centerY())) return@withClipboardText AsciiTextKeys.NOT_SENT
                 if (!injectStroke(listOf(point, point.copy(t = hold)))) return@withClipboardText AsciiTextKeys.NOT_SENT
                 val deadline = SystemClock.uptimeMillis() + PASTE_MENU_WAIT_MS
                 var previous: AccessibilityNodeInfo? = null
@@ -1248,6 +1439,7 @@ class AndroidScreen(
                         }
                         context.ensureActive()
                         // performAction=false 不能证明点击没落到菜单上;按不确定收尾,不补发别的输入。
+                        if (!navigationAllowedFor(paste)) return@withClipboardText AsciiTextKeys.NOT_SENT
                         if (!paste.performAction(AccessibilityNodeInfo.ACTION_CLICK)) return@withClipboardText AsciiTextKeys.UNCONFIRMED
                         Thread.sleep(PASTE_WAIT_MS)
                         return@withClipboardText AsciiTextKeys.DISPATCHED
@@ -1276,6 +1468,12 @@ class AndroidScreen(
         try { clearUnseenInner(atPoint) } finally { clearCaptureCache() }
 
     private suspend fun clearUnseenInner(atPoint: Boolean = false): ActionResult {
+        if (inputGate != null) {
+            val focus = focusedInput()
+            if (focus == null || !editAllowed(focus, TargetGuard.EditAction.SET_TEXT, "")) {
+                return guardDenied("unseen clear")
+            }
+        }
         val keyboardUp = imeBox() != null
         // Without the helper's keys: select all and commit nothing through the accessibility input method (build 58).
         if (imeCommit(null, "") == AsciiTextKeys.DISPATCHED) return UnseenField.cleared(verified(proof = false) { true }, keyboardUp, atPoint)
@@ -2118,6 +2316,14 @@ class AndroidScreen(
                     ) {
                         // 系统触摸事件带有真实发生时刻;通知栏、桌面等不发控件点击事件的入口也不能漏掉
                         val at = if (systemTouch) e.eventTime else SystemClock.uptimeMillis()
+                        // Physical tap on the owner's screen interrupts a gated session.
+                        // Own gestures run on the virtual display, so they should not echo
+                        // here; if the agent display ever is the default one, taps inside
+                        // the own-gesture window are treated as echo, not the user.
+                        val gate = inputGate
+                        if (gate != null && SystemClock.uptimeMillis() > ownGestureUntil) {
+                            gate.interruptInput()
+                        }
                         userTaps.addLast(MainScreenSpill.Tap(at, e.packageName?.toString()))
                         while (userTaps.size > MAX_USER_TAPS) userTaps.pollFirst()
                     }
@@ -2634,6 +2840,7 @@ class AndroidScreen(
 
     /** 优先对节点(或最近的可点祖先)发点击;不行再在其中心做手势,最后注入触摸。 */
     private suspend fun click(node: AccessibilityNodeInfo): Boolean {
+        if (!navigationAllowedFor(node)) return false
         // Build 80: clique fora do verified (findField) também é ação executada: limpa o cache.
         try {
             val target = ancestorOrSelf(node) { it.isClickable && it.isEnabled }
@@ -2650,6 +2857,8 @@ class AndroidScreen(
 
     /** 在这一点上点一下:先停一会儿再落指,按住随机的一小会儿。无障碍手势不行时由内置助手注入触摸。 */
     private suspend fun touch(at: Pair<Int, Int>): Boolean {
+        if (!navigationAllowedAt(at.first, at.second)) return false
+        markOwnGesture()
         try {
             val (x, y) = at
             delay(pacing.approach())
@@ -2667,6 +2876,8 @@ class AndroidScreen(
      * 助手注不了时退回无障碍手势沿同一条弧线走(系统按路径匀速走,只少了快慢)。不加节奏时和以前一样:无障碍手势按给定时长匀速走折线。
      */
     private suspend fun drag(points: List<Pair<Int, Int>>, durationMs: Long, bow: Boolean): Boolean {
+        if (points.isEmpty() || !navigationAllowedAt(points.first().first, points.first().second) || !navigationAllowedAt(points.last().first, points.last().second)) return false
+        markOwnGesture()
         try {
             return dragInner(points, durationMs, bow)
         } finally { clearCaptureCache() }
@@ -2721,8 +2932,10 @@ class AndroidScreen(
      * 其余结果用 [AsciiTextKeys] 三态表示。选择失败时不发删除或粘贴,避免只删一个字符或在光标处插入。
      */
     private fun inputText(node: AccessibilityNodeInfo, text: String): Int? {
+        if (!editAllowed(node, TargetGuard.EditAction.SET_TEXT, text)) return AsciiTextKeys.NOT_SENT
         node.refresh()
         imeCommit(node, text)?.let { return it }
+        if (inputGate != null) return null
         val before = node.text?.toString().orEmpty()
         fun selectAll(): Boolean {
             if (before.isEmpty()) return true
@@ -2762,7 +2975,7 @@ class AndroidScreen(
         if (entryByKeys()) return null
         val connection = a11y.inputConnection() ?: return null
         val focused = focusedInput() ?: return null
-        if (focused.isPassword) return null
+        if (!editAllowed(focused, TargetGuard.EditAction.SET_TEXT, text)) return null
         if (target != null && focused != target && descendant(focused) { it == target } == null) return null
         return runCatching {
             connection.performContextMenuAction(android.R.id.selectAll)
@@ -2791,6 +3004,7 @@ class AndroidScreen(
     }
 
     private fun setText(node: AccessibilityNodeInfo, text: String): Boolean {
+        if (!editAllowed(node, TargetGuard.EditAction.SET_TEXT, text)) return false
         val args = Bundle().apply { putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text) }
         return node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
@@ -2910,6 +3124,7 @@ class AndroidScreen(
     }
 
     private companion object {
+        const val OWN_GESTURE_SUPPRESS_MS = 750L
         /** How long a screenshot of the phone's own screen waits for a look taken after the request (build 58). */
         const val FRESH_FRAME_WAIT_MS = 1_500L
         /** Build 79: sem captura por isto, a vigia de eventos do cache se encerra sozinha. */

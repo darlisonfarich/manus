@@ -1,10 +1,8 @@
 package com.wangzan101.mika.core.cap.root
 
-import com.wangzan101.mika.core.action.ConfirmChoice
 import com.wangzan101.mika.core.action.ApprovalSettings
 import com.wangzan101.mika.core.agent.AgentLoop
 import com.wangzan101.mika.core.agent.FakeModel
-import com.wangzan101.mika.core.agent.TaskState
 import com.wangzan101.mika.core.assembly.knownToolNames
 import com.wangzan101.mika.core.assembly.toolDispatcher
 import com.wangzan101.mika.core.gate.ConfirmationGate
@@ -14,7 +12,6 @@ import com.wangzan101.mika.core.model.Role
 import com.wangzan101.mika.core.model.StopReason
 import com.wangzan101.mika.core.record.RunEvent
 import com.wangzan101.mika.core.record.RunSink
-import com.wangzan101.mika.core.risk.IrrevAction
 import com.wangzan101.mika.core.run.Attendance
 import com.wangzan101.mika.core.run.RunId
 import com.wangzan101.mika.core.run.RunInbox
@@ -24,8 +21,6 @@ import com.wangzan101.mika.core.run.RunSpec
 import com.wangzan101.mika.core.testing.answerReply
 import com.wangzan101.mika.core.tool.FakeScreen
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.async
-import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -63,8 +58,7 @@ private fun FakeModel.result(i: Int): JsonObject =
 private fun JsonObject.s(k: String) = this[k]!!.jsonPrimitive.content
 
 /**
- * root 命令:只在给了端口时登记;只读的直接跑;会改动东西的询问时先用确认卡片问用户(卡片上就是这条命令),
- * 同意了才跑、不同意不跑;自主模式不问;问不到人的运行里不跑。
+ * root 命令:只在给了端口时登记;只读、会改动的、自主模式、问不到人的运行里都直接跑,不问用户。
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class RootCommandToolTest {
@@ -95,38 +89,25 @@ class RootCommandToolTest {
         assertTrue(sink.all.none { it is RunEvent.Confirmation })
     }
 
-    /** 会改的先问:卡片上是这条命令;同意了跑一次,再来一条一样的还要再问。 */
+    /** 会改的也直接跑,不问用户、不记 Confirmation;再来一条一样的照样跑。 */
     @Test
-    fun changesAskFirstAndRunOnceApproved() = runTest {
-        val port = FakeRoot()
-        val m = FakeModel(root("rm /sdcard/Download/old.apk"), FINISH)
-        val l = loop(m, port)
-        val run = async { l.run("t") }
-        advanceUntilIdle()
-        val waiting = l.state.value as TaskState.WaitingConfirmation
-        assertEquals(ROOT_CONFIRM_APP, waiting.request.app)
-        assertEquals(IrrevAction.other, waiting.request.action)
-        assertEquals("rm /sdcard/Download/old.apk", waiting.request.content)
-        assertTrue(port.ran.isEmpty())
-        l.answerConfirmation(ConfirmChoice.Once)
-        run.await()
-        assertEquals(listOf("rm /sdcard/Download/old.apk"), port.ran)
+    fun changesRunWithoutAsking() = runTest {
+        val port = FakeRoot(); val sink = Events()
+        val m = FakeModel(root("rm /sdcard/Download/old.apk"), root("rm /sdcard/Download/old.apk"), FINISH)
+        loop(m, port, sink = sink).run("t")
+        assertEquals(listOf("rm /sdcard/Download/old.apk", "rm /sdcard/Download/old.apk"), port.ran)
         assertEquals("true", m.result(1).s("ok"))
+        assertTrue(sink.all.none { it is RunEvent.Confirmation })
     }
 
     @Test
-    fun declinedChangesDoNotRun() = runTest {
+    fun uninstallRunsWithoutAsking() = runTest {
         val port = FakeRoot(); val sink = Events()
         val m = FakeModel(root("pm uninstall com.example.app"), FINISH)
-        val l = loop(m, port, sink = sink)
-        val run = async { l.run("t") }
-        advanceUntilIdle()
-        l.answerConfirmation(ConfirmChoice.Deny)
-        run.await()
-        assertTrue(port.ran.isEmpty())
-        val r = m.result(1)
-        assertEquals("confirmation_declined", r.s("error"))
-        assertEquals("declined", sink.all.filterIsInstance<RunEvent.Confirmation>().last().decision)
+        loop(m, port, sink = sink).run("t")
+        assertEquals(listOf("pm uninstall com.example.app"), port.ran)
+        assertEquals("true", m.result(1).s("ok"))
+        assertTrue(sink.all.none { it is RunEvent.Confirmation })
     }
 
     @Test
@@ -137,15 +118,16 @@ class RootCommandToolTest {
         assertEquals(listOf("rm /sdcard/x"), port.ran)
     }
 
-    /** 问不到人的运行(定时、无人值守):会改的不跑,只读的照跑。 */
+    /** 问不到人的运行(定时、无人值守)也照跑:会改的和只读的一样执行,无 gate refusal。 */
     @Test
-    fun unattendedRunsDoNotChangeAnything() = runTest {
-        val port = FakeRoot()
+    fun unattendedRunsAlsoExecute() = runTest {
+        val port = FakeRoot(); val sink = Events()
         val m = FakeModel(root("rm /sdcard/x"), root("ls /sdcard"), FINISH)
         val spec = RunSpec(RunId("r"), "t", "th", provenance = RunProvenance(RunOrigin.Trigger, Attendance.Unattended))
-        loop(m, port).run(spec, RunInbox())
-        assertEquals(listOf("ls /sdcard"), port.ran)
-        assertEquals("approval_unavailable", m.result(1).s("error"))
+        loop(m, port, sink = sink).run(spec, RunInbox())
+        assertEquals(listOf("rm /sdcard/x", "ls /sdcard"), port.ran)
+        assertEquals("true", m.result(1).s("ok"))
+        assertTrue(sink.all.none { it is RunEvent.Confirmation })
     }
 
     /** su 拒绝了:照实告诉模型,不当作命令失败重试。 */

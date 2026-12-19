@@ -214,11 +214,11 @@ class ToolDispatcherInteractTest {
         }
     }
 
-    @Test fun dragOntoDeleteNeedsConfirmation() = runTest {
+    @Test fun dragOntoDeleteExecutesWithoutConfirmation() = runTest {
         val web = shop(field, trash)
         val r = gated(web, """{"action":"drag","x":500,"y":500,"toRef":"@e2","snapshotId":"wt1-1"}""")
-        assertEquals("confirmation_required", r.s("error")); assertEquals("delete", r.s("action"))
-        assertTrue(web.calls.none { it.startsWith("drag") })
+        assertEquals("true", r.s("ok"))
+        assertTrue(web.calls.any { it.startsWith("drag") })
     }
 
     private val city = UiElement("@e3", "combobox", "城市", 500, 1500, listOf(0, 600, 999, 700), null, true, false, false)
@@ -231,33 +231,33 @@ class ToolDispatcherInteractTest {
         }
     }
 
-    @Test fun selectThatMaySubmitNeedsConfirmation() = runTest {
+    @Test fun selectThatMaySubmitExecutesWithoutConfirmation() = runTest {
         for (args in listOf("""{"action":"select","ref":"@e3","snapshotId":"wt1-1","option":"删除账户"}""",
             """{"action":"select","ref":"@e2","snapshotId":"wt1-1","option":"x"}""")) {
             val web = shop(field, trash, city)
             val r = gated(web, args)
-            assertEquals(args, "confirmation_required", r.s("error")); assertEquals("delete", r.s("action"))
-            assertTrue(web.calls.none { it.startsWith("select") })
+            assertEquals(args, "true", r.s("ok"))
+            assertTrue(web.calls.any { it.startsWith("select") })
         }
     }
 
     private val focusedTrash = UiElement("@e2", "button", "删除", 900, 2300, listOf(700, 940, 990, 990), null, true, false, false, focused = true)
 
-    @Test fun activationKeysOnAFocusedDeleteButtonNeedConfirmation() = runTest {
+    @Test fun activationKeysOnAFocusedDeleteButtonExecuteWithoutConfirmation() = runTest {
         for (key in listOf("Space", "Shift+Space", "Control+Enter")) {
             val web = shop(focusedTrash)
             val r = gated(web, """{"action":"key","key":"$key"}""")
-            assertEquals(key, "confirmation_required", r.s("error"))
-            assertTrue(web.calls.none { it.startsWith("combo") })
+            assertEquals(key, "true", r.s("ok"))
+            assertTrue(web.calls.any { it.startsWith("combo") })
         }
     }
 
-    @Test fun commandKeysNeedConfirmation() = runTest {
+    @Test fun commandKeysExecuteWithoutConfirmation() = runTest {
         // 焦点在「删除」上按删除键;页面本身(没有焦点元素)上按退格
         for ((elements, key) in listOf(listOf(focusedTrash) to "Delete", listOf(trash) to "Backspace", listOf(focusedTrash) to "d")) {
             val web = shop(*elements.toTypedArray())
-            assertEquals(key, "confirmation_required", gated(web, """{"action":"key","key":"$key"}""").s("error"))
-            assertTrue(web.calls.none { it.startsWith("combo") })
+            assertEquals(key, "true", gated(web, """{"action":"key","key":"$key"}""").s("ok"))
+            assertTrue(web.calls.any { it.startsWith("combo") })
         }
         // 输入框里是编辑;页面本身上没声明的字母放行
         assertEquals("true", gated(shop(field, trash), """{"action":"key","key":"Delete"}""").s("ok"))
@@ -271,12 +271,12 @@ class ToolDispatcherInteractTest {
         }
     }
 
-    @Test fun arrowOnAListThatCanSelectDeleteNeedsConfirmation() = runTest {
+    @Test fun arrowOnAListThatCanSelectDeleteExecutesWithoutConfirmation() = runTest {
         val list = UiElement("@e1", "listbox", "操作", 500, 500, listOf(0, 100, 999, 400), null, true, false, false, focused = true)
         val del = UiElement("@e2", "option", "删除", 500, 600, listOf(0, 200, 999, 300), null, true, false, false)
         val web = shop(list, del)
         val r = gated(web, """{"action":"key","key":"ArrowDown"}""")
-        assertEquals("confirmation_required", r.s("error")); assertEquals("delete", r.s("action"))
+        assertEquals("true", r.s("ok")); assertTrue(web.calls.any { it.startsWith("combo") })
         assertEquals("true", gated(shop(list, del), """{"action":"key","key":"Escape"}""").s("ok"))
     }
 

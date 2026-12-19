@@ -8,6 +8,11 @@ import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import android.app.job.JobInfo
+import android.app.job.JobParameters
+import android.app.job.JobScheduler
+import android.app.job.JobService
+import android.content.ComponentName
 
 /**
  * O que o vigia do link faz quando o alarme dele toca (build 61). Puro, para as decisões rodarem na JVM.
@@ -20,13 +25,155 @@ import android.os.SystemClock
 internal object LinkWatchdogPlan {
     enum class Fire { NUDGE, RESUME, END }
 
+    /** Build 86: ilegível (Unknown) NÃO é ausência — nunca encerra as camadas por erro de leitura. */
+    enum class PairingPresence { Paired, Absent, Unknown }
+
     const val INTERVAL_MS = 2 * 60_000L
 
-    fun onFire(serviceAlive: Boolean, linkEnabled: Boolean, hasPairing: Boolean): Fire = when {
-        !linkEnabled || !hasPairing -> Fire.END
+    fun onFire(serviceAlive: Boolean, linkEnabled: Boolean, presence: PairingPresence): Fire = when {
+        !linkEnabled || presence == PairingPresence.Absent -> Fire.END
         serviceAlive -> Fire.NUDGE
         else -> Fire.RESUME
     }
+
+    /** Zumbi real: started=true mas supervisor/executor morto NÃO é vivo. */
+    fun isLiveState(destroyed: Boolean, started: Boolean, hasSupervisor: Boolean, executorAlive: Boolean): Boolean =
+        !destroyed && started && hasSupervisor && executorAlive
+
+    /** Job periódico: só (re)agenda se ausente ou constraint velha — reagendar adia o fire. */
+    fun shouldScheduleJob(exists: Boolean, periodic: Boolean, persisted: Boolean, networkRequired: Boolean,
+                          periodMs: Long = LinkRescueJob.PERIOD_MS, componentOk: Boolean = true,
+                          charging: Boolean = false, idle: Boolean = false,
+                          flexMs: Long = LinkRescueJob.FLEX_MS): Boolean =
+        !exists || !periodic || !persisted || networkRequired || periodMs != LinkRescueJob.PERIOD_MS ||
+            !componentOk || charging || idle || flexMs != LinkRescueJob.FLEX_MS
+
+    /** Rodada 4: ação de subida — só connect explícito do usuário força; resume automático não. */
+    enum class StartKind { USER_CONNECT, AUTO_RESUME, SYSTEM }
+    fun beginForce(kind: StartKind): Boolean = kind == StartKind.USER_CONNECT
+    /** Callback de resgate só age na geração que o armou (Stop/disconnect incrementa). */
+    fun rescueCallbackActs(gen: Long, currentGen: Long, destroyed: Boolean, linkEnabled: Boolean): Boolean =
+        gen == currentGen && !destroyed && linkEnabled
+    /** Restart só derruba o link atual se o begin seguinte já é devido (ou force). */
+    fun restartMayTeardown(force: Boolean, failures: Int, lastFailureMs: Long, nowMs: Long): Boolean =
+        force || beginDue(failures, lastFailureMs, nowMs)
+    /** Rodada5-1: evento de supervisor/launcher antigo (geração != atual) é ignorado. */
+    fun linkEventActs(eventGen: Long, currentGen: Long): Boolean = eventGen > 0 && eventGen == currentGen
+    /** Rodada6-1: gate+efeito no MESMO lock (reentrante): teardown avança a geração sob o
+     * lock, então evento antigo ou roda inteiro antes, ou recheck dentro falha — sem TOCTOU. */
+    class LinkEventGate {
+        val lock = Any()
+        @Volatile var generation = 0L; private set
+        fun next(): Long = synchronized(lock) { ++generation }
+        fun invalidate(): Long = synchronized(lock) { ++generation }
+        fun <T> runIf(gen: Long, effect: () -> T): T? = synchronized(lock) {
+            if (linkEventActs(gen, generation)) effect() else null
+        }
+        fun acts(gen: Long): Boolean = synchronized(lock) { linkEventActs(gen, generation) }
+    }
+    /** Rodada6-2: retorno bloqueado (espaçado/beginInFlight/rescuePending) limpa bypass
+     * velho; recém-armado no mesmo fluxo (retry/begin imediato vai consumir) preserva. */
+    fun clearBypassOnBlockedReturn(justArmedSameFlow: Boolean): Boolean = !justArmedSameFlow
+    const val FORCE_RETRY_DELAY_MS = 5_000L
+    const val FORCE_RETRY_MAX = 36 // 3 min = TTL do rescuePending
+    /** START force perdido p/ beginInFlight/rescuePending agenda retry force (dedup+teto). */
+    fun scheduleForceRetry(force: Boolean, beginInFlight: Boolean, rescuePending: Boolean,
+                           alreadyScheduled: Boolean, attempts: Int): Boolean =
+        force && (beginInFlight || rescuePending) && !alreadyScheduled && attempts < FORCE_RETRY_MAX
+
+    /** Rodada7-1: estado do retry force com token de geração. Teto não envenena:
+     * STOP/onDestroy = cancel() (token morre, callback pendente não sobrevive
+     * STOP->START, attempts zeram); último retry do teto reseta ao disparar;
+     * saudável observado reseta. Sem isso attempts=MAX travava force p/ sempre. */
+    class ForceRetryGate {
+        var attempts = 0; private set
+        var scheduled = false; private set
+        private var generation = 0L
+        /** Token do retry agendado, ou null (dedup/teto/sem bloqueio). */
+        @Synchronized fun trySchedule(blocked: Boolean): Long? {
+            if (!scheduleForceRetry(true, blocked, false, scheduled, attempts)) return null
+            scheduled = true; attempts++; return generation
+        }
+        /** Callback disparou: false = cancelado (STOP/destroy) — não age. Último do
+         * teto ou desbloqueado/saudável reseta o orçamento p/ episódio futuro. */
+        @Synchronized fun onFire(token: Long, stillBlocked: Boolean, healthy: Boolean): Boolean {
+            if (token != generation) return false
+            scheduled = false
+            if (healthy || !stillBlocked || attempts >= FORCE_RETRY_MAX) attempts = 0
+            return true
+        }
+        @Synchronized fun cancel() { generation++; scheduled = false; attempts = 0 }
+        @Synchronized fun noteHealthy() { attempts = 0 }
+    }
+    /** Rodada5-2: bypass do TTL só vale na janela curta após expirar; velho é descartado. */
+    const val RESCUE_BYPASS_TTL_MS = 30_000L
+    fun rescueBypassUsable(armedAtMs: Long, nowMs: Long): Boolean =
+        armedAtMs > 0 && nowMs - armedAtMs in 0..RESCUE_BYPASS_TTL_MS
+    /** Rodada5-3: started zumbi (supervisor parado/ausente ou executor morto) reinicia;
+     * START força, RESUME/SYSTEM respeita beginDue (restartLink sem force). */
+    enum class StartAction { BEGIN, RESTART_FORCE, RESTART_SPACED, KEEP }
+    fun startAction(started: Boolean, supervisorAlive: Boolean, executorAlive: Boolean, kind: StartKind): StartAction = when {
+        !started -> StartAction.BEGIN
+        supervisorAlive && executorAlive -> StartAction.KEEP
+        kind == StartKind.USER_CONNECT -> StartAction.RESTART_FORCE
+        else -> StartAction.RESTART_SPACED
+    }
+    const val SPACED_REARM_MS = 15 * 60_000L
+
+    const val RESCUE_PENDING_TTL_MS = 3 * 60_000L
+    fun rescuePendingActive(sinceMs: Long, nowMs: Long): Boolean =
+        sinceMs > 0 && nowMs - sinceMs in 0..RESCUE_PENDING_TTL_MS
+    fun isLiveState(destroyed: Boolean, started: Boolean, hasSupervisor: Boolean, executorAlive: Boolean,
+                    rescueSinceMs: Long, nowMs: Long): Boolean =
+        !destroyed && (rescuePendingActive(rescueSinceMs, nowMs) ||
+            isLiveState(destroyed, started, hasSupervisor, executorAlive))
+
+    /** Falha permanente de begin espaça (30s..15min), não gira a cada fire de 2 min p/ sempre. */
+    fun beginRetryDelayMs(failures: Int): Long =
+        if (failures <= 0) 0 else minOf(15 * 60_000L, 30_000L shl minOf(failures - 1, 5))
+    fun beginDue(failures: Int, lastFailureMs: Long, nowMs: Long): Boolean =
+        failures <= 0 || lastFailureMs <= 0 || nowMs < lastFailureMs ||
+            nowMs - lastFailureMs >= beginRetryDelayMs(failures)
+
+    /** Seam de efeito: onWatchdog despacha por aqui; teste conta resume/nudge/end reais. */
+    fun dispatchFire(fire: Fire, nudge: () -> Unit, resume: () -> Unit, end: () -> Unit) {
+        when (fire) { Fire.NUDGE -> nudge(); Fire.RESUME -> resume(); Fire.END -> end() }
+    }
+
+    /** Espaçamento Unknown/terminal com estado (streak/reset/job bypass), usado pelo serviço. */
+    class SpacedGate {
+        var streak = 0; private set
+        var lastAttemptMs = 0L; private set
+        /** true = pode tentar agora. Job sempre pode (bypass); condição espaçável conta streak. */
+        fun attempt(nowMs: Long, fromJob: Boolean, spacedCondition: Boolean): Boolean {
+            if (!spacedCondition) { streak = 0; return true }
+            if (!fromJob && !spacedAttemptDue(lastAttemptMs, nowMs, streak)) return false
+            streak++; lastAttemptMs = nowMs; return true
+        }
+    }
+
+    /** Unknown/terminal persistente: tentativas espaçadas p/ cadência do job (15 min). */
+    fun spacedAttemptDue(lastAttemptMs: Long, nowMs: Long, streak: Int): Boolean =
+        streak < 3 || lastAttemptMs == 0L || nowMs - lastAttemptMs >= 15 * 60_000L || nowMs < lastAttemptMs
+
+    fun onFire(serviceAlive: Boolean, linkEnabled: Boolean, hasPairing: Boolean): Fire =
+        onFire(serviceAlive, linkEnabled, if (hasPairing) PairingPresence.Paired else PairingPresence.Absent)
+
+    /** Build 86, seam puro do job/cancelamentos: o que cada disparo/morte faz com as camadas. */
+    enum class LayerAction { RESCHEDULE_JOB, ARM_WATCHDOG, RESUME_OR_NUDGE, CANCEL_ALL, KEEP }
+
+    fun onJobFire(serviceAlive: Boolean, linkEnabled: Boolean, presence: PairingPresence): Set<LayerAction> =
+        if (onFire(serviceAlive, linkEnabled, presence) == Fire.END) setOf(LayerAction.CANCEL_ALL)
+        else setOf(LayerAction.RESCHEDULE_JOB, LayerAction.ARM_WATCHDOG, LayerAction.RESUME_OR_NUDGE)
+
+    /** Morte limpa do serviço não cancela o resgate; só disconnect/link-off/sem-pareamento cancela. */
+    fun onServiceDeath(linkEnabled: Boolean, presence: PairingPresence): Set<LayerAction> =
+        if (!linkEnabled || presence == PairingPresence.Absent) setOf(LayerAction.CANCEL_ALL)
+        else setOf(LayerAction.KEEP, LayerAction.RESCHEDULE_JOB, LayerAction.ARM_WATCHDOG)
+
+    /** Estado terminal do supervisor (NOT_PAIRED/INVALID) não cancela: pareamento pode voltar. */
+    fun onTerminalState(): Set<LayerAction> = setOf(LayerAction.KEEP, LayerAction.RESCHEDULE_JOB, LayerAction.ARM_WATCHDOG)
+
 
     /** O alarme exato quando o sistema deixa (Android 11, permissão de alarme exato ou app fora da otimização de bateria). */
     fun exact(sdk: Int, canScheduleExact: () -> Boolean): Boolean = sdk < Build.VERSION_CODES.S || canScheduleExact()
@@ -68,7 +215,9 @@ internal class LinkCpuHold(context: Context, private val note: (String) -> Unit)
 
     @Synchronized fun release() {
         lock?.let { wake -> runCatching { if (wake.isHeld) wake.release() } }
-        LinkWatchdog.cancel(app)
+        // Build 85: soltar a trava NÃO cancela o vigia. Ele é independente do ciclo de vida do
+        // serviço/trava; só acaba em disconnect explícito ou link desligado/sem pareamento
+        // (decisão no disparo, LinkWatchdogPlan.onFire -> END).
         val started = since ?: return
         since = null
         val heldMs = SystemClock.elapsedRealtime() - started
@@ -76,7 +225,7 @@ internal class LinkCpuHold(context: Context, private val note: (String) -> Unit)
         GadgetBackgroundLog.record(app, "cpu_awake_off", "min=${heldMs / 60_000}")
     }
 
-    /** O serviço acabou: solta e não segura mais (um estado atrasado do link não pode religar a trava). */
+    /** O serviço acabou: solta a trava e não segura mais; o vigia continua armado (build 85). */
     @Synchronized fun close() {
         closed = true
         release()
@@ -100,10 +249,10 @@ internal object LinkWatchdog {
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
-    fun arm(context: Context) {
+    fun arm(context: Context, reason: String = "arm", delayMs: Long = LinkWatchdogPlan.INTERVAL_MS) {
         runCatching {
             val alarms = context.getSystemService(AlarmManager::class.java)
-            val at = SystemClock.elapsedRealtime() + LinkWatchdogPlan.INTERVAL_MS
+            val at = SystemClock.elapsedRealtime() + delayMs
             val exact = LinkWatchdogPlan.exact(Build.VERSION.SDK_INT) {
                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && alarms.canScheduleExactAlarms()
             }
@@ -114,10 +263,11 @@ internal object LinkWatchdog {
                 lastMode = mode
                 GadgetLink.log("link: watchdog armed ($mode, every ${LinkWatchdogPlan.INTERVAL_MS / 60_000} min)")
             }
-        }.onFailure { GadgetBackgroundLog.record(context, "watchdog_arm_failed", it.javaClass.simpleName) }
+        }.onFailure { GadgetBackgroundLog.record(context, "watchdog_arm_failed", "$reason:${it.javaClass.simpleName}", critical = true) }
     }
 
-    fun cancel(context: Context) {
+    fun cancel(context: Context, reason: String = "cancel") {
+        GadgetBackgroundLog.record(context, "watchdog_cancel", reason, critical = true)
         runCatching { context.getSystemService(AlarmManager::class.java).cancel(pending(context)) }
         lastMode = null
     }
@@ -127,5 +277,97 @@ internal object LinkWatchdog {
 class LinkWatchdogReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent?) {
         GadgetConnectService.onWatchdog(context)
+    }
+}
+
+/**
+ * Build 85, plano C: JobScheduler periódico (15 min, mínimo do Android) guardado pelo sistema.
+ * Sobrevive à morte do processo e a reboot mesmo se o alarme de 2 min e o sticky caírem juntos.
+ * Não substitui o vigia de 2 min (principal); só acorda, confere e religa se o link devia estar de pé.
+ * Force-stop continua limite duro: o sistema cancela jobs e nada aqui desfaz isso.
+ */
+internal object LinkRescueJob {
+    private const val JOB_ID = 0x6d78
+    const val PERIOD_MS = 15 * 60_000L
+    /** Flex curto: janela inteira permitia buraco de ~30 min entre fires. */
+    const val FLEX_MS = 5 * 60_000L
+
+    /** Rodada 2: ensure, não replace — schedule() em job periódico válido ADIA o próximo
+     * fire (tick de 2 min = nunca dispara). Só agenda se ausente/constraint antiga. */
+    fun schedule(context: Context, reason: String = "schedule"): Boolean {
+        val app = context.applicationContext
+        return runCatching {
+            val scheduler = app.getSystemService(JobScheduler::class.java)
+                ?: run { GadgetBackgroundLog.record(app, "rescue_job_schedule", "$reason:no_scheduler", critical = true); return false }
+            val existing = scheduler.getPendingJob(JOB_ID)
+            val needs = LinkWatchdogPlan.shouldScheduleJob(
+                exists = existing != null,
+                periodic = existing?.isPeriodic == true,
+                persisted = existing?.isPersisted == true,
+                networkRequired = (existing?.networkType ?: JobInfo.NETWORK_TYPE_NONE) != JobInfo.NETWORK_TYPE_NONE,
+                periodMs = existing?.intervalMillis ?: 0L,
+                componentOk = existing?.service?.className == LinkRescueJobService::class.java.name,
+                charging = existing?.isRequireCharging == true,
+                idle = existing?.isRequireDeviceIdle == true,
+                flexMs = existing?.flexMillis ?: 0L,
+            )
+            if (!needs) return true // já armado certo: não adia, não loga
+            val info = JobInfo.Builder(JOB_ID, ComponentName(app, LinkRescueJobService::class.java))
+                .setPeriodic(PERIOD_MS, FLEX_MS)
+                .setPersisted(true)
+                .build()
+            val result = scheduler.schedule(info)
+            if (result != JobScheduler.RESULT_SUCCESS || existing == null)
+                GadgetBackgroundLog.record(app, "rescue_job_schedule", "$reason:result=$result", critical = result != JobScheduler.RESULT_SUCCESS)
+            result == JobScheduler.RESULT_SUCCESS
+        }.getOrElse {
+            GadgetBackgroundLog.record(app, "rescue_job_schedule_failed", "$reason:${it.javaClass.simpleName}", critical = true)
+            false
+        }
+    }
+
+    fun cancel(context: Context, reason: String = "cancel") {
+        GadgetBackgroundLog.record(context, "rescue_job_cancel", reason, critical = true)
+        runCatching { context.applicationContext.getSystemService(JobScheduler::class.java)?.cancel(JOB_ID) }
+    }
+}
+
+class LinkRescueJobService : JobService() {
+    override fun onStartJob(params: JobParameters?): Boolean {
+        val app = applicationContext
+        // Build 86: assíncrono (return true + jobFinished) e decisão com serviceAlive REAL
+        // (antes onFire(false,...) hardcoded -> RESUME caía em started=true zumbi).
+        Thread {
+            try {
+                GadgetBackgroundLog.record(app, "rescue_job_fire", "alive=${GadgetConnectService.isLive()}")
+                GadgetBackgroundLog.heartbeat(app, "rescue_job_fire")
+                val actions = LinkWatchdogPlan.onJobFire(
+                    GadgetConnectService.isLive(), GadgetLink.linkEnabled(app), GadgetLink.pairingPresence(app),
+                )
+                if (LinkWatchdogPlan.LayerAction.CANCEL_ALL in actions) {
+                    LinkWatchdog.cancel(app, "job_end"); LinkRescueJob.cancel(app, "job_end")
+                } else {
+                    // Ensure (no-op se válido): periódico volta sozinho, sem adiamento.
+                    LinkRescueJob.schedule(app, "after_fire")
+                    LinkWatchdog.arm(app, "job_fire")
+                    // jobFinished só depois do efeito na main (onWatchdog pode postar).
+                    GadgetConnectService.onWatchdog(app, fromJob = true) {
+                        runCatching { jobFinished(params, false) }
+                    }
+                    return@Thread
+                }
+            } catch (e: Exception) {
+                GadgetBackgroundLog.record(app, "rescue_job_fire_failed", e.javaClass.simpleName, critical = true)
+            }
+            runCatching { jobFinished(params, false) }
+        }.start()
+        return true
+    }
+
+    /** Build 86: parar pede reagendamento (true), não desiste da camada. */
+    override fun onStopJob(params: JobParameters?): Boolean {
+        val reason = if (Build.VERSION.SDK_INT >= 31) "stop_reason=${params?.stopReason}" else "stop"
+        GadgetBackgroundLog.record(applicationContext, "rescue_job_stop", reason, critical = true)
+        return true
     }
 }

@@ -12,14 +12,14 @@ class GuardRulesTest {
         assertNull(GuardRules.climb(4, ladder, 3, canStop = true))
         assertEquals(GuardRules.Rung(6, Severity.Warn), GuardRules.climb(6, ladder, 3, canStop = true))
         assertNull(GuardRules.climb(11, ladder, 6, canStop = true))
-        assertEquals(GuardRules.Rung(12, Severity.Stop), GuardRules.climb(12, ladder, 6, canStop = true))
+        assertEquals(GuardRules.Rung(12, Severity.Warn), GuardRules.climb(12, ladder, 6, canStop = true))
         // 不许叫停的范围里最高一级也只提醒
         assertEquals(GuardRules.Rung(12, Severity.Warn), GuardRules.climb(13, ladder, 6, canStop = false))
     }
 
     @Test fun diagnosticReadsHaveHigherLadder() {
         assertNull(GuardRules.climb(5, GuardRules.repeatLadder(diagnostic = true), 0, canStop = true))
-        assertEquals(Severity.Stop, GuardRules.climb(12, GuardRules.REREAD_LADDER, 8, canStop = true)!!.severity)
+        assertEquals(Severity.Warn, GuardRules.climb(12, GuardRules.REREAD_LADDER, 8, canStop = true)!!.severity)
     }
 
     /** 安全网远在提醒之后:每条阶梯叫停的门槛至少是第一次提醒的两倍。 */
@@ -57,7 +57,7 @@ class GuardRulesTest {
         assertEquals(Severity.Warn, GuardRules.failures(2, 0))
         assertEquals(Severity.Warn, GuardRules.failures(1, 1))
         assertEquals(Severity.Warn, GuardRules.failures(7, 0))
-        assertEquals(Severity.Stop, GuardRules.failures(8, 0))
-        assertEquals(Severity.Stop, GuardRules.failures(3, 3))
+        assertEquals(Severity.Warn, GuardRules.failures(8, 0))
+        assertEquals(Severity.Warn, GuardRules.failures(3, 3))
     }
 }

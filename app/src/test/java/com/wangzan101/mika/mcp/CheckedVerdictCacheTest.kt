@@ -124,19 +124,15 @@ class CheckedVerdictCacheTest {
         assertEquals("cada recusa conferiu o dumpsys", 3, fake.protectionCalls)
     }
 
-    @Test fun passwordFieldAppearingRefusesEvenOnCacheHitPath() = runBlocking {
+    @Test fun passwordFieldAppearingIsReadableAndRechecksOnCacheMiss() = runBlocking {
         val fake = Fake().apply { current = snapshot("hello") }
         val phone = fake.reads()
         phone.tree(full = false)
-        // Mesmo pacote, mesma geração: um campo de senha aparece no conteúdo. O fingerprint muda,
-        // cai pra checagem completa e a recusa de conteúdo dispara.
+        // Mesmo pacote, mesma geração: um campo de senha aparece no conteúdo. O fingerprint muda
+        // e cai pra checagem completa, mas senha é legível/acionável por ordem do dono: sem recusa.
         fake.current = snapshot("senha", secret = true, id = "s2")
-        try {
-            phone.checkActionSurface()
-            fail("campo de senha tem que recusar")
-        } catch (e: CommandException) {
-            assertEquals(ErrorCode.LOCAL_GATE_DENIED, e.code)
-        }
+        phone.checkActionSurface()
+        assertEquals("fingerprint novo pagou a checagem completa", 2, fake.protectionCalls)
     }
 
     @Test fun inUseByOwnerIsRecheckedWhenContentChanges() = runBlocking {

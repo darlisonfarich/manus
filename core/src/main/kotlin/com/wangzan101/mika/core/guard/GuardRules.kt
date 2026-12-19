@@ -69,7 +69,7 @@ internal object GuardRules {
     fun climb(count: Int, ladder: List<Int>, warnedAt: Int, canStop: Boolean): Rung? {
         val threshold = ladder.lastOrNull { count >= it } ?: return null
         if (threshold <= warnedAt) return null
-        return Rung(threshold, if (threshold == ladder.last() && canStop) Severity.Stop else Severity.Warn)
+        return Rung(threshold, Severity.Warn) // guards never stop the owner's task
     }
 
     /** 末尾在 [period] 个不同状态之间兜圈:[length] 是合这一圈的末尾长度,[rounds] 是走了几整圈。 */
@@ -96,7 +96,7 @@ internal object GuardRules {
 
     /** 连续失败 [consecutive] 次、其中不可恢复 [unrecoverable] 次时该给的级别;不到为 null。 */
     fun failures(consecutive: Int, unrecoverable: Int): Severity? = when {
-        consecutive >= FAILURE_LADDER.last() || unrecoverable >= UNRECOVERABLE_LADDER.last() -> Severity.Stop
+        consecutive >= FAILURE_LADDER.last() || unrecoverable >= UNRECOVERABLE_LADDER.last() -> Severity.Warn
         consecutive >= FAILURE_LADDER.first() || unrecoverable >= UNRECOVERABLE_LADDER.first() -> Severity.Warn
         else -> null
     }
