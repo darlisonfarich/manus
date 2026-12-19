@@ -12,6 +12,8 @@ import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class PairingRescueTest {
     @get:Rule val tmp = TemporaryFolder()
@@ -82,6 +84,34 @@ class PairingRescueTest {
         assertEquals("unavailable", PairingRescue.mirrorOnce(paired(), FakeVault(failing = true)))
     }
 
+    @Test fun round5ExhaustionGoesToPersistentCriticalHook() {
+        PairingRescue.resetForTest()
+        val kinds = mutableListOf<String>()
+        PairingRescue.onExhausted = { kinds += it }
+        try {
+            PairingRescue.noteExhausted("unavailable")
+            PairingRescue.noteExhausted("helper")
+            assertEquals(listOf("unavailable", "helper"), kinds)
+        } finally { PairingRescue.resetForTest() }
+    }
+
+    @Test fun round6ExhaustionLatchOncePerEpisodeAndBudgetReset() {
+        PairingRescue.resetForTest()
+        val kinds = mutableListOf<String>()
+        PairingRescue.onExhausted = { kinds += it }
+        try {
+            repeat(5) { PairingRescue.noteExhausted("helper") }
+            repeat(3) { PairingRescue.noteExhausted("unavailable") }
+            assertEquals("log 1x por episódio/kind", listOf("helper", "unavailable"), kinds)
+            PairingRescue.beginHelperEpisode() // onHelperUp externo: novo episódio
+            PairingRescue.noteExhausted("helper"); PairingRescue.noteExhausted("helper")
+            assertEquals(listOf("helper", "unavailable", "helper"), kinds)
+            PairingRescue.beginUnavailableEpisode()
+            PairingRescue.noteExhausted("unavailable")
+            assertEquals(listOf("helper", "unavailable", "helper", "unavailable"), kinds)
+        } finally { PairingRescue.resetForTest() }
+    }
+
     @Test fun anExistingPairingIsCopiedAtStartWithoutWaitingForAChange() {
         // The 0.1.57 update kept the pairing but wrote no copy: nothing changed, so the mirror never ran.
         PairingRescue.resetForTest()
@@ -116,6 +146,11 @@ class PairingRescueTest {
             PairingRescue.awaitIdle()
             assertEquals(listOf(PairingRescue.Outcome.UNAVAILABLE), outcomes)
             assertFalse(PairingRescue.pending(dir)) // the link goes ahead now
+            // SETUP_HINT (CI 50419206654): cofre indisponível aparece no diagnóstico
+            // (não some em silêncio) junto do estado do ajudante.
+            val hint = PairingRescue.diagnosticsLine { "00:00:00" }
+            assertTrue("hint visível: $hint", hint.contains("block store: unavailable"))
+            assertTrue("hint visível: $hint", hint.contains("helper:"))
             // A later call does not try again in this run, and answers at once.
             val vault = FakeVault(stored = GadgetStateSnapshot.capture(paired()))
             PairingRescue.restoreThen(dir, { vault }) { outcomes += it }
@@ -219,5 +254,99 @@ class PairingRescueTest {
         assertEquals(PairingRescue.Outcome.UNAVAILABLE, PairingRescue.restoreFromHelperOnce(unpaired, FakeVault(failing = true)))
         assertEquals("unavailable", PairingRescue.mirrorHelperOnce(paired(), FakeVault(failing = true), FakeMark()))
         assertFalse(GadgetStateSnapshot.isPaired(unpaired))
+    }
+
+    @Test fun round7EpisodeAtomicFlapCooldownAndRetryGuard() {
+        PairingRescue.resetForTest()
+        val kinds = mutableListOf<String>()
+        var now = 1_000_000L
+        val origNow = PairingRescue.nowMs
+        PairingRescue.nowMs = { now }
+        PairingRescue.onExhausted = { kinds += it }
+        try {
+            // 1º episódio zera latch; flap rápido (<cooldown) NÃO zera de novo.
+            PairingRescue.beginHelperEpisode()
+            PairingRescue.noteExhausted("helper")
+            now += 1_000; PairingRescue.beginHelperEpisode() // flap
+            PairingRescue.noteExhausted("helper")
+            assertEquals("flap não reloga exaustão", listOf("helper"), kinds)
+            now += PairingRescue.EPISODE_COOLDOWN_MS; PairingRescue.beginHelperEpisode()
+            PairingRescue.noteExhausted("helper")
+            assertEquals(listOf("helper", "helper"), kinds)
+            // beginUnavailable atômico: latch/orçamento zeram juntos, geração avança.
+            PairingRescue.noteExhausted("unavailable")
+            val g1 = PairingRescue.beginUnavailableEpisode()
+            val g2 = PairingRescue.beginUnavailableEpisode()
+            assertTrue(g2 > g1)
+            PairingRescue.noteExhausted("unavailable")
+            assertEquals(listOf("helper", "helper", "unavailable", "unavailable"), kinds)
+            // Cooldown puro: janela mínima exata.
+            val cd = PairingRescue.EpisodeCooldown(100)
+            assertTrue(cd.tryReset(0)); assertFalse(cd.tryReset(99)); assertTrue(cd.tryReset(100))
+        } finally { PairingRescue.nowMs = origNow; PairingRescue.resetForTest() }
+    }
+
+    @Test fun round7UnavailableRetryCancelledByNewEpisodeAndDeliveredWhenAlive() {
+        PairingRescue.resetForTest()
+        val origPost = PairingRescue.post; PairingRescue.post = { it() }
+        PairingRescue.unavailableRetryDelayMs = { 50L }
+        try {
+            // Vivo: retry entrega outcome ao chamador (guarda dele decide o resto).
+            val dir = tmp.newFolder()
+            var vault: RescueVault = FakeVault(failing = true)
+            val retryOutcomes = mutableListOf<PairingRescue.Outcome>()
+            PairingRescue.restoreThen(dir, { vault },
+                onRetryOutcome = { retryOutcomes += it }) { }
+            PairingRescue.awaitIdle()
+            vault = FakeVault(stored = GadgetStateSnapshot.capture(paired()))
+            Thread.sleep(400); PairingRescue.awaitIdle()
+            assertEquals(listOf(PairingRescue.Outcome.RESTORED), retryOutcomes)
+            // Cancelado: beginUnavailable no meio mata retryFuture/geração — nada entrega.
+            PairingRescue.resetForTest(); PairingRescue.post = { it() }
+            PairingRescue.unavailableRetryDelayMs = { 50L }
+            val dir2 = tmp.newFolder()
+            var vault2: RescueVault = FakeVault(failing = true)
+            val cancelled = mutableListOf<PairingRescue.Outcome>()
+            PairingRescue.restoreThen(dir2, { vault2 },
+                onRetryOutcome = { cancelled += it }) { }
+            PairingRescue.awaitIdle()
+            PairingRescue.beginUnavailableEpisode()
+            vault2 = FakeVault(stored = GadgetStateSnapshot.capture(paired()))
+            Thread.sleep(400); PairingRescue.awaitIdle()
+            assertEquals("retry de episódio velho não entrega", emptyList<PairingRescue.Outcome>(), cancelled)
+        } finally { PairingRescue.post = origPost; PairingRescue.resetForTest() }
+    }
+
+    @Test fun round8NewEpisodeDuringBlockingRetryRestoreDeliversNothing() {
+        PairingRescue.resetForTest()
+        val origPost = PairingRescue.post; PairingRescue.post = { it() }
+        PairingRescue.unavailableRetryDelayMs = { 50L }
+        try {
+            val dir = tmp.newFolder()
+            val entered = CountDownLatch(1); val release = CountDownLatch(1)
+            val stored = GadgetStateSnapshot.capture(paired())
+            var vault: RescueVault = FakeVault(failing = true)
+            val retryOutcomes = mutableListOf<PairingRescue.Outcome>()
+            val thens = mutableListOf<PairingRescue.Outcome?>()
+            PairingRescue.restoreThen(dir, { vault },
+                onRetryOutcome = { retryOutcomes += it }) { thens += it }
+            PairingRescue.awaitIdle()
+            assertEquals(listOf(PairingRescue.Outcome.UNAVAILABLE), thens)
+            // Retry entra no vault e bloqueia; episódio novo nasce DURANTE o restore.
+            vault = object : RescueVault {
+                override val maxBytes = 4096
+                override fun read(timeoutMs: Long): ByteArray? {
+                    entered.countDown(); release.await(5, TimeUnit.SECONDS); return stored
+                }
+                override fun write(bytes: ByteArray) {}
+                override fun clear() {}
+            }
+            assertTrue("retry entrou no vault", entered.await(5, TimeUnit.SECONDS))
+            PairingRescue.beginUnavailableEpisode()
+            release.countDown()
+            PairingRescue.awaitIdle(); Thread.sleep(200); PairingRescue.awaitIdle()
+            assertEquals("zero entregas do episódio velho", emptyList<PairingRescue.Outcome>(), retryOutcomes)
+            assertEquals(listOf(PairingRescue.Outcome.UNAVAILABLE), thens)
+        } finally { PairingRescue.post = origPost; PairingRescue.resetForTest() }
     }
 }

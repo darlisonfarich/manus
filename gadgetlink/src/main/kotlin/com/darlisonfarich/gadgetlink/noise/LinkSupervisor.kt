@@ -55,9 +55,11 @@ class RealMuseApi : MuseApiPort {
 /** Passos agendados sempre na MESMA thread, um por vez. */
 /** Build 86: contador de 401 persistido (sobrevive à morte do processo) + último instante (parede, ms). */
 interface AuthRejectionStore {
-    fun load(): Pair<Int, Long>
-    fun save(count: Int, lastWallMs: Long)
-    fun clear()
+    data class Entry(val count: Int, val lastWallMs: Long, val pairingKey: String)
+    fun load(): Entry?
+    /** false = commit falhou; quem chama loga (nunca silêncio). */
+    fun save(count: Int, lastWallMs: Long, pairingKey: String): Boolean
+    fun clear(): Boolean
 }
 
 interface LinkScheduler {
@@ -204,6 +206,11 @@ class LinkSupervisor(
     private var lastPongCount: Long? = null
     private var authRejections = 0
     private var lastAuthWallMs = 0L
+    private var authLoadedForKey: String? = null
+    private var authLoadFailedForKey: String? = null
+    private var everSawPongCount = false
+    private var lastPongCountSeenMs: Long? = null
+    private var terminalPolls = 0
     private var tokenTimerToken = 0L
 
     /** Quando o último pong desta sessão foi visto pelo vigia (null = nenhum ainda / sem contagem). */
@@ -215,9 +222,6 @@ class LinkSupervisor(
         scheduler.schedule(0) {
             if (started || stopped) return@schedule
             started = true
-            runCatching { authStore?.load() }.getOrNull()?.let { (c, last) ->
-                authRejections = c; if (last > 0) lastAuthWallMs = last
-            }
             listener.onState(SupervisorState.IDLE)
             step()
         }
@@ -227,6 +231,8 @@ class LinkSupervisor(
      * Para o laço e a sessão em andamento (o desfecho STOPPED chega pelo callback da sessão). Pode ser
      * chamado de qualquer thread e nunca bloqueia.
      */
+    fun isStopped(): Boolean = stopped
+
     fun stop() {
         stopped = true
         val handle = current
@@ -265,7 +271,7 @@ class LinkSupervisor(
             // novo, com o vigia passando a cada 2 min, é zumbi — mata e reconecta pelo backoff.
             if (current != null && sessionStuck()) {
                 val h = current; current = null; generation++
-                connectingSinceMs = null; registeredSinceMs = null; lastPongCount = null; lastPongAtMs = null
+                connectingSinceMs = null; registeredSinceMs = null; lastPongCount = null; lastPongAtMs = null; lastPongCountSeenMs = null; everSawPongCount = false
                 listener.log("watchdog: stuck session killed; reconnecting")
                 runCatching { h?.stop() }
                 later(backoff.nextDelay())
@@ -295,11 +301,16 @@ class LinkSupervisor(
         val reg = registeredSinceMs ?: return false
         val count = runCatching { current?.pongCount() }.getOrNull()
         if (count == null) {
-            // Build 86: sem contagem, REGISTERED não é imortal — teto por idade com log.
-            val stuck = now - reg >= REGISTERED_NO_PONG_DEADLINE_MS
-            if (stuck) listener.log("watchdog: registered without pong count for ${(now - reg) / 1000} s; killing")
+            // Rodada 2: null desde sempre (build sem contagem) não é evidência de morte: nunca
+            // entra no ciclo kill de 10 min. Só mata se já vimos contagem nesta instalação
+            // (supervisor) e ela sumiu por tempo demais.
+            if (!everSawPongCount) return false
+            val since = lastPongCountSeenMs ?: reg
+            val stuck = now - since >= REGISTERED_NO_PONG_DEADLINE_MS
+            if (stuck) listener.log("watchdog: pong count vanished for ${(now - since) / 1000} s; killing")
             return stuck
         }
+        everSawPongCount = true; lastPongCountSeenMs = now
         if (lastPongCount == null || count > (lastPongCount ?: Long.MIN_VALUE)) {
             if (lastPongCount != null) lastPongAtMs = now
             lastPongCount = count
@@ -353,17 +364,18 @@ class LinkSupervisor(
         }
         val pairing = when (val loaded = store.load()) {
             PairingLoad.NotPaired -> {
-                listener.log("not paired")
-                later(UNPAIRED_POLL_MS, SupervisorState.NOT_PAIRED)
+                if (terminalPolls == 0) listener.log("not paired")
+                later(terminalPollDelay(), SupervisorState.NOT_PAIRED)
                 return
             }
             is PairingLoad.Invalid -> {
-                listener.log("saved pairing is unusable: ${loaded.problem}")
-                later(UNPAIRED_POLL_MS, SupervisorState.INVALID_PAIRING, loaded.problem)
+                if (terminalPolls == 0) listener.log("saved pairing is unusable: ${loaded.problem}")
+                later(terminalPollDelay(), SupervisorState.INVALID_PAIRING, loaded.problem)
                 return
             }
             is PairingLoad.Paired -> loaded.record
         }
+        terminalPolls = 0
         warnIfSdkTokenChanged(pairing)
         val fresh = maybeRefresh(pairing, force = false)
         if (fresh == null) {
@@ -410,6 +422,7 @@ class LinkSupervisor(
         })
         current = handle
         connectingSinceMs = clock.nowMs(); registeredSinceMs = null; lastPongCount = null; lastPongAtMs = null
+        everSawPongCount = false; lastPongCountSeenMs = null // evidência é DESTA sessão/launcher
         // Um stop() que chegou entre o launch e esta linha não viu o handle: quem para a sessão é este teste.
         if (stopped) handle.stop()
     }
@@ -418,15 +431,19 @@ class LinkSupervisor(
         if (stopped) return
         connectingSinceMs = null; registeredSinceMs = clock.nowMs()
         lastPongCount = runCatching { current?.pongCount() }.getOrNull(); lastPongAtMs = null
-        authRejections = 0; lastAuthWallMs = 0L
-        runCatching { authStore?.clear() }
+        // Rodada 3: sessão nova parte do próprio registro — timestamp da sessão anterior
+        // não mata esta; null nesta sessão só morre 10 min depois DESTE registro.
+        lastPongCountSeenMs = registeredSinceMs
+        everSawPongCount = lastPongCount != null
+        authRejections = 0; lastAuthWallMs = 0L; authLoadedForKey = null; authLoadFailedForKey = null
+        runCatching { if (authStore?.clear() == false) listener.log("auth spacing clear commit failed") }
         listener.onState(SupervisorState.REGISTERED)
         armTokenTimer()
     }
 
     private fun ended(outcome: LinkOutcome, lastedMs: Long) {
         current = null
-        connectingSinceMs = null; registeredSinceMs = null; lastPongCount = null; lastPongAtMs = null
+        connectingSinceMs = null; registeredSinceMs = null; lastPongCount = null; lastPongAtMs = null; lastPongCountSeenMs = null; everSawPongCount = false
         tokenTimerToken++
         listener.log("session ended: ${outcome.name.lowercase()} after ${lastedMs / 1000} s")
         if (outcome == LinkOutcome.STOPPED || stopped) {
@@ -460,14 +477,49 @@ class LinkSupervisor(
      * renovação devida falhou e o token velho não deve ser usado agora; o pareamento é apagado quando
      * ele mesmo foi revogado (401).
      */
+    /** Terminal persistente espaça até 15 min (cadência do job), sem loop de 30 s para sempre. */
+    private fun terminalPollDelay(): Long {
+        val d = minOf(UNPAIRED_POLL_MS shl minOf(terminalPolls, 5), 15 * 60_000L)
+        terminalPolls++
+        if (terminalPolls == 6) listener.log("watchdog: terminal state persists; polling every 15 min (job cadence)")
+        return d
+    }
+
+    private fun pairingKey(pairing: PairingRecord): String =
+        java.security.MessageDigest.getInstance("SHA-256")
+            .digest((deviceId + ":" + pairing.refreshToken).toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }.take(32)
+
+    /** Contador 401 é do pareamento que o gerou: re-pair (refreshToken novo) não herda. */
+    private fun loadAuthFor(pairing: PairingRecord): Boolean {
+        val key = pairingKey(pairing)
+        if (authLoadedForKey == key) return true
+        // Só marca carregado após load sem exceção: falha de leitura tenta de novo no
+        // próximo passo em vez de fingir contador zerado p/ sempre.
+        val e = try { authStore?.load() } catch (ex: Exception) {
+            // Rodada5-5: load falho NÃO herda contador/timestamp de outro pareamento
+            // (re-pair em memória): zera e veta deleção até um load ok (authLoadedForKey
+            // fica null p/ reler; 401 neste estado não incrementa p/ apagar nem salva).
+            authRejections = 0; lastAuthWallMs = 0L; authLoadFailedForKey = key
+            listener.log("auth spacing load failed, proceeding: ${ex.javaClass.simpleName}"); return true
+        }
+        authLoadFailedForKey = null
+        authLoadedForKey = key
+        if (e != null && e.pairingKey == key) { authRejections = e.count; lastAuthWallMs = e.lastWallMs }
+        else { if (e != null) runCatching { if (authStore?.clear() == false) listener.log("auth spacing clear commit failed") }; authRejections = 0; lastAuthWallMs = 0L }
+        return true
+    }
+
     private fun maybeRefresh(pairing: PairingRecord, force: Boolean): PairingRecord? {
+        // Load do contador 401 só quando refresh é devido: token fresco não lê store.
         if (!force && pairing.accessTokenSavedAt > clock.wallSeconds() - TOKEN_REFRESH_AGE_S) return pairing
         val last = lastRefreshAttemptMs
         if (!force && last != null && clock.nowMs() - last < TOKEN_RETRY_MS) return pairing
+        loadAuthFor(pairing)
         // Build 86: 401 recente (persistido) espaça qualquer nova tentativa, mesmo force/nudge.
-        if (authRejections > 0 && lastAuthWallMs > 0 &&
-            clock.wallSeconds() * 1000 - lastAuthWallMs < AUTH_SPACING_MS
-        ) {
+        val sinceAuthMs = clock.wallSeconds() * 1000 - lastAuthWallMs
+        // Relógio para trás (diferença negativa) = espaçamento vencido, nunca lockout eterno.
+        if (authRejections > 0 && lastAuthWallMs > 0 && sinceAuthMs in 0 until AUTH_SPACING_MS) {
             listener.log("token refresh spaced after 401 ($authRejections/$AUTH_CONFIRMATIONS)")
             return null
         }
@@ -483,18 +535,27 @@ class LinkSupervisor(
             )
             store.save(updated)
             authRejections = 0; lastAuthWallMs = 0L
-            runCatching { authStore?.clear() }
+            runCatching { if (authStore?.clear() == false) listener.log("auth spacing clear commit failed") }
             listener.log("device token rotated")
             return updated
         }
         if (result.status == 401) {
             // Build 85: um 401 isolado não apaga o pareamento (pode ser rotação concorrente/servidor).
             // Só apaga após AUTH_CONFIRMATIONS confirmações espaçadas pelo retry; sucesso zera a conta.
+            if (authLoadFailedForKey == pairingKey(pairing)) {
+                // Load nunca ok p/ este pareamento: não conta, não salva por cima, não apaga.
+                authRejections = 0; lastAuthWallMs = 0L
+                listener.log("token refresh rejected; auth load failed, keeping pairing until load succeeds")
+                return null
+            }
             authRejections++
             lastAuthWallMs = clock.wallSeconds() * 1000
-            runCatching { authStore?.save(authRejections, lastAuthWallMs) }
+            runCatching {
+                if (authStore?.save(authRejections, lastAuthWallMs, pairingKey(pairing)) == false)
+                    listener.log("auth spacing save commit failed")
+            }
             if (authRejections >= AUTH_CONFIRMATIONS) {
-                runCatching { authStore?.clear() }
+                runCatching { if (authStore?.clear() == false) listener.log("auth spacing clear commit failed") }
                 store.delete()
                 listener.log("pairing revoked after $authRejections confirmations; pair again to set up")
             } else {

@@ -101,23 +101,87 @@ object HelperProcess {
         private var wish = RestoreWish.NONE
         private val restorePolicy = HelperRestorePolicy()
 
-        private fun persistRestore() {
+        private var backoffRecheckPending = false
+        private var wishSavedAtMs = 0L
+        private var restoreLoadDeferred = false
+        /** Rodada6-3: wish explícito recebido com load adiado; reaplicado após load tardio
+         * (attempts do arquivo preservados). NONE explícito também guarda: não ressuscita. */
+        private var pendingExplicitWish: RestoreWish? = null
+        /** savedAt só anda quando o wish MUDA (TTL não deslizante por persist de attempts). */
+        private fun persistRestore(explicitReaffirm: Boolean = false) {
+            if (!HelperRestorePolicy.persistAllowed(restoreLoadDeferred)) {
+                Log.i(TAG, "persist blocked: deferred load unresolved (no clobber)"); return
+            }
             runCatching {
+                wishSavedAtMs = HelperRestorePolicy.nextSavedAtMs(
+                    wishSavedAtMs, System.currentTimeMillis(), explicitReaffirm)
                 val s = restorePolicy.snapshot()
-                restoreFile.writeText("${wish.flags}\n${s.attempts.joinToString(",")}\n${s.lastRestoredAt}\n${s.gaveUpAt}\n")
+                val inst = currentInstall() as? InstallState.Installed
+                val tmp = File(restoreFile.path + ".tmp")
+                tmp.writeText("${wish.flags}\n${s.attempts.joinToString(",")}\n${s.lastRestoredAt}\n${s.gaveUpAt}\n" +
+                    "$wishSavedAtMs\n${inst?.uid ?: appUid}\n${inst?.firstInstallTime ?: baseline.firstInstallTime}\n")
+                if (!tmp.renameTo(restoreFile)) { restoreFile.writeText(tmp.readText()); tmp.delete() }
             }.onFailure { Log.w(TAG, "cannot persist restore state", it) }
+        }
+
+        /** Aplica wish explícito pendente após load resolvido (arquivo descartado/ausente). */
+        private fun applyPendingExplicitWish() {
+            val pending = pendingExplicitWish ?: return
+            pendingExplicitWish = null
+            wish = pending
+            persistRestore(explicitReaffirm = true)
         }
 
         private fun loadRestore() {
             runCatching {
+                if (!restoreFile.exists()) { restoreLoadDeferred = false; applyPendingExplicitWish(); return }
                 val lines = restoreFile.readLines()
-                wish = RestoreWish.fromFlags(lines.getOrNull(0)?.toIntOrNull() ?: 0)
-                restorePolicy.restore(HelperRestorePolicy.Snapshot(
-                    lines.getOrNull(1)?.split(",")?.mapNotNull { it.toLongOrNull() } ?: emptyList(),
-                    lines.getOrNull(2)?.toLongOrNull() ?: 0L,
-                    lines.getOrNull(3)?.toLongOrNull() ?: 0L,
-                ))
-                Log.i(TAG, "restore state loaded: wish=$wish attempts=${restorePolicy.snapshot().attempts.size}")
+                val inst = currentInstall() as? InstallState.Installed
+                // Baseline atual ilegível (app fora/0): adia, não apaga nem aceita no chute.
+                if (inst == null || inst.firstInstallTime == 0L) { restoreLoadDeferred = true; return }
+                restoreLoadDeferred = false
+                fun adopt(savedAt: Long) {
+                    wish = HelperRestorePolicy.resolveWishAfterLoad(pendingExplicitWish,
+                        RestoreWish.fromFlags(lines.getOrNull(0)?.toIntOrNull() ?: 0))
+                    val explicit = pendingExplicitWish; pendingExplicitWish = null
+                    wishSavedAtMs = if (explicit != null) System.currentTimeMillis() else savedAt
+                    restorePolicy.adoptMerged(HelperRestorePolicy.Snapshot(
+                        lines.getOrNull(1)?.split(",")?.mapNotNull { it.toLongOrNull() } ?: emptyList(),
+                        lines.getOrNull(2)?.toLongOrNull() ?: 0L,
+                        lines.getOrNull(3)?.toLongOrNull() ?: 0L,
+                    ))
+                    Log.i(TAG, "restore state loaded: wish=$wish attempts=${restorePolicy.snapshot().attempts.size}")
+                }
+                if (lines.size == 4) {
+                    // Upgrade: só formato antigo EXATO e parseável migra 1x.
+                    if (!HelperRestorePolicy.legacyWishParseable(lines)) {
+                        Log.i(TAG, "legacy restore wish corrupt/truncated: not migrating")
+                        restoreFile.delete(); wishSavedAtMs = 0L; applyPendingExplicitWish(); return
+                    }
+                    adopt(System.currentTimeMillis()); persistRestore(); return
+                }
+                if (!HelperRestorePolicy.currentWishParseable(lines)) {
+                    Log.i(TAG, "restore wish corrupt: discarded, not migrated")
+                    restoreFile.delete(); wishSavedAtMs = 0L; applyPendingExplicitWish(); return
+                }
+                val savedAt = lines.getOrNull(4)?.toLongOrNull() ?: 0L
+                val savedUid = lines.getOrNull(5)?.toIntOrNull() ?: 0
+                val savedFirst = lines.getOrNull(6)?.toLongOrNull() ?: 0L
+                val valid = HelperRestorePolicy.persistedWishValid(savedAt, System.currentTimeMillis(),
+                    savedUid, savedFirst, inst.uid, inst.firstInstallTime)
+                if (!valid) {
+                    Log.i(TAG, "persisted restore wish discarded (expired or other install)")
+                    restoreFile.delete(); wishSavedAtMs = 0L; applyPendingExplicitWish()
+                    return
+                }
+                adopt(savedAt)
+                // Load tardio resolveu: wish explícito já reaplicado em adopt; persiste com attempts.
+                persistRestore()
+            }.onFailure {
+                // Rodada5-4: exceção não finge load ok — deferred + log, persist bloqueado.
+                restoreLoadDeferred = HelperRestorePolicy.deferredAfterLoad(
+                    restoreFile.exists(), loadThrew = true, baselineUnreadable = false)
+                Log.w(TAG, "restore load failed: deferred=$restoreLoadDeferred", it)
             }
         }
         /** 每次 Mika 死去加一:等的这一会儿里 Mika 回来又死了,前一次的等待作废。 */
@@ -134,9 +198,17 @@ object HelperProcess {
             service.onRestoreWish = { flags ->
                 worker.post {
                     val next = RestoreWish.fromFlags(flags)
+                    // Rodada5-4: load ANTES de atribuir — adopt (wish velho+attempts) não
+                    // sobrescreve a reafirmação; attempts do arquivo são preservados.
+                    if (HelperRestorePolicy.wishApplyOrder(restoreLoadDeferred) ==
+                        HelperRestorePolicy.WishApplyOrder.LOAD_THEN_APPLY) loadRestore()
                     if (next != wish) Log.i(TAG, "restore wish: $next")
                     wish = next
-                    persistRestore()
+                    // Load ainda adiado: guarda explícito p/ reaplicar no load tardio
+                    // (persist bloqueado agora; NONE incluso — arquivo velho não ressuscita).
+                    pendingExplicitWish = if (restoreLoadDeferred) next else null
+                    // Reafirmação explícita do app (sender só manda em mudança/binder novo) renova savedAt.
+                    persistRestore(explicitReaffirm = true)
                 }
             }
         }
@@ -144,6 +216,7 @@ object HelperProcess {
         fun start(launchKey: String) = worker.post {
             key = launchKey
             (currentInstall() as? InstallState.Installed)?.let { if (it.uid == appUid) baseline = it }
+            if (restoreLoadDeferred) loadRestore()
             when (deliver()) {
                 Outcome.Accepted -> {
                     // Mika 收下了这一个:之前起的(或残留的)助手实例都该走了
@@ -237,7 +310,8 @@ object HelperProcess {
             if (orphanSince == 0L) checkInstall()
             // Build 85: app ausente com desejo de ressurreição (inclui link ligado) — tenta
             // restaurar também no idle, não só no aviso de morte. A política limita tentativas.
-            if (orphanSince == 0L && appToken == null && wish.revive) maybeRestore()
+            if (orphanSince == 0L && appToken == null &&
+                (wish.revive || HelperRestorePolicy.retryDeferredLoad(restoreLoadDeferred))) maybeRestore()
             worker.postDelayed(::idleCheck, HelperOrphanWait.IDLE_CHECK_MS)
         }
 
@@ -446,17 +520,25 @@ object HelperProcess {
          */
         private fun maybeRestore() {
             if (upgrading || orphanSince != 0L) return
+            // Poll de morte/idle retenta load adiado antes de decidir.
+            if (HelperRestorePolicy.retryDeferredLoad(restoreLoadDeferred)) loadRestore()
+            if (!HelperRestorePolicy.mayDecideRestore(restoreLoadDeferred, pendingExplicitWish)) {
+                Log.i(TAG, "restore deferred: attempts not adopted yet (pending=${pendingExplicitWish != null}), retrying on next poll"); return
+            }
             val now = System.currentTimeMillis()
             val decision = restorePolicy.decide(wish, appBack = appToken != null || retrying, now, forceStopped = forceStopped())
-            persistRestore()
+            // BackedOff não repersiste (não renova TTL nem regrava à toa).
+            if (decision != HelperRestorePolicy.Decision.BackedOff) persistRestore()
             when (decision) {
                 HelperRestorePolicy.Decision.Restore -> Unit
                 HelperRestorePolicy.Decision.AppBack -> return
                 HelperRestorePolicy.Decision.BackedOff -> {
-                    // Build 86: BackedOff agenda recheck no fim da janela, não desiste p/ sempre.
-                    val delay = restorePolicy.nextRecheckMs(now) ?: HelperRestorePolicy.WINDOW_MS
-                    Log.i(TAG, "restore backed off; rechecking in ${delay / 1000} s")
-                    worker.postDelayed({ maybeRestore() }, delay)
+                    if (!backoffRecheckPending) {
+                        backoffRecheckPending = true
+                        val delay = restorePolicy.nextRecheckMs(now) ?: HelperRestorePolicy.WINDOW_MS
+                        Log.i(TAG, "restore backed off; rechecking in ${delay / 1000} s")
+                        worker.postDelayed({ backoffRecheckPending = false; maybeRestore() }, delay)
+                    }
                     return
                 }
                 else -> {

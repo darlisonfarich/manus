@@ -16,26 +16,40 @@ object GadgetBackgroundLog {
     private const val PREFS = "gadget_link_lifecycle"
     private const val KEY = "events"
     private val SEPARATOR = "\n"
+    private var lastHeartbeatMs = 0L
+    private var lastHeartbeatState: String? = null
+    private var lastRecordKey: String? = null
+    private var lastRecordMs = 0L
 
     @Synchronized
     fun record(context: Context, event: String, detail: String? = null, critical: Boolean = false) {
+        // Dedup: mesmo evento+detalhe não-crítico em <60 s não enche/expulsa o anel.
+        val now = System.currentTimeMillis()
+        val key = "$event/$detail"
+        if (!critical && key == lastRecordKey && now - lastRecordMs < 60_000L) return
+        lastRecordKey = key; lastRecordMs = now
         runCatching {
             val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val stamp = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date())
             val old = prefs.getString(KEY, "").orEmpty().split(SEPARATOR).filter { it.isNotEmpty() }
-            val next = BackgroundSurvival.appendEvent(old, BackgroundSurvival.eventLine(stamp, event, detail), max = 200)
+            val line = BackgroundSurvival.eventLine(stamp, event, detail) +
+                if (critical) BackgroundSurvival.CRITICAL_MARK else ""
+            val next = BackgroundSurvival.appendEvent(old, line, max = 200)
             val edit = prefs.edit().putString(KEY, next.joinToString(SEPARATOR))
             if (critical) edit.commit() else edit.apply()
         }
     }
 
-    /** Build 86: heartbeat persistente (commit) — prova de vida que sobrevive à morte do processo. */
+    /** Heartbeat throttled (mudança de estado ou 5 min), apply() — nunca commit a cada onState. */
     @Synchronized
     fun heartbeat(context: Context, state: String) {
+        val now = System.currentTimeMillis()
+        if (state == lastHeartbeatState && now - lastHeartbeatMs < 5 * 60_000L) return
+        lastHeartbeatState = state; lastHeartbeatMs = now
         runCatching {
             val stamp = SimpleDateFormat("MM-dd HH:mm:ss", Locale.US).format(Date())
             context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
-                .edit().putString("heartbeat", "$stamp $state").commit()
+                .edit().putString("heartbeat", "$stamp $state").apply()
         }
     }
 

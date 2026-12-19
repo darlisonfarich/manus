@@ -120,6 +120,20 @@ class HelperRestorePolicy(
         attempts.clear(); attempts.addAll(s.attempts); lastRestoredAt = s.lastRestoredAt; gaveUpAt = s.gaveUpAt
     }
 
+    /** Rodada7-2: load tardio FUNDE attempts (memória+arquivo, multiset por timestamp:
+     * duplicata legítima conta o maior nº de ocorrências) — adotar nunca apaga tentativa
+     * já contada, cap 3/10min vale somando as duas fontes. */
+    @Synchronized fun adoptMerged(s: Snapshot) {
+        val mem = attempts.groupingBy { it }.eachCount()
+        val file = s.attempts.groupingBy { it }.eachCount()
+        attempts.clear()
+        (mem.keys + file.keys).sorted().forEach { ts ->
+            repeat(maxOf(mem[ts] ?: 0, file[ts] ?: 0)) { attempts.addLast(ts) }
+        }
+        lastRestoredAt = maxOf(lastRestoredAt, s.lastRestoredAt)
+        gaveUpAt = maxOf(gaveUpAt, s.gaveUpAt)
+    }
+
     /** Build 86: quando rechecar após BackedOff (fim da janela da tentativa mais velha); null = sem espera. */
     @Synchronized fun nextRecheckMs(now: Long): Long? {
         prune(now)
@@ -138,7 +152,65 @@ class HelperRestorePolicy(
         while (attempts.isNotEmpty() && (now - attempts.first() >= windowMs || now < attempts.first())) attempts.removeFirst()
     }
 
+    enum class WishApplyOrder { LOAD_THEN_APPLY, APPLY }
+
     companion object {
+        /** Wish persistido expira: velho demais não ressuscita app que ninguém pediu. */
+        const val WISH_TTL_MS = 7 * 24 * 3600_000L
+        /** Puro: wish vale só dentro do TTL e da MESMA instalação (uid+firstInstall baseline). */
+        fun persistedWishValid(savedAtMs: Long, nowMs: Long, savedUid: Int, savedFirstInstallMs: Long,
+                               currentUid: Int, currentFirstInstallMs: Long): Boolean {
+            if (savedAtMs <= 0) return false
+            // Relógio p/ trás não apaga wish p/ sempre: baseline confere, TTL só conta p/ frente.
+            if (nowMs >= savedAtMs && nowMs - savedAtMs > WISH_TTL_MS) return false
+            // Baseline 0/ilegível (formato novo) é inválido, não "qualquer instalação".
+            if (savedUid == 0 || savedFirstInstallMs == 0L || currentFirstInstallMs == 0L) return false
+            if (savedUid != currentUid) return false
+            if (savedFirstInstallMs != currentFirstInstallMs) return false
+            return true
+        }
+        /** Rodada 4: migração só do formato antigo EXATO (4 linhas parseáveis).
+         * Truncado/corrompido (flags fora de 0..7, attempts não-numéricas/negativas,
+         * timestamps inválidos, linhas a mais/menos) não migra — wish não ressuscita no chute. */
+        fun legacyWishParseable(lines: List<String>): Boolean {
+            if (lines.size != 4) return false
+            val flags = lines[0].toIntOrNull() ?: return false
+            if (flags !in 0..7) return false
+            if (lines[1].isNotEmpty() && lines[1].split(",").any { (it.toLongOrNull() ?: -1L) < 0L }) return false
+            if ((lines[2].toLongOrNull() ?: -1L) < 0L) return false
+            if ((lines[3].toLongOrNull() ?: -1L) < 0L) return false
+            return true
+        }
+        /** Formato novo exato: 7 linhas, todas parseáveis. */
+        fun currentWishParseable(lines: List<String>): Boolean =
+            lines.size == 7 && legacyWishParseable(lines.take(4)) &&
+                (lines[4].toLongOrNull() ?: 0L) > 0L &&
+                (lines[5].toIntOrNull() ?: 0) > 0 &&
+                (lines[6].toLongOrNull() ?: 0L) > 0L
+        /** savedAt: reafirmação explícita do app renova; persist de attempts não (TTL não desliza). */
+        fun nextSavedAtMs(current: Long, nowMs: Long, explicitReaffirm: Boolean): Long =
+            if (explicitReaffirm || current <= 0L) nowMs else current
+        /** Baseline ilegível adiada bloqueia persist (não clobber do arquivo não lido). */
+        fun persistAllowed(loadDeferred: Boolean): Boolean = !loadDeferred
+        /** Rodada5-4: reafirmação com load adiado carrega ANTES de atribuir o wish novo
+         * (adopt preserva attempts; next aplicado depois não é sobrescrito pelo velho). */
+        fun wishApplyOrder(loadDeferred: Boolean): WishApplyOrder =
+            if (loadDeferred) WishApplyOrder.LOAD_THEN_APPLY else WishApplyOrder.APPLY
+        /** Rodada6-3: wish explícito pendente (incl. NONE) vence o do arquivo no load tardio;
+         * attempts do arquivo são adotados à parte. Sem pendente, vale o carregado. */
+        fun resolveWishAfterLoad(pendingExplicit: RestoreWish?, loaded: RestoreWish): RestoreWish =
+            pendingExplicit ?: loaded
+        /** Poll de morte/idle e maybeRestore retentam o load adiado; sem wish conhecido
+         * (deferred e sem explícito) não decide ressurreição no chute. */
+        fun retryDeferredLoad(loadDeferred: Boolean): Boolean = loadDeferred
+        /** Rodada7-2: pending explícito NÃO fura o cap — com load adiado os attempts do
+         * arquivo ainda não foram adotados; decidir agora contaria só a memória (0) e
+         * ressuscitaria além de 3/10min. Só decide com attempts adotados (load resolvido). */
+        fun mayDecideRestore(loadDeferred: Boolean, pendingExplicit: RestoreWish?): Boolean =
+            !loadDeferred
+        /** Exceção de load marca deferred; arquivo ausente limpa. */
+        fun deferredAfterLoad(fileExists: Boolean, loadThrew: Boolean, baselineUnreadable: Boolean): Boolean =
+            fileExists && (loadThrew || baselineUnreadable)
         /** Mika 死后先等这么久:系统或用户可能马上把它重新打开,那就不用助手动手。 */
         const val GRACE_MS = 8_000L
         const val MAX_ATTEMPTS = 3

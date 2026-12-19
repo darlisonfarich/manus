@@ -202,7 +202,12 @@ object GadgetLink {
         GadgetBackgroundLog.record(app, "${reason}_resume")
         // A refusal of the foreground start (Android 14+ checks the service type's prerequisites) must leave a trace
         // that survives the process: nobody is looking at the screen when this runs.
-        runCatching { connect(app) }.onFailure {
+        // Resume automático usa ação distinta sem force (connect do usuário força);
+        // e não re-liga linkEnabled por cima de um disconnect concorrente.
+        runCatching {
+            app.startForegroundService(Intent(app, GadgetConnectService::class.java)
+                .setAction(GadgetConnectService.ACTION_RESUME))
+        }.onFailure {
             GadgetBackgroundLog.record(app, "${reason}_resume_failed", "${it.javaClass.simpleName}:${it.message?.take(80)}", critical = true)
             log("LINK resume failed: ${it.javaClass.simpleName}")
         }
