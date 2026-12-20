@@ -738,6 +738,49 @@ class PhoneMacroTest {
             PhoneMacro.Selector(listOf("sex"), PhoneMacro.Match.CONTAINS, "TextView", 0, false), s).size)
     }
 
+    @Test fun swipeAndScrollStepsRunDirectCommandsWithTargetDistanceDuration() {
+        val phone = FakePhone()
+        ok(run(phone, json("""{"request_id":"g1","steps":[
+            {"op":"swipe","direction":"up","distance":600,"x":500,"y":500,"duration_ms":250,"target":"main"},
+            {"op":"swipe","startX":800,"startY":500,"endX":200,"endY":500,"durationMs":120,"target":"virtual"},
+            {"op":"scroll","direction":"down","distance":450,"durationMs":300,"target":"main"},
+            {"op":"scroll","direction":"up","amount":5}]}""")))
+        assertEquals(listOf("phone.swipe", "phone.swipe", "phone.scroll", "phone.scroll"), phone.acts.map { it.first })
+        val a0 = phone.acts[0].second
+        assertEquals("up", a0["direction"]!!.jsonPrimitive.content)
+        assertEquals(600, a0["distance"]!!.jsonPrimitive.content.toInt())
+        assertEquals(250, a0["durationMs"]!!.jsonPrimitive.content.toInt())
+        assertEquals("main", a0["screen"]!!.jsonPrimitive.content)
+        assertFalse("target" in a0); assertFalse("duration_ms" in a0)
+        assertEquals("agent", phone.acts[1].second["screen"]!!.jsonPrimitive.content)
+        assertEquals(450, phone.acts[2].second["distance"]!!.jsonPrimitive.content.toInt())
+        assertEquals("main", phone.acts[2].second["screen"]!!.jsonPrimitive.content)
+        assertEquals(5, phone.acts[3].second["amount"]!!.jsonPrimitive.content.toInt())
+        assertEquals(0, phone.reads)
+    }
+
+    @Test fun swipeAndScrollStepsRejectBadFieldsByName() {
+        for ((step, detail) in listOf(
+            """{"op":"swipe"}""" to "field=startX",
+            """{"op":"swipe","startX":1,"startY":2,"endX":3}""" to "field=startX",
+            """{"op":"swipe","direction":"diagonal"}""" to "field=direction",
+            """{"op":"swipe","direction":"up","distance":0}""" to "field=distance",
+            """{"op":"swipe","direction":"up","distance":901}""" to "field=distance",
+            """{"op":"swipe","direction":"up","durationMs":10}""" to "field=durationMs",
+            """{"op":"swipe","direction":"up","durationMs":100,"duration_ms":200}""" to "field=duration_ms",
+            """{"op":"swipe","direction":"up","target":"side"}""" to "field=target",
+            """{"op":"swipe","direction":"up","x":500}""" to "field=x",
+            """{"op":"scroll"}""" to "field=direction",
+            """{"op":"scroll","direction":"down","amount":3,"distance":300}""" to "field=distance",
+            """{"op":"scroll","direction":"down","amount":21}""" to "field=amount",
+        )) {
+            val phone = FakePhone()
+            val r = err(run(phone, json("""{"request_id":"g2","steps":[$step]}""")))
+            assertTrue("$step -> ${r.detail}", detail in (r.detail ?: ""))
+            assertTrue(phone.acts.isEmpty())
+        }
+    }
+
     @Test fun closeAppStepRunsPhoneCloseAppWithPackageUserAndForceStop() {
         val phone = FakePhone()
         val out = ok(run(phone, json(

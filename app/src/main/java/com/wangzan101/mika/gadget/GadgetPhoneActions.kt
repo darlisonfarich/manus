@@ -154,6 +154,21 @@ internal object GadgetPhoneActions {
     /** Build 90: callers naturally send target=main/virtual (open_app vocabulary); accept it as screen alias. */
     private val targetParam = ParamSpec(ParamType.STRING,
         "Alias of screen: virtual/agent (default, agent's window) or main (phone's own screen; only when the owner asked).")
+    /** Build 90: gesto controlável no avulso — direção/distância/duração além dos endpoints. */
+    private val gestureParams = mapOf(
+        "phone.swipe" to linkedMapOf(
+            "direction" to ParamSpec(ParamType.STRING, "Finger direction up/down/left/right; alternative to startX/startY/endX/endY, with distance and optional center x/y."),
+            "distance" to ParamSpec(ParamType.INTEGER, "Finger travel with direction, normalized 1-900 (default 300). [1-900]"),
+            "x" to ParamSpec(ParamType.INTEGER, "Gesture center X [0-999] (with y; default 500)."),
+            "y" to ParamSpec(ParamType.INTEGER, "Gesture center Y [0-999] (with x; default 500)."),
+            "duration_ms" to ParamSpec(ParamType.INTEGER, "Alias of durationMs [50-5000]."),
+        ),
+        "phone.scroll" to linkedMapOf(
+            "distance" to ParamSpec(ParamType.INTEGER, "Exact finger travel, normalized 1-900 (overrides amount). [1-900]"),
+            "durationMs" to ParamSpec(ParamType.INTEGER, "Gesture duration ms [50-5000]."),
+            "duration_ms" to ParamSpec(ParamType.INTEGER, "Alias of durationMs [50-5000]."),
+        ),
+    )
     private val screenActions = setOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",
         "phone.gesture", "phone.press_key", "phone.press_back", "phone.run_batch")
 
@@ -189,13 +204,18 @@ internal object GadgetPhoneActions {
                 "phone.media" -> mediaDescription
                 "phone.cancel" -> cancelDescription
                 "phone.press_key" -> pressKeyDescription
+                "phone.swipe" -> "Swipe on the agent window (target virtual, default) or the phone main screen (target main, only when the owner asked). " +
+                    "Give startX/startY/endX/endY (0-999), or direction (finger direction up/down/left/right) with distance 1-900 and optional center x/y. durationMs/duration_ms 50-5000."
+                "phone.scroll" -> "Scroll on the agent window (target virtual, default) or the phone main screen (target main, only when the owner asked). " +
+                    "direction is where the content goes (down = further down); amount 1-20 or exact distance 1-900, optional center x/y, durationMs/duration_ms 50-5000."
                 else -> stub.description.removePrefix(CommandSpec.STUB_PREFIX)
             }
             CommandSpec(stub.name, description,
                 if (media) mediaRequired else stub.required,
                 (if (openApp) stub.optional + ("target" to openAppTarget) + ("stay" to stayParam) + ("user" to userParam)
                 else if (media) mediaSearchParams + stub.optional
-                else if (stub.name == "phone.cancel") stub.optional + (CLOSE_APPS_PARAM to closeAppsParam) else stub.optional) +
+                else if (stub.name == "phone.cancel") stub.optional + (CLOSE_APPS_PARAM to closeAppsParam)
+                else stub.optional + gestureParams[stub.name].orEmpty()) +
                     (if (stub.name in screenActions) mapOf("screen" to screenParam) + (if (openApp) emptyMap() else mapOf("target" to targetParam)) else emptyMap()),
                 stub.timeoutMs, stub.writes, implemented = true,
                 // Cancel ends the registration's pending work as its expected effect.

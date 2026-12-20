@@ -565,6 +565,24 @@ class GadgetPhoneActionsTest {
         assertEquals("main", (sent!!["screen"] as kotlinx.serialization.json.JsonPrimitive).content)
     }
 
+    @Test fun swipeScrollSpecsExposeDirectionDistanceDurationAndTarget() {
+        val sent = ArrayList<Pair<String, JsonObject>>()
+        val specs = GadgetPhoneActions.specs({ "active" }) { name, args -> sent += name to args; json("""{"ok":true}""") }
+        val swipe = specs.first { it.name == "phone.swipe" }
+        val scroll = specs.first { it.name == "phone.scroll" }
+        for (k in listOf("direction", "distance", "x", "y", "durationMs", "duration_ms", "target", "screen"))
+            assertTrue("swipe $k", k in swipe.optional)
+        for (k in listOf("distance", "durationMs", "duration_ms", "target", "screen"))
+            assertTrue("scroll $k", k in scroll.optional)
+        swipe.handler.run(json("""{"request_id":"s1","direction":"up","distance":600,"duration_ms":250,"target":"main"}"""))
+        scroll.handler.run(json("""{"request_id":"s2","direction":"down","distance":450,"durationMs":300,"target":"virtual"}"""))
+        assertEquals("phone_swipe", sent[0].first)
+        assertEquals("main", sent[0].second["screen"]!!.jsonPrimitive.content)
+        assertFalse("target" in sent[0].second)
+        assertEquals("phone_scroll", sent[1].first)
+        assertEquals("agent", sent[1].second["screen"]!!.jsonPrimitive.content)
+    }
+
     @Test fun cancelSaysTheAppsItLeftPlayingAndCanCloseThem() {
         val catalog = CommandCatalog.museManus(emptyList(), controlCommands = GadgetPhoneActions.specs({ "active" }) { _, _ ->
             json("""{"ok":true,"closed":true,"cancelledIntents":0,"stillPlaying":[{"package":"app.morphe.android.apps.youtube.music"}]}""")
