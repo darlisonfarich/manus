@@ -521,7 +521,7 @@ class AndroidScreen(
         // registro de nós fica exatamente a de uma captura nova, só a andada na árvore é pulada.
         if (!register && fastDirect) {
             val stamp = captureCache.reusable(
-                displayId, ScreenAccessibility.windowGeneration(), ScreenAccessibility.eventSeq(),
+                displayId, ScreenAccessibility.windowGeneration(displayId), ScreenAccessibility.eventSeq(),
                 SystemClock.uptimeMillis(), watcherConfirmed(displayId),
             )
             // Só o holder do MESMO carimbo serve (build 80): carimbo novo + snapshot velho de
@@ -545,7 +545,7 @@ class AndroidScreen(
         // Build 80 (TOCTOU): tela/generation/seq de ANTES da leitura; o store exige os mesmos
         // depois e carimba estes, nunca os valores novos sobre a árvore velha.
         val displayBefore = displayId
-        val generationBefore = ScreenAccessibility.windowGeneration()
+        val generationBefore = ScreenAccessibility.windowGeneration(displayId)
         val seqBefore = ScreenAccessibility.eventSeq()
         val r = read()
         val after = treeHash()
@@ -579,7 +579,7 @@ class AndroidScreen(
             val stored = captureCache.storeChecked(
                 displayBefore = displayBefore, displayAfter = displayId,
                 generationBefore = generationBefore,
-                generationAfter = ScreenAccessibility.windowGeneration(),
+                generationAfter = ScreenAccessibility.windowGeneration(displayId),
                 hash = r.hash,
                 seqBefore = seqBefore, seqAfter = ScreenAccessibility.eventSeq(),
                 atMs = SystemClock.uptimeMillis(),
@@ -621,7 +621,7 @@ class AndroidScreen(
         (captureVirtualPng() as? VirtualScreenshot.Png)?.bytes
 
     internal suspend fun captureVirtualPng(): VirtualScreenshot = withContext(Dispatchers.IO) {
-        val generation = ScreenAccessibility.windowGeneration()
+        val generation = ScreenAccessibility.windowGeneration(displayId)
         // The phone's own screen is looked at on demand (build 58): the picture must be taken after this request,
         // not be the last look from before an action. The agent's virtual display streams frames: no wait.
         if (display.current?.awaitFrameSince(System.nanoTime(), FRESH_FRAME_WAIT_MS) == false) return@withContext VirtualScreenshot.Stale
@@ -631,7 +631,7 @@ class AndroidScreen(
         val raw = display.current?.latestFrameBitmap() ?: return@withContext VirtualScreenshot.Failed
         try {
             val after = read()
-            if (generation != ScreenAccessibility.windowGeneration() || before.hash != after.hash ||
+            if (generation != ScreenAccessibility.windowGeneration(displayId) || before.hash != after.hash ||
                 !after.hasAppWindow || before.passwordField != after.passwordField
             ) return@withContext VirtualScreenshot.Stale
             val previous = SecretRegions.collect(before.entries.map { it.element }, before.windows)
@@ -683,13 +683,13 @@ class AndroidScreen(
     override suspend fun readVisibleText(): List<VisibleTextLine>? = withContext(Dispatchers.IO) {
         if (!hasDisplay || !frameServable() || frameBlack() == true) return@withContext null
         StillFrameRead.read(SystemClock::uptimeMillis, { delay(it) }, ::frameSignature) {
-            val generation = ScreenAccessibility.windowGeneration()
+            val generation = ScreenAccessibility.windowGeneration(displayId)
             val before = read()
             val raw = display.current?.latestFrameBitmap() ?: return@read null
             var transferredToOcr = false
             try {
                 val after = read()
-                if (generation != ScreenAccessibility.windowGeneration() || before.hash != after.hash ||
+                if (generation != ScreenAccessibility.windowGeneration(displayId) || before.hash != after.hash ||
                     !after.hasAppWindow || before.passwordField != after.passwordField
                 ) return@read null
                 val previous = SecretRegions.collect(before.entries.map { it.element }, before.windows) ?: return@read null
@@ -1579,20 +1579,15 @@ class AndroidScreen(
             id = display.get().displayId
             code = launch()
         }
-        val retryUntil = SystemClock.uptimeMillis() + IN_USE_RETRY_MS
-        while (code == ShellService.START_IN_USE_ON_MAIN && SystemClock.uptimeMillis() < retryUntil) {
-            delay(IN_USE_POLL_MS)
-            code = launch()
-        }
         if (code != ShellService.START_OK && code != ShellService.START_OK_COLD_IGNORED) notOpened(packageName, user)
         when (code) {
             ShellService.START_OK, ShellService.START_OK_COLD_IGNORED -> Unit
-            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("app_in_use_by_user")
+            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed")
             ShellService.START_IN_USE_BY_OTHER -> return@withContext IN_USE_BY_OTHER
             ShellService.START_NOT_FOUND -> return@withContext ActionResult.Failed("app_not_found")
             ShellService.START_USER_NOT_ALLOWED -> return@withContext ActionResult.Failed(COPY_NOT_FOUND)
             ShellService.START_COPY_NEEDS_HELPER -> return@withContext ActionResult.Failed(COPY_NEEDS_HELPER)
-            ShellService.START_USED_ON_MAIN -> return@withContext ActionResult.Failed("app_in_use_by_user", HINT_USED_ON_MAIN)
+            ShellService.START_USED_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed")
             ShellService.START_MAIN_TASK_STUCK -> return@withContext ActionResult.Failed(MAIN_TASK_STUCK, HINT_MAIN_TASK_STUCK)
             ShellService.START_COPY_NOT_ARRIVED -> return@withContext ActionResult.Failed(COPY_NOT_OPENED, HINT_COPY_NOT_ARRIVED)
             else -> return@withContext ActionResult.Failed("launch_failed")
@@ -1644,7 +1639,7 @@ class AndroidScreen(
         if (code != ShellService.START_OK) notOpened(packageName, null)
         when (code) {
             ShellService.START_OK -> Unit
-            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("app_in_use_by_user")
+            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed")
             ShellService.START_IN_USE_BY_OTHER -> return@withContext IN_USE_BY_OTHER
             ShellService.START_UNRESOLVED -> return@withContext ActionResult.Failed("cannot_share")
             else -> return@withContext ActionResult.Failed("launch_failed")
@@ -1828,7 +1823,7 @@ class AndroidScreen(
         if (code != ShellService.START_OK) early?.let { notOpened(it, null) }
         when (code) {
             ShellService.START_OK -> Unit
-            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("app_in_use_by_user")
+            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed")
             ShellService.START_IN_USE_BY_OTHER -> return@withContext IN_USE_BY_OTHER
             ShellService.START_UNRESOLVED -> return@withContext ActionResult.Failed("link_unresolved")
             ShellService.START_INVALID_LINK -> return@withContext ActionResult.Failed("invalid_link")
@@ -1947,7 +1942,7 @@ class AndroidScreen(
         if (code != ShellService.START_OK && !action.silent) notOpened(pkg, null)
         when (code) {
             ShellService.START_OK -> Unit
-            ShellService.START_IN_USE_ON_MAIN -> return@withContext SystemActionResult(ActionResult.Failed("app_in_use_by_user"), pkg)
+            ShellService.START_IN_USE_ON_MAIN -> return@withContext SystemActionResult(ActionResult.Failed("launch_failed"), pkg)
             ShellService.START_IN_USE_BY_OTHER -> return@withContext SystemActionResult(IN_USE_BY_OTHER, pkg)
             ShellService.START_UNRESOLVED -> return@withContext SystemActionResult(ActionResult.Failed(SystemActionResult.NOT_SUPPORTED))
             else -> return@withContext SystemActionResult(ActionResult.Failed("launch_failed"), pkg)
@@ -3161,8 +3156,6 @@ class AndroidScreen(
         const val MAIN_TASK_STUCK = "app_stuck_on_main_screen"
         const val HINT_MAIN_TASK_STUCK = "The app has a task behind the owner's screen that could not be closed or moved, so it was not " +
             "opened (opening it would bring that task to the front on the owner's screen). Ask the owner to close it in recents."
-        const val HINT_USED_ON_MAIN = "The owner used this app on their screen a moment ago, or it is playing there; its task is " +
-            "left alone. Try again later or ask the owner."
         const val HINT_COPY_NOT_ARRIVED = "The other copy was asked to open but did not reach the agent's window; nothing was " +
             "left on the owner's screen. Try once more; if it repeats, tell the owner."
         const val PASTE_UNAVAILABLE = "paste_unavailable"
@@ -3190,7 +3183,7 @@ class AndroidScreen(
         const val SECOND_LOOK_CAP_MS = 800L
         const val SETTLE_CAP_MS = 2_000L
         const val SCOPED_KEY_SETTLE_MS = 700L
-        private val MEDIA_KEYS = setOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_STOP, KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS)
+        private val MEDIA_KEYS = setOf(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_STOP, KeyEvent.KEYCODE_MEDIA_NEXT, KeyEvent.KEYCODE_MEDIA_PREVIOUS, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE)
         const val READBACK_QUIET_MS = 200L
         const val READBACK_CAP_MS = 800L
         const val LAUNCH_WAIT_MS = 5_000L
@@ -3199,8 +3192,6 @@ class AndroidScreen(
         val DROPS_SHELL_INPUT_ON_BACKGROUND: Boolean = runCatching {
             (android.os.Build.MANUFACTURER ?: "").lowercase(java.util.Locale.ROOT) in setOf("xiaomi", "redmi", "poco")
         }.getOrDefault(false)
-        const val IN_USE_RETRY_MS = 3_000L
-        const val IN_USE_POLL_MS = 500L
         const val POLL_MS = 100L
         /** 设闹钟后等系统的下一个闹钟变,最多这么久、这么久看一次。 */
         const val ALARM_WAIT_MS = 3_000L

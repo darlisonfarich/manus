@@ -91,7 +91,7 @@ class McpPhoneTools(private val host: DirectPhoneHost, private val owner: String
         McpTaskTools.Tool("phone_volume", "Set the phone's media volume in one call: level 0-100 sets it directly; direction up, down or mute moves one step. Give exactly one of the two. Works with no app open and the screen off; answers the level the phone now has.", schema(listOf("request_id"),
             "direction" to string("up, down or mute (one step)"), "level" to integer("Media volume to set, in percent", 0, 100), id, approval), false),
         McpTaskTools.Tool("phone_media", "Send a media control to the phone's active player (the music playing, wherever it is). Works with no app open and the screen off.", schema(listOf("action", "request_id"),
-            "action" to string("play_pause, stop, next or previous"), id, approval), false),
+            "action" to string("play, pause, play_pause, stop, next or previous (play/pause are not toggles)"), id, approval), false),
         McpTaskTools.Tool("phone_back", "Go back in the virtual display.", schema(listOf("request_id"), id, approval), false),
         McpTaskTools.Tool("phone_run", "Run an ordered batch of at most 30 predefined atomic actions, verified individually. No autonomous decisions. A step's arguments may carry its own approval_token.", schema(listOf("commands", "request_id"),
             "commands" to array("Array of {name, arguments} (without individual request_id).", 30), id), false),

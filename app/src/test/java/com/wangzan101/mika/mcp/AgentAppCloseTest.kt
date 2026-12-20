@@ -86,4 +86,25 @@ class AgentAppCloseTest {
         assertFalse("tasksClosed" in a)
         assertFalse("mainScreenUnchanged" in a)
     }
+
+    @Test fun helperFailedIsNotACloseAndRetriesOnce() {
+        assertEquals(AgentAppClose.HelperClose.NO_HELPER, AgentAppClose.helperClose(false, null, null, null, 0))
+        assertEquals(AgentAppClose.HelperClose.CLOSED, AgentAppClose.helperClose(true, 1, 0, null, 0))
+        assertEquals(AgentAppClose.HelperClose.RETRY, AgentAppClose.helperClose(true, 0, 1, null, 0))
+        assertEquals(AgentAppClose.HelperClose.FAILED, AgentAppClose.helperClose(true, 0, 1, null, 1))
+        assertEquals(AgentAppClose.HelperClose.FAILED, AgentAppClose.helperClose(true, null, null, "SecurityException", 1))
+        val a = AgentAppClose.answer(AgentAppClose.Plan(music, null, false), 0, false, AgentAppClose.Media.NOT_PLAYING, null,
+            listOf(music to 0), mainUnchanged = true, tasksFailed = 1)
+        assertEquals(JsonPrimitive(false), a["ok"])
+        assertEquals(AgentAppClose.APP_NOT_CLOSED, a["error"]!!.jsonPrimitive.content)
+        assertEquals(JsonPrimitive(1), a["tasksFailed"])
+        assertFalse("closed" in a)
+    }
+
+    @Test fun taskLeftPollsBrieflyBeforeDeclaringLeft() {
+        val reads = ArrayDeque(listOf<Boolean?>(true, true, false))
+        assertEquals(false, AgentAppClose.pollTaskLeft { reads.removeFirst() })
+        assertEquals(true, AgentAppClose.pollTaskLeft(attempts = 2) { true })
+        assertNull(AgentAppClose.pollTaskLeft(attempts = 2) { null })
+    }
 }

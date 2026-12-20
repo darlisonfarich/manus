@@ -179,7 +179,7 @@ class GadgetPhoneActionsTest {
         fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
         for (code in GadgetPhoneActions.EXPLANATIONS.keys) {
             val e = err("""{"ok":false,"error":"$code","executed":false,"message":"Private Label 42"}""")
-            val expected = if (code in GadgetPhoneActions.MISSING_SOMETHING) ErrorCode.UNAVAILABLE else ErrorCode.EXECUTOR_ERROR
+            val expected = if (code in GadgetPhoneActions.MISSING_SOMETHING || code in GadgetPhoneActions.CLOSE_REFUSALS) ErrorCode.UNAVAILABLE else ErrorCode.EXECUTOR_ERROR
             assertEquals(code, expected, e.code)
             val detail = e.detail!!
             assertTrue(detail, detail.startsWith("$code: "))
@@ -521,7 +521,7 @@ class GadgetPhoneActionsTest {
     @Test fun closeAppRefusalsCarryTheReasonAndTheNextStep() {
         fun err(raw: String) = GadgetPhoneActions.result("phone.close_app", json(raw)) as CommandResult.Err
         val absent = err("""{"ok":false,"error":"app_not_in_agent_windows","executed":false}""")
-        assertEquals(ErrorCode.EXECUTOR_ERROR, absent.code)
+        assertEquals(ErrorCode.UNAVAILABLE, absent.code)
         assertTrue(absent.detail!!, absent.detail!!.startsWith("app_not_in_agent_windows: ") && "phone.status" in absent.detail!!)
         val left = err("""{"ok":false,"error":"app_not_closed"}""")
         assertTrue(left.detail!!, left.detail!!.startsWith("app_not_closed: "))
@@ -529,10 +529,14 @@ class GadgetPhoneActionsTest {
         assertEquals("reconcile_request_id", err("""{"ok":false,"error":"delivery_unknown","executed":false}""").detail)
     }
 
-    @Test fun recentsOnTheAgentsWindowIsRefusedPointingAtCloseApp() {
-        val e = GadgetPhoneActions.result("phone.press_key", json("""{"ok":false,"error":"no_recents_in_agent_window","executed":false}""")) as CommandResult.Err
+    @Test fun recentsIsAllowedAndAnUnknownKeyExplainsInvalidKey() {
+        val e = GadgetPhoneActions.result("phone.press_key", json("""{"ok":false,"error":"invalid_key","executed":false}""")) as CommandResult.Err
         assertEquals(ErrorCode.EXECUTOR_ERROR, e.code)
-        assertTrue(e.detail!!, "phone.close_app" in e.detail!!)
+        assertTrue(e.detail!!, e.detail!!.startsWith("invalid_key: ") && "KEYCODE_APP_SWITCH" in e.detail!!)
+        val press = GadgetPhoneActions.specs({ "active" }) { _, _ -> json("""{"ok":true}""") }
+            .first { it.name == "phone.press_key" }
+        assertTrue(press.description, "Recents (KEYCODE_APP_SWITCH) is allowed in your window" in press.description)
+        assertTrue(press.description, "no_recents_in_agent_window" !in press.description)
     }
 
     @Test fun cancelSaysTheAppsItLeftPlayingAndCanCloseThem() {

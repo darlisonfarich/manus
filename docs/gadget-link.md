@@ -1,5 +1,8 @@
 # Manus — celular como gadget Muse (gadget-link)
 
+
+> **Build 89 (0.1.89) — verdade nova, substitui trechos abaixo que ensinam desistir/esperar por `app_in_use_by_user`:** o dono usando a versão normal na tela principal NÃO bloqueia abrir/fechar/agir na janela do agente (nem leitura); só outra tarefa do agente segurando a cópia recusa (`app_in_use_by_other_task`), e telas seguras/senha continuam recusando. `phone_media` ganha `play`/`pause` reais (126/127, sem toggle), rota audio sem tela preferida; tecla inválida = `invalid_key`. Trechos históricos abaixo ficam como registro, não como regra.
+
 > Estado: **spike**. Meta: rodar o papel de *gadget* do Muse NO celular, como um
 > comunicador — um daemon que ouve a palavra-chave "oi Muse" e abre a sessão de
 > voz **realtime oficial** do SDK contra a VM arrendada da conta, para conversar

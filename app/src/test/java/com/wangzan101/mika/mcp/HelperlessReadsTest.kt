@@ -49,7 +49,7 @@ class HelperlessReadsTest {
             }
         } as ScreenPort
         return DirectPhoneReads(
-            screen, { 1L }, { protection }, { false }, { capture },
+            screen, { 1L }, { protection }, { capture },
             { data, limit -> encodePhoneScreenshot(data, limit) { _, _ -> null } },
         )
     }
@@ -102,5 +102,15 @@ class HelperlessReadsTest {
         assertNotNull(runBlocking { phone.tree(false) })
         assertNotNull(runBlocking { phone.screenshot() })
         assertEquals(null, code { phone.checkActionSurface() })
+    }
+
+    @Test fun virtualLaunchSurfaceSkipsStabilityButKeepsSecureGate() {
+        // Build 89: busy current window (changed during read) stales a normal action surface,
+        // but not a virtual launch (stabilityRequired=false); secure still refuses either way.
+        val busy = reads(appWindow().copy(changedDuringRead = true), verdict(windows = 1))
+        assertEquals(ErrorCode.STALE_SNAPSHOT.toString(), code { busy.checkActionSurface() })
+        assertEquals(null, code { busy.checkActionSurface(stabilityRequired = false) })
+        val secure = reads(appWindow(), VirtualWindowProtection.Secure)
+        assertEquals(ErrorCode.LOCAL_GATE_DENIED.toString(), code { secure.checkActionSurface(stabilityRequired = false) })
     }
 }

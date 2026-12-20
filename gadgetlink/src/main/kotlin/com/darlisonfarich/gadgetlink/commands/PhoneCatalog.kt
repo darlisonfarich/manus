@@ -337,7 +337,7 @@ object PhoneCatalog {
             name = "phone.media",
             description = "Send a media control to the phone's active player (the music playing, wherever it is). Works with no app open and the screen off.",
             required = linkedMapOf(
-                "action" to ParamSpec(ParamType.STRING, "play_pause, stop, next or previous"),
+                "action" to ParamSpec(ParamType.STRING, "play, pause, play_pause, stop, next or previous"),
                 "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for this action. Never reuse for a different operation. [max 64 chars]"),
             ),
             optional = linkedMapOf(

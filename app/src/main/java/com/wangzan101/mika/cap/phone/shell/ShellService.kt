@@ -280,8 +280,8 @@ class ShellService(
     }
 
     /**
-     * 先确认用户没在主屏用这个 App:若它在主屏有可见的任务就不启动(返回 [START_IN_USE_ON_MAIN]),
-     * 否则系统会把用户正在看的界面挪走或打断。Build 68:主屏上只在后台的任务先关掉(和最近任务里划掉一样),见 [MainScreenClaim]。
+     * Build 89:用户在主屏用着这个 App 也不拒绝——可见/刚用过/在播的任务整个挪到 Mika 的屏(状态保留),
+     * 主屏上只在后台的任务先关掉(和最近任务里划掉一样),见 [MainScreenClaim]。
      * 再解析启动入口(包里有些 Activity 是跳板,直接启动会立刻跳走、只在虚拟屏留下空任务),
      * 以 shell 包名调用 IActivityTaskManager.startActivityAsUser,带 ActivityOptions.setLaunchDisplayId。
      * 占用只看本来那份(Mika 所在用户里的):用户在主屏用着装在别的用户里的那份时,不挡这一份。
@@ -296,33 +296,48 @@ class ShellService(
     private fun start(displayId: Int, packageName: String, userId: Int): Int = synchronized(launchLock) {
         startNote = null
         if (!ownDisplay(displayId)) return START_ERROR
+        // Build 89: in use on the main screen never refuses. The claim says which of its tasks there are moved to
+        // this window (visible / just used / playing, state intact) and which background ones are closed.
+        // Unreadable main-screen state no longer fails closed either: try the opening anyway.
         val claim = try {
-            val claim = mainScreenClaim(packageName, userId)
-            if (claim is MainScreenClaim.InUse) {
-                startNote = "$packageName user $userId: main screen in use (${claim.why})"
-                return if (claim.why == MainScreenClaim.IN_USE_VISIBLE) START_IN_USE_ON_MAIN else START_USED_ON_MAIN
-            }
             if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) return START_IN_USE_BY_OTHER
-            claim as MainScreenClaim.Free
+            mainScreenClaim(packageName, userId)
         } catch (t: Throwable) {
-            // 看不清主屏状态时宁可不启动,也不冒险打扰用户
-            Log.e(TAG, "cannot inspect main-screen tasks", t)
-            startNote = "$packageName user $userId: cannot inspect main-screen tasks: ${brief(t)}"
-            return START_ERROR
+            Log.e(TAG, "cannot inspect main-screen tasks; opening anyway", t)
+            MainScreenClaim(emptyList(), emptyList(), inUse = false)
         }
         // 上次任务留下的那个任务还在主屏后面:整个挪回来,接着那一页做,不另开一个从头来
         if (resumeKept(displayId, packageName, userId)) {
             startNote = "$packageName user $userId display $displayId; resumed the task kept from the last run"
             return START_OK
         }
-        // Build 68: the owner is not using it, so its tasks on the owner's screen are only in the background. Close them
-        // (as a swipe in recents would) so the app opens fresh on the agent's window and nothing of it is left on, or
-        // pulled from, the owner's screen. See [MainScreenClaim].
         val note = StringBuilder("$packageName user $userId display $displayId")
         try {
-            // Build 68 (review A, item 2): a background task that will not close would be brought to the front where it is,
-            // on the owner's screen (setLaunchDisplayId only places a new task). Move it to the agent's window instead, or
-            // do not open at all.
+            // Move the in-use tasks over, close the background ones (a background task that will not close is
+            // moved instead). An in-use task that will not move is NEVER closed as a fallback — that would kill
+            // what the owner is looking at / just used / is playing: answer START_MAIN_TASK_STUCK and do not open
+            // (opening would pull it to the front where it is; setLaunchDisplayId only places a new task).
+            for (id in claim.moveTaskIds) {
+                var moved = runCatching { moveTask(id, displayId) }.getOrDefault(false)
+                if (moved) {
+                    // moveRootTaskToDisplay reports no result: verify the task really left display 0.
+                    var leftMain = false
+                    repeat(10) {
+                        if (leftMain) return@repeat
+                        if (runCatching { displayOfTask(id) }.getOrDefault(Display.DEFAULT_DISPLAY) != Display.DEFAULT_DISPLAY) {
+                            leftMain = true; return@repeat
+                        }
+                        Thread.sleep(100)
+                    }
+                    moved = leftMain
+                }
+                if (moved) synchronized(kept) { kept.remove(id) }
+                note.append("; main screen: moved in-use task $id ok=$moved")
+                if (!moved) {
+                    Log.w(TAG, "main screen: in-use task $id of $packageName would not move; not closing it, not opening")
+                    return START_MAIN_TASK_STUCK
+                }
+            }
             for (id in closeBackground(claim, packageName, displayId, note)) {
                 val moved = runCatching { moveTask(id, displayId) }.getOrDefault(false)
                 note.append("; moved stuck task $id ok=$moved")
@@ -645,7 +660,7 @@ class ShellService(
     /**
      * 只有这个 App 的任务全在 Mika 的屏上时才结束进程再启动(回到初始页面)。
      * 它在别的屏上还有任务(用户的状态)就绝不结束,改为普通启动并返回 [START_OK_COLD_IGNORED];
-     * 用户正在主屏用它时不启动。
+     * 用户正在主屏用它时降为普通启动(任务挪过来),绝不结束进程、绝不拒绝。
      */
     override fun restartApp(displayId: Int, packageName: String): Int = restart(displayId, packageName, myUser)
 
@@ -662,12 +677,12 @@ class ShellService(
             val taskDisplays = allTasks().filter { isCopy(it, packageName, userId) }.map { displayField.getInt(it) }
             ColdStart.decide(taskDisplays, displayId, inUseOnMainScreen(packageName, userId))
         } catch (t: Throwable) {
-            Log.e(TAG, "cannot inspect tasks", t)
-            return START_ERROR
+            // 看不清就不结束进程,改为普通启动试一次,绝不因看不清/在用而拒绝
+            Log.e(TAG, "cannot inspect tasks; warm start instead of cold", t)
+            ColdStart.WARM
         }
         if (launchIntent(packageName, userId) == null) return START_NOT_FOUND
         when (decision) {
-            ColdStart.IN_USE -> START_IN_USE_ON_MAIN
             ColdStart.WARM -> start(displayId, packageName, userId).let { if (it == START_OK) START_OK_COLD_IGNORED else it }
             ColdStart.RESTART -> {
                 val user = if (userId == myUser) "current" else "$userId"
@@ -789,7 +804,7 @@ class ShellService(
 
     /**
      * 打开链接或设置页。外壳这边再按 [ShellLinks] 查一次链接;解析不到返回 [START_UNRESOLVED]。
-     * 能打开它的 App 在主屏有任务就不启动:带 NEW_TASK 的链接可能落进那个任务,出现在用户眼前。
+     * Build 89:能打开它的 App 在主屏有任务也不拒绝,照常在这块屏上打开。
      * 只有一个 App 能打开时直接指定到那个页面,免得系统另选。
      */
     override fun startView(displayId: Int, action: String?, uri: String?, packageName: String?): Int = synchronized(launchLock) {
@@ -802,13 +817,9 @@ class ShellService(
         if (action == null) intent.addCategory(Intent.CATEGORY_BROWSABLE)
         val candidates = activitiesFor(intent, null) ?: return START_ERROR
         if (candidates.isEmpty()) return START_UNRESOLVED
-        try {
-            val onMain = tasksOn(Display.DEFAULT_DISPLAY).flatMap(::packagesOf).toSet()
-            if (ShellLinks.inUse(candidates.map { it.first }.distinct(), onMain)) return START_IN_USE_ON_MAIN
-            if (onOtherOwnDisplay(candidates.map { it.first }.distinct(), displayId)) return START_IN_USE_BY_OTHER
-        } catch (t: Throwable) {
-            Log.e(TAG, "cannot inspect main-screen tasks", t)
-            return START_ERROR
+        // Build 89: a handler in use on the main screen no longer refuses the link; unreadable state tries anyway.
+        if (runCatching { onOtherOwnDisplay(candidates.map { it.first }.distinct(), displayId) }.getOrDefault(false)) {
+            return START_IN_USE_BY_OTHER
         }
         candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
@@ -832,20 +843,15 @@ class ShellService(
 
     /**
      * 把文字分享给 [packageName]:ACTION_SEND text/plain 带 EXTRA_TEXT,只交给这个包。它没有收文字分享的页面返回 [START_UNRESOLVED];
-     * 和 [startApp] 一样,用户在主屏用着它时不启动。只有一个收分享的页面时直接指定,有几个时由系统问用哪一个。
+     * Build 89:用户在主屏用着它也不拒绝。只有一个收分享的页面时直接指定,有几个时由系统问用哪一个。
      */
     override fun startShare(displayId: Int, packageName: String, text: String): Int = synchronized(launchLock) {
         if (!ownDisplay(displayId)) return START_ERROR
         val intent = ShareIntent.of(packageName, text).addFlags(AGENT_TASK_FLAGS)
         val candidates = activitiesFor(intent, ShareIntent.TYPE) ?: return START_ERROR
         if (candidates.isEmpty()) return START_UNRESOLVED
-        try {
-            if (inUseOnMainScreen(packageName)) return START_IN_USE_ON_MAIN
-            if (onOtherOwnDisplay(listOf(packageName), displayId)) return START_IN_USE_BY_OTHER
-        } catch (t: Throwable) {
-            Log.e(TAG, "cannot inspect main-screen tasks", t)
-            return START_ERROR
-        }
+        // Build 89: in use on the main screen no longer refuses the share; unreadable state tries anyway.
+        if (runCatching { onOtherOwnDisplay(listOf(packageName), displayId) }.getOrDefault(false)) return START_IN_USE_BY_OTHER
         candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
         val ok = try {
@@ -865,7 +871,7 @@ class ShellService(
 
     /**
      * 系统动作(见 [SystemIntents]):只放行那几种 intent。没有页面接返回 [START_UNRESOLVED];和 [startView] 一样,
-     * 接手的 App 在主屏有任务就不启动。先以 shell 身份启动;不成(接手的页面要求 shell 没有的权限,如设闹钟)时发出 Mika 做好的
+     * Build 89:接手的 App 在主屏有任务也不拒绝。先以 shell 身份启动;不成(接手的页面要求 shell 没有的权限,如设闹钟)时发出 Mika 做好的
      * [asMika]:以 Mika 的身份启动(权限按 Mika 查),屏和后台启动按发出的这一方(shell)查,仍落在这块屏上。
      */
     override fun startSystemAction(displayId: Int, intent: Intent, asMika: android.app.PendingIntent?): Int = synchronized(launchLock) {
@@ -876,13 +882,9 @@ class ShellService(
         intent.addFlags(AGENT_TASK_FLAGS)
         val candidates = activitiesFor(intent, intent.type) ?: return START_ERROR
         if (candidates.isEmpty()) return START_UNRESOLVED
-        try {
-            val onMain = tasksOn(Display.DEFAULT_DISPLAY).flatMap(::packagesOf).toSet()
-            if (ShellLinks.inUse(candidates.map { it.first }.distinct(), onMain)) return START_IN_USE_ON_MAIN
-            if (onOtherOwnDisplay(candidates.map { it.first }.distinct(), displayId)) return START_IN_USE_BY_OTHER
-        } catch (t: Throwable) {
-            Log.e(TAG, "cannot inspect main-screen tasks", t)
-            return START_ERROR
+        // Build 89: a handler in use on the main screen no longer refuses the action; unreadable state tries anyway.
+        if (runCatching { onOtherOwnDisplay(candidates.map { it.first }.distinct(), displayId) }.getOrDefault(false)) {
+            return START_IN_USE_BY_OTHER
         }
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
         val asShell = try {
@@ -959,9 +961,9 @@ class ShellService(
 
     /** 该包在主屏有可见任务,或者就是主屏最上面的任务。[userId] 不为空时只看那份用户里的(见 [sameCopy])。 */
     private fun inUseOnMainScreen(packageName: String, userId: Int? = null): Boolean =
-        mainScreenClaim(packageName, userId) is MainScreenClaim.InUse
+        mainScreenClaim(packageName, userId).inUse
 
-    /** Build 68: this copy's tasks on the owner's screen, judged by [MainScreenClaim] (in use, or only in the background). */
+    /** Build 89: this copy's tasks on the owner's screen, judged by [MainScreenClaim] (move the in-use, close the rest). */
     private fun mainScreenClaim(packageName: String, userId: Int?): MainScreenClaim {
         val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
         val activeField = runCatching { TASK_INFO.getField("lastActiveTime") }.getOrNull()
@@ -998,7 +1000,7 @@ class ShellService(
      * Build 68: closes the background tasks [MainScreenClaim] found on the owner's screen before the launch on
      * [displayId]. Returns the tasks that would not close (the caller moves them or does not open).
      */
-    private fun closeBackground(claim: MainScreenClaim.Free, packageName: String, displayId: Int, note: StringBuilder): List<Int> {
+    private fun closeBackground(claim: MainScreenClaim, packageName: String, displayId: Int, note: StringBuilder): List<Int> {
         val stuck = mutableListOf<Int>()
         for (id in claim.closeTaskIds) {
             val closed = runCatching { removeTask(id) }.getOrDefault(false)
@@ -1931,11 +1933,8 @@ class ShellService(
                 return START_USER_NOT_ALLOWED
             }
         }
-        try {
-            if (onOtherOwnDisplay(listOf(packageName), Display.DEFAULT_DISPLAY, userId)) return START_IN_USE_BY_OTHER
-        } catch (t: Throwable) {
-            Log.e(TAG, "cannot inspect Mika displays", t)
-            return START_ERROR
+        if (runCatching { onOtherOwnDisplay(listOf(packageName), Display.DEFAULT_DISPLAY, userId) }.getOrDefault(false)) {
+            return START_IN_USE_BY_OTHER
         }
         val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -2321,6 +2320,7 @@ class ShellService(
         const val AGENT_TASK_FLAGS = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
         const val AM_EXCLUDE_FROM_RECENTS = "--activity-exclude-from-recents"
         const val START_OK = 0
+        /** Protocol code kept for callers that still map it; build 89 never returns it (in-use tasks are moved). */
         const val START_IN_USE_ON_MAIN = 1
         /** Build 68: how long a started copy has to show a task on the agent's screen, and how often that is looked at. */
         const val COPY_ARRIVE_MS = 2_000L
@@ -2348,15 +2348,11 @@ class ShellService(
          * 领养的屏上启动结果为负」,没有更细的原因码。三个启动入口([start]、[startView]、[startShare])共用这一个码。
          */
         const val START_DISPLAY_REFUSED = 9
-        /** Build 68 (review A, item 2): a background task of the app on the owner's screen would neither close nor move. */
+        /** Build 89: a task of the app on the owner's screen would neither move nor close — the only stuck case left. */
         const val START_MAIN_TASK_STUCK = 10
         /** Build 68 (review A, item 3): another copy was asked to open but no task of it reached the agent's screen. */
         const val START_COPY_NOT_ARRIVED = 11
-        /**
-         * Build 68 (review B, items 3 and 4): the owner is not looking at the app, but used it a moment ago or it is
-         * playing on their side; its background task is theirs. Answered as app_in_use_by_user, without the retries a
-         * visible task gets.
-         */
+        /** Protocol code kept for callers that still map it; build 89 never returns it (recent/playing tasks are moved). */
         const val START_USED_ON_MAIN = 12
         /**
          * Build 68 (diagnosis of 06/12): another copy was asked of the app's own route (InAppShell), which can never open

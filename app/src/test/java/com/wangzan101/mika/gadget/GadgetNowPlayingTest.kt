@@ -241,7 +241,7 @@ class GadgetNowPlayingTest {
                 }
             } as ScreenPort
         fun reads(screen: ScreenPort) = DirectPhoneReads(
-            screen, { 1L }, { VirtualWindowProtection.Clear }, { false },
+            screen, { 1L }, { VirtualWindowProtection.Clear },
             { error("no screenshot") }, { _, _ -> null },
         )
 

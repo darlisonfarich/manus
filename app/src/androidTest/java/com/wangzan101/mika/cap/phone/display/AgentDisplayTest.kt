@@ -99,15 +99,17 @@ class AgentDisplayTest {
     }
 
     @Test
-    fun startAppRefusesAppVisibleOnMainScreen() {
+    fun startAppMovesAppVisibleOnMainScreen() {
         val d = newDisplay()
         shellCommand("am start -W -a android.settings.SETTINGS --display 0")
         try {
             val mainTop = pollUntil(5_000) { shell.topTaskId(Display.DEFAULT_DISPLAY).takeIf { it != -1 } }
-            assertEquals(ShellService.START_IN_USE_ON_MAIN, shell.startApp(d.displayId, SETTINGS))
-            Thread.sleep(1_000)
-            assertEquals("main screen top task changed", mainTop, shell.topTaskId(Display.DEFAULT_DISPLAY))
-            assertEquals(-1, shell.topTaskId(d.displayId))
+            assertNotNull("settings never reached the main screen", mainTop)
+            // Build 89: visible on the owner's screen no longer refuses — the task moves here, state intact.
+            assertEquals(ShellService.START_OK, shell.startApp(d.displayId, SETTINGS))
+            val moved = pollUntil(5_000) { shell.topTaskId(d.displayId).takeIf { it != -1 } }
+            assertNotNull("no task arrived on the agent display", moved)
+            assertTrue("settings task still tops the main screen", shell.topTaskId(Display.DEFAULT_DISPLAY) != mainTop)
         } finally {
             // 测试自己在主屏打开的设置:回桌面并结束它,免得收尾动画期间仍算「主屏可见」影响后面的用例
             shellCommand("input -d 0 keyevent KEYCODE_HOME")

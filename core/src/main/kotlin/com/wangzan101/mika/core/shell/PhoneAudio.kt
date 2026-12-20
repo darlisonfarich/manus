@@ -30,7 +30,7 @@ object PhoneAudio {
     }
 
     /** KeyEvent.KEYCODE_MEDIA_*: o mesmo número no Android. */
-    private val MEDIA = mapOf("play_pause" to 85, "stop" to 86, "next" to 87, "previous" to 88)
+    private val MEDIA = mapOf("play_pause" to 85, "stop" to 86, "next" to 87, "previous" to 88, "play" to 126, "pause" to 127)
 
     /** Exatamente um de `level` (inteiro 0–100) e `direction` (up, down, mute). */
     fun volume(args: JsonObject): Plan {

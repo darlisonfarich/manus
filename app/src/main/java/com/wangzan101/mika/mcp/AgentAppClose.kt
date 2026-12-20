@@ -92,11 +92,16 @@ internal object AgentAppClose {
      */
     fun answer(
         plan: Plan, tasksClosed: Int?, taskLeft: Boolean?, media: Media, forceStopCode: Int?,
-        remaining: List<Pair<String, Int?>>, mainUnchanged: Boolean?,
+        remaining: List<Pair<String, Int?>>, mainUnchanged: Boolean?, tasksFailed: Int? = null,
     ): JsonObject {
-        if (taskLeft == true) return buildJsonObject {
+        // Build 89: the helper said a task would not close (failed>0): never answer closed, even if the
+        // released window later hid the task. Named app_not_closed with the count.
+        if (taskLeft == true || (tasksFailed ?: 0) > 0) return buildJsonObject {
             put("ok", false); put("error", APP_NOT_CLOSED)
             put("package", plan.packageName); plan.user?.let { put("user", it) }
+            tasksClosed?.let { put("tasksClosed", it) }
+            tasksFailed?.takeIf { it > 0 }?.let { put("tasksFailed", it) }
+            put("agentWindows", windows(remaining))
         }
         return buildJsonObject {
             put("ok", true)
@@ -122,6 +127,35 @@ internal object AgentAppClose {
     const val NOT_IN_WINDOWS = "app_not_in_agent_windows"
     /** The window was released and the app still has a task on one of the agent's windows. */
     const val APP_NOT_CLOSED = "app_not_closed"
+    /** Closing threw before an answer (host catch); named, never a bare executor_error. */
+    const val CLOSE_FAILED = "close_failed"
+
+    /**
+     * Build 89: what the helper's closeAppOnDisplay bundle means. [error] non-null or [failed]>0 = the helper
+     * did NOT close everything: the host must not release the window as if closed; retry the helper once, then
+     * answer [APP_NOT_CLOSED]/[CLOSE_FAILED] keeping the window. Null bundle = no helper (window release only).
+     */
+    enum class HelperClose { NO_HELPER, CLOSED, RETRY, FAILED }
+    fun helperClose(bundlePresent: Boolean, closed: Int?, failed: Int?, error: String?, attempt: Int): HelperClose = when {
+        !bundlePresent -> HelperClose.NO_HELPER
+        error == null && (failed ?: 0) == 0 -> HelperClose.CLOSED
+        attempt < 1 -> HelperClose.RETRY
+        else -> HelperClose.FAILED
+    }
+
+    /**
+     * Build 89: taskLeft with a short poll — a just-removed task can linger one read. [read] true=task present,
+     * false=gone, null=unreadable. Stops at first false; unreadable stays null (nothing claimed).
+     */
+    fun pollTaskLeft(attempts: Int = 4, pause: () -> Unit = {}, read: () -> Boolean?): Boolean? {
+        var last: Boolean? = null
+        repeat(attempts.coerceAtLeast(1)) { i ->
+            last = read()
+            if (last == false) return false
+            if (i < attempts - 1) pause()
+        }
+        return last
+    }
 
     // IMikaShell.forceStopApp answers (ShellService.FORCE_STOP_*), repeated here so the decisions stay plain Kotlin.
     const val FORCE_STOP_DONE = 0

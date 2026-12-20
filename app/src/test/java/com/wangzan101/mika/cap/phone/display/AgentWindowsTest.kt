@@ -3,6 +3,7 @@ package com.wangzan101.mika.cap.phone.display
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -188,5 +189,29 @@ class AgentWindowsTest {
         assertTrue(w.holds("whatsapp", 999))
         assertTrue(w.close("whatsapp", 999))
         assertEquals(listOf("whatsapp" to null), w.held)
+    }
+
+    @Test fun closeWithoutUserClosesTheOwnVersionLabeledUserZero() {
+        // Build 89 (99/Spotify): open labels own user 0, close_app omits user (null) — must still close.
+        val w = windows()
+        w.prepareOpen("com.taxis99", 0).also { runBlocking { w.get() }; w.settleOpen(opened = true) }
+        assertTrue(w.holds("com.taxis99", null))
+        assertEquals(0, w.resolvedUser("com.taxis99", null))
+        assertTrue(w.screenOf("com.taxis99", null) != null)
+        assertTrue(w.close("com.taxis99", null))
+        assertFalse(w.holds("com.taxis99", null))
+    }
+
+    @Test fun closeWithoutUserClosesTheOnlyCopyHeldButNotAnAmbiguousOne() {
+        val w = windows()
+        w.prepareOpen("com.spotify.music", 999).also { runBlocking { w.get() }; w.settleOpen(opened = true) }
+        assertEquals(999, w.resolvedUser("com.spotify.music", null)) // provenance: agent opened that copy
+        assertTrue(w.close("com.spotify.music", null))
+        // Two non-own copies: null names neither.
+        w.prepareOpen("app", 999).also { runBlocking { w.get() }; w.settleOpen(opened = true) }
+        w.prepareOpen("app", 998).also { runBlocking { w.get() }; w.settleOpen(opened = true) }
+        assertFalse(w.holds("app", null))
+        assertFalse(w.close("app", null))
+        assertTrue(w.close("app", 998))
     }
 }

@@ -38,7 +38,7 @@ internal object GadgetPhoneActions {
         "phone.cancel" to setOf("closed", "cancelledIntents", "closePending", "stillPlaying", "appsStopped", "mediaChecked"),
         // Build 74: one app closed, the session kept (see AgentAppClose).
         CLOSE_APP to setOf("closed", "package", "user", "tasksClosed", "verified", "media", "forceStopped", "forceStopRefused",
-            "active", "agentWindows", "mainScreenUnchanged"),
+            "active", "agentWindows", "mainScreenUnchanged", "tasksFailed"),
         // Build 61: Show taps and Pointer location through the helper (TouchOverlays); not a screen action, never a batch step.
         "phone.touch_overlays" to setOf("show_touches", "pointer_location"),
         // Build 61: the level the phone now has (read back), and the media key that was sent.
@@ -72,7 +72,8 @@ internal object GadgetPhoneActions {
         "A copy already open in your window asked onto the owner's screen is refused by name " +
         "(app_open_on_virtual_display), never moved silently. A copy has its own task and " +
         "account, so it opens in your window even while the owner uses the normal one " +
-        "(app_in_use_by_user is about the copy you asked for). Never type " +
+        "(build 89: the owner using the normal version on their screen never blocks your window; " +
+        "only another agent task holding the copy refuses, as app_in_use_by_other_task). Never type " +
         "the owner's passwords. The local app, stop and write authorization applies to both."
     /** Build 68 (owner, 06/12): the list tells the two versions of an app apart. */
     private val listAppsDescription = "List installed application package names and labels. An app installed twice (dual " +
@@ -105,7 +106,7 @@ internal object GadgetPhoneActions {
     )
     private val closeAppOptional = linkedMapOf(
         "user" to ParamSpec(ParamType.INTEGER,
-            "Only for the copy of an app installed twice: the user of that copy's device.agentWindows entry. Leave out for the normal version."),
+            "Only to pick between copies of an app installed twice: the user of that copy's device.agentWindows entry. Leave out to close the copy open in your window (the normal version, or the only copy held)."),
         "force_stop" to ParamSpec(ParamType.BOOLEAN,
             "Also stop the app's process when it is silent (default false: only an app still playing is stopped)."),
     )
@@ -116,9 +117,9 @@ internal object GadgetPhoneActions {
     private val closeAppsParam = ParamSpec(ParamType.BOOLEAN,
         "Also stop the apps of the released windows that still play (default false: music keeps playing).")
     private val pressKeyDescription = "Press a key allowed by the agent virtual-display key policy. HOME, volume and media " +
-        "keys are scoped to your window; Power remains blocked. Your window has no Recents screen: KEYCODE_APP_SWITCH is " +
-        "refused there (no_recents_in_agent_window) and works only with screen main, on the owner's order. To close an " +
-        "app use phone.close_app, never keys."
+        "keys are scoped to your window; Power remains blocked. Recents (KEYCODE_APP_SWITCH) is allowed in your " +
+        "window too (build 89). To close an app use phone.close_app, never keys. An unknown or disallowed key " +
+        "answers invalid_key."
 
     /**
      * Build 64: what the Muse reads about the two commands that now do more than the generated catalog (the mika golden)
@@ -130,13 +131,13 @@ internal object GadgetPhoneActions {
         "logged out; the first receives media keys), device.volume, device.battery, device.network, device.helper; plus " +
         "session state and whether writes are permitted. Call it first whenever the request depends on what the phone is " +
         "doing (what is playing and where, which app is open, whether an app is ready) instead of opening apps to find out."
-    private val mediaDescription = "Control the phone's music without touching any screen. play_pause, stop, next or " +
-        "previous go to the active player (the music playing, wherever it is). play_search plays what query finds straight " +
+    private val mediaDescription = "Control the phone's music without touching any screen. play, pause (real play/pause, not toggles), " +
+        "play_pause, stop, next or previous go to the active player (the music playing, wherever it is). play_search plays what query finds straight " +
         "in a player (package, else the one in use), opening nothing on the owner's screen, and answers playing, app, title " +
         "and artist, or the player's own error in playerError (e.g. logged out: tell the owner). Use play_search to play " +
         "music instead of opening the app. Works with no app open and the screen off."
     private val mediaRequired = linkedMapOf(
-        "action" to ParamSpec(ParamType.STRING, "play_pause, stop, next, previous or play_search"),
+        "action" to ParamSpec(ParamType.STRING, "play, pause, play_pause, stop, next, previous or play_search"),
         "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for this action. Never reuse for a different operation. [max 64 chars]"),
     )
     private val mediaSearchParams = linkedMapOf(
@@ -414,6 +415,9 @@ internal object GadgetPhoneActions {
             // The host names why it is unavailable (accessibility_off, gadget_link_down, ...) when it knows.
             reason in setOf("phone_unavailable", "launch_in_flight", "cancelled", "intent_queue_full", "session_not_found") ->
                 CommandResult.Err(ErrorCode.UNAVAILABLE, cause?.takeIf { SAFE_CODE.matches(it) })
+            // Build 89: close_app refusals are named states, not executor failures: not-in-windows is a
+            // precondition the caller fixes from status; not-closed/close-failed say read status first.
+            reason in CLOSE_REFUSALS -> CommandResult.Err(ErrorCode.UNAVAILABLE, explained(reason!!))
             // Build 68 (owner, 06/12): the owner set which version of this app the agent uses; say which one to open.
             reason in VERSION_REFUSALS -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR, versionDetail(reason!!, (raw["useUser"] as? JsonPrimitive)?.intOrNull))
             // Build 80: the executor's own exception, named by type only (ToolDispatcher allowlists the class);
@@ -464,6 +468,7 @@ internal object GadgetPhoneActions {
 
     private const val USER_MAX = 100_000
 
+    internal val CLOSE_REFUSALS = setOf("app_not_in_agent_windows", "app_not_closed", "close_failed")
     internal val MISSING_SOMETHING = setOf("copy_needs_helper", "copy_list_unreadable", "copy_unavailable", "app_closed_helper_lost")
 
     /** Fixed, ASCII, short: detail is cut at 200 characters by the dispatcher. */
@@ -488,7 +493,7 @@ internal object GadgetPhoneActions {
         "app_not_in_agent_windows" to "that app (and user) is not open in any of your windows, so nothing was closed; see phone.status device.agentWindows",
         "app_not_closed" to "its window was released but the app still has a task in one of your windows; read phone.status before saying it closed",
         "close_failed" to "closing the app failed before an answer; read phone.status device.agentWindows to see whether it is still open",
-        "no_recents_in_agent_window" to "your window has no Recents screen (only the owner's main screen has one); to close an app use phone.close_app",
+        "invalid_key" to "that key is unknown or not allowed here; use an allowed KEYCODE_* name (e.g. KEYCODE_HOME, KEYCODE_APP_SWITCH for Recents, KEYCODE_BACK)",
         "volume_blocked_dnd" to "the phone refused the volume change (do-not-disturb/policy) and no helper could apply it; turn off do-not-disturb or start the helper",
         "volume_not_applied" to "the system held the volume (fixed volume, headphone safety limit or policy); the answer level is the real one",
         "audio_unavailable" to "the phone audio service refused; try again",

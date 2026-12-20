@@ -331,13 +331,14 @@ class PhoneMacroTest {
         val clock = FakeClock()
         ok(run(phone, json("""{"request_id": "r7", "steps": [
             {"op": "media", "action": "next"}, {"op": "media", "action": "play_pause"}, {"op": "wait_ms", "ms": 300},
-            {"op": "key", "key": "back"}, {"op": "key", "key": "home"}, {"op": "key", "key": "enter"},
+            {"op": "key", "key": "back"}, {"op": "key", "key": "home"}, {"op": "key", "key": "enter"}, {"op": "key", "key": "recents"},
             {"op": "wait_text", "text": "sexual healing"}
         ]}"""), clock))
-        assertEquals(listOf("phone.media", "phone.media", "phone.press_back", "phone.press_key", "phone.press_key"), phone.acts.map { it.first })
+        assertEquals(listOf("phone.media", "phone.media", "phone.press_back", "phone.press_key", "phone.press_key", "phone.press_key"), phone.acts.map { it.first })
         assertEquals("next", phone.acts[0].second["action"]!!.jsonPrimitive.content)
         assertEquals("KEYCODE_HOME", phone.acts[3].second["key"]!!.jsonPrimitive.content)
         assertEquals("KEYCODE_ENTER", phone.acts[4].second["key"]!!.jsonPrimitive.content)
+        assertEquals("KEYCODE_APP_SWITCH", phone.acts[5].second["key"]!!.jsonPrimitive.content)
         assertTrue(300L in clock.slept)
     }
 

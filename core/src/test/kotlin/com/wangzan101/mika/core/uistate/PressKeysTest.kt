@@ -35,4 +35,13 @@ class PressKeysTest {
     @Test fun scopedKeyWithoutDisplayReadbackSucceedsAfterInjection() {
         assertTrue(PressKeys.scopedKeyFailure(true, null) == null)
     }
+
+    @Test fun mediaPlayPauseAreRealKeysVirtualOnly() {
+        assertTrue(PressKeys.resolve("KEYCODE_MEDIA_PLAY", PressKeys.Scope.VirtualDisplay) == 126)
+        assertTrue(PressKeys.resolve("KEYCODE_MEDIA_PAUSE", PressKeys.Scope.VirtualDisplay) == 127)
+        assertTrue(PressKeys.resolve("127", PressKeys.Scope.VirtualDisplay) == 127)
+        assertTrue(PressKeys.resolve("KEYCODE_MEDIA_PAUSE", PressKeys.Scope.AnyDisplay) == null)
+        assertTrue(PressKeys.resolve("KEYCODE_NOPE", PressKeys.Scope.VirtualDisplay) == null)
+    }
+
 }

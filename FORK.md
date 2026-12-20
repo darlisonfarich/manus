@@ -1,5 +1,8 @@
 # Manus — registro de fork modificado
 
+
+> **Build 89 (0.1.89) — verdade nova, substitui trechos abaixo que ensinam desistir/esperar por `app_in_use_by_user`:** o dono usando a versão normal na tela principal NÃO bloqueia abrir/fechar/agir na janela do agente (nem leitura); só outra tarefa do agente segurando a cópia recusa (`app_in_use_by_other_task`), e telas seguras/senha continuam recusando. `phone_media` ganha `play`/`pause` reais (126/127, sem toggle), rota audio sem tela preferida; tecla inválida = `invalid_key`. Trechos históricos abaixo ficam como registro, não como regra.
+
 Este repositório é um **fork modificado** do projeto [Mika](https://github.com/wangzan101/Mika)
 (de wangzan101), distribuído sob a **Apache License 2.0**. Os arquivos `LICENSE` e `NOTICE`
 originais estão mantidos sem alteração, assim como os avisos de copyright existentes nos

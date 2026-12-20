@@ -57,8 +57,8 @@ object PhoneMacro {
     val OPS = setOf("open_app", "tap_text", "tap_desc", "tap_xy", "type_text", "wait_text", "media", "volume", "key", "wait_ms")
     /** "tap" é apelido de tap_xy no parse (mesmos campos estritos); o passo guarda o nome canônico. */
     private val OP_ALIASES = mapOf("tap" to "tap_xy")
-    private val MEDIA = setOf("next", "previous", "play_pause")
-    private val KEYS = setOf("back", "home", "enter", "volume_up", "volume_down", "volume_mute")
+    private val MEDIA = setOf("next", "previous", "play_pause", "play", "pause")
+    private val KEYS = setOf("back", "home", "enter", "recents", "volume_up", "volume_down", "volume_mute")
     private val MATCHES = setOf("exact", "contains", "prefix")
     private val SAFE = Regex("[a-z0-9_]{1,40}")
     private val VAR_NAME = Regex("[A-Za-z_][A-Za-z0-9_]{0,31}")
@@ -111,7 +111,7 @@ object PhoneMacro {
             "between steps). Ops: open_app{package,cold?,target?}, tap_text/tap_desc{text|any,match?,role?,index?,timeout_ms?}, " +
             "type_text{text,field?,field_match?,enter?,timeout_ms?}, wait_text{text|any,match?,role?,timeout_ms?}, " +
             "tap_xy{x,y} (alias tap; normalized 0-999 coordinates, no tree read), " +
-            "media{action: next|previous|play_pause}, volume{level: 0-100 | direction: up|down|mute}, key{key: back|home|enter|volume_up|volume_down|volume_mute}, wait_ms{ms}. match: exact (default), " +
+            "media{action: next|previous|play_pause|play|pause}, volume{level: 0-100 | direction: up|down|mute}, key{key: back|home|enter|recents|volume_up|volume_down|volume_mute}, wait_ms{ms}. match: exact (default), " +
             "contains or prefix, case-insensitive; matches are ordered topmost first and contains/prefix take the topmost. " +
             "An exact-match tap whose text appears on more than one element taps the single actionable one (a display " +
             "showing the same text as its button is not ambiguity); with zero or several actionable matches it stops " +
@@ -571,6 +571,7 @@ object PhoneMacro {
                     "volume_mute" -> act("phone.volume", mapOf("direction" to JsonPrimitive("mute")))
                     "back" -> act("phone.press_back", emptyMap())
                     "home" -> act("phone.press_key", mapOf("key" to JsonPrimitive("KEYCODE_HOME")))
+                    "recents" -> act("phone.press_key", mapOf("key" to JsonPrimitive("KEYCODE_APP_SWITCH")))
                     else -> act("phone.press_key", mapOf("key" to JsonPrimitive("KEYCODE_ENTER")))
                 }
                 emptyMap()

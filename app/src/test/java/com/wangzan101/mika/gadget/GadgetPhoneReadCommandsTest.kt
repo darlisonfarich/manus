@@ -59,7 +59,6 @@ class GadgetPhoneReadCommandsTest {
         var snapshot: (Int) -> ScreenSnapshot = { ScreenSnapshot("peek-$it", null, emptyList(), 100, 200, hasWindow = false) }
         var generation: () -> Long = { 1 }
         var protection: () -> VirtualWindowProtection = { VirtualWindowProtection.Clear }
-        var occupied = false
         var capture: () -> VirtualScreenshot = { VirtualScreenshot.Png("png".toByteArray()) }
         var encode: (ByteArray, Int) -> EncodedPhoneScreenshot? = { data, limit -> encodePhoneScreenshot(data, limit) { _, _ -> null } }
 
@@ -72,7 +71,7 @@ class GadgetPhoneReadCommandsTest {
         } as ScreenPort
 
         fun reads(port: ScreenPort = screen) = DirectPhoneReads(
-            port, { generation() }, { protection() }, { occupied },
+            port, { generation() }, { protection() },
             { captures.incrementAndGet(); capture() },
             { data, limit -> encode(data, limit) },
             onRefusal = { causes += it },
@@ -289,13 +288,11 @@ class GadgetPhoneReadCommandsTest {
         }
     }
 
-    @Test fun mapsPhysicalOccupancyUnknownProtectionAndCaptureFailures() {
+    @Test fun mapsUnknownProtectionAndCaptureFailures() {
         val phone = TestPhone().apply { snapshot = { sample() } }
         phone.dispatcher().withDispatcher { dispatcher ->
-            phone.occupied = true
-            assertEquals("app_in_use_by_user", dispatcher.invoke("busy", "phone.get_screenshot").error())
-            assertEquals(0, phone.captures.get())
-            phone.occupied = false
+            // Build 89: app in use on the owner's screen no longer refuses the read.
+            assertFalse(dispatcher.invoke("busy", "phone.get_screenshot").containsKey("error"))
             phone.protection = { VirtualWindowProtection.Unknown }
             assertEquals("executor_error", dispatcher.invoke("unknown").error())
             // Build 61: the window check that could not decide says so, apart from an unreadable window.

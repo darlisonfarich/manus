@@ -90,6 +90,12 @@ open class ScreenAccessibility : AccessibilityService() {
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) windowChanges.tryEmit(Unit)
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED || event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             windowGeneration.incrementAndGet()
+            // Build 89 (5 windows): bump only the event's display, so activity in one agent
+            // window no longer invalidates every other window's verdict/capture cache.
+            // Unknown display bumps the shared term every per-display generation includes.
+            val d = displayOf(event)
+            if (d == Display.INVALID_DISPLAY) unknownDisplayGeneration.incrementAndGet()
+            else displayGenerations.computeIfAbsent(d) { java.util.concurrent.atomic.AtomicLong() }.incrementAndGet()
         }
         val app = application as? com.wangzan101.mika.MikaApp
         val access = app?.appAccess?.current()
@@ -453,6 +459,16 @@ open class ScreenAccessibility : AccessibilityService() {
 
         /** 窗口每加上、拿掉、换页一次就加一(任何屏上的都算);只用来判断「窗口自上次以来变没变」,值本身没有含义。 */
         fun windowGeneration(): Long = windowGeneration.get()
+
+        private val displayGenerations = java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.atomic.AtomicLong>()
+        private val unknownDisplayGeneration = java.util.concurrent.atomic.AtomicLong()
+
+        /** Build 89: generation of ONE display (its own bumps + unknown-display bumps; both
+         *  monotonic, so the sum strictly changes on any relevant event and never repeats).
+         *  -1/unknown display = the global generation (conservative, old behaviour). */
+        fun windowGeneration(displayId: Int): Long =
+            if (displayId < 0) windowGeneration.get()
+            else unknownDisplayGeneration.get() + (displayGenerations[displayId]?.get() ?: 0L)
 
         // 悬停、触摸探索、手势识别、无障碍焦点这些不是界面内容的变化
         const val IGNORED_EVENTS = AccessibilityEvent.TYPE_VIEW_HOVER_ENTER or AccessibilityEvent.TYPE_VIEW_HOVER_EXIT or

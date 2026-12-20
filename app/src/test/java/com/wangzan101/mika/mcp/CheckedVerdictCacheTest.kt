@@ -31,11 +31,9 @@ class CheckedVerdictCacheTest {
     private class Fake {
         var current: ScreenSnapshot? = null
         var protection = VirtualWindowProtection.Clear
-        var inUse = false
         var generation = 1L
         var now = 0L
         var protectionCalls = 0
-        var inUseCalls = 0
         /** Build 80: a janela troca durante o dumpsys (TOCTOU do store do veredito). */
         var bumpGenerationOnProtection = false
         var peekCalls = 0
@@ -52,7 +50,6 @@ class CheckedVerdictCacheTest {
             return DirectPhoneReads(
                 screen, { generation },
                 { protectionCalls++; if (bumpGenerationOnProtection) generation++; protection },
-                { inUseCalls++; inUse },
                 { VirtualScreenshot.Png("png".toByteArray()) },
                 { data, limit -> encodePhoneScreenshot(data, limit) { _, _ -> null } },
                 verdictCache = cache, timing = timing, nowMs = { now },
@@ -60,18 +57,16 @@ class CheckedVerdictCacheTest {
         }
     }
 
-    @Test fun oneStepPaysDumpsysAndInUseOnce() = runBlocking {
+    @Test fun oneStepPaysDumpsysOnce() = runBlocking {
         val fake = Fake().apply { current = snapshot() }
         val phone = fake.reads()
         // O passo inteiro: leitura da macro (double-peek) + superfície da ação (double-peek).
         phone.tree(full = false)
         phone.checkActionSurface()
         assertEquals("dumpsys uma vez por passo", 1, fake.protectionCalls)
-        assertEquals("inUse uma vez por passo", 1, fake.inUseCalls)
         assertTrue("peek continua acontecendo (a prova é sobre a leitura atual)", fake.peekCalls >= 4)
         val line = fake.timing.drain("phone_tap")!!
         assertTrue(line, line.contains("protection_ms=0x1"))
-        assertTrue(line, line.contains("inuse_ms=0x1"))
         assertTrue(line, line.contains("verdict_cache_hit_ms=0x3"))
     }
 
@@ -82,7 +77,6 @@ class CheckedVerdictCacheTest {
         fake.current = snapshot("mudou", id = "s2")
         phone.checkActionSurface()
         assertEquals(2, fake.protectionCalls)
-        assertEquals(2, fake.inUseCalls)
     }
 
     @Test fun windowGenerationChangeRechecksEverything() = runBlocking {
@@ -92,7 +86,6 @@ class CheckedVerdictCacheTest {
         fake.generation = 2L
         phone.checkActionSurface()
         assertEquals(2, fake.protectionCalls)
-        assertEquals(2, fake.inUseCalls)
     }
 
     @Test fun staleVerdictExpires() = runBlocking {
@@ -102,7 +95,6 @@ class CheckedVerdictCacheTest {
         fake.now += CheckedVerdictCache.TTL_MS + 1
         phone.checkActionSurface()
         assertEquals(2, fake.protectionCalls)
-        assertEquals(2, fake.inUseCalls)
     }
 
     @Test fun secureWindowIsNeverCachedAndNeverSkipped() = runBlocking {
@@ -135,19 +127,14 @@ class CheckedVerdictCacheTest {
         assertEquals("fingerprint novo pagou a checagem completa", 2, fake.protectionCalls)
     }
 
-    @Test fun inUseByOwnerIsRecheckedWhenContentChanges() = runBlocking {
+    @Test fun appInUseByOwnerNoLongerRefusesSurface() = runBlocking {
+        // Build 89: content change rechecks protection, but main-screen use never refuses.
         val fake = Fake().apply { current = snapshot("hello") }
         val phone = fake.reads()
         phone.tree(full = false)
-        fake.inUse = true
         fake.current = snapshot("outra tela", id = "s2")
-        try {
-            phone.checkActionSurface()
-            fail("app em uso pelo dono tem que recusar")
-        } catch (e: CommandException) {
-            assertEquals(ErrorCode.APP_IN_USE_BY_USER, e.code)
-        }
-        assertEquals(2, fake.inUseCalls)
+        phone.checkActionSurface()
+        assertEquals(2, fake.protectionCalls)
     }
 
     @Test fun withoutCacheEveryPeekPaysFullCheck() = runBlocking {
@@ -156,7 +143,6 @@ class CheckedVerdictCacheTest {
         phone.tree(full = false)
         phone.checkActionSurface()
         assertEquals("comportamento antigo intacto sem cache", 4, fake.protectionCalls)
-        assertEquals(4, fake.inUseCalls)
     }
 
     @Test fun fingerprintIgnoresSnapshotIdButNotContent() {
@@ -177,6 +163,18 @@ class CheckedVerdictCacheTest {
         phone.peekOnce { it.packageName }
         phone.peekOnce { it.packageName }
         assertEquals("veredito atravessando troca de janela não cacheia", 2, fake.protectionCalls)
-        assertEquals(2, fake.inUseCalls)
     }
+
+    @Test fun verdictCacheIsPerDisplay() {
+        val cache = CheckedVerdictCache()
+        cache.store(1L, 10L, VirtualWindowProtection.Clear, 0L, displayId = 2)
+        cache.store(1L, 20L, VirtualWindowProtection.Clear, 0L, displayId = 3)
+        // Alternating 5 windows: neither evicts the other; wrong generation/display misses.
+        assertEquals(10L, cache.lookup(1L, 100L, displayId = 2)?.fingerprint)
+        assertEquals(20L, cache.lookup(1L, 100L, displayId = 3)?.fingerprint)
+        assertEquals(null, cache.lookup(2L, 100L, displayId = 2))
+        assertEquals(null, cache.lookup(1L, 100L, displayId = 4))
+        assertEquals(null, cache.lookup(1L, CheckedVerdictCache.TTL_MS + 1, displayId = 2))
+    }
+
 }

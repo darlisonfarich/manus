@@ -100,4 +100,11 @@ class PhoneAudioTest {
         org.junit.Assert.assertFalse(PhoneAudio.needsShellFallback("IllegalArgumentException"))
     }
 
+
+    @Test fun playAndPauseAreNotToggles() {
+        assertEquals(Plan.Media(126, "play"), PhoneAudio.media(args("action" to "play")))
+        assertEquals(Plan.Media(127, "pause"), PhoneAudio.media(args("action" to "pause")))
+        assertEquals(Plan.Invalid("invalid_media_action"), PhoneAudio.media(args("action" to "bogus")))
+    }
+
 }
