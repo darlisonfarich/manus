@@ -296,6 +296,12 @@ class ShellService(
     private fun start(displayId: Int, packageName: String, userId: Int): Int = synchronized(launchLock) {
         startNote = null
         if (!ownDisplay(displayId)) return START_ERROR
+        // Build 90: never claim/move/close (or launch over) the home/launcher task.
+        if (isHomePackage(packageName)) {
+            startNote = "$packageName user $userId display $displayId; refused: home/launcher is protected"
+            Log.w(TAG, "refused to open home/launcher $packageName on display $displayId")
+            return START_IN_USE_ON_MAIN
+        }
         // Build 89: in use on the main screen never refuses. The claim says which of its tasks there are moved to
         // this window (visible / just used / playing, state intact) and which background ones are closed.
         // Unreadable main-screen state no longer fails closed either: try the opening anyway.
@@ -379,6 +385,10 @@ class ShellService(
      */
     override fun closeAppOnDisplay(displayId: Int, packageName: String, userId: Int): Bundle? = synchronized(launchLock) {
         if (!ownDisplay(displayId)) return null
+        if (isHomePackage(packageName)) { // Build 90
+            Log.w(TAG, "closeAppOnDisplay refused for home/launcher $packageName")
+            return Bundle().apply { putInt("closed", 0); putInt("failed", 1); putInt("elsewhere", 0); putInt("mainTasks", 0); putInt("protected", 1) }
+        }
         val user = if (userId < 0) myUser else userId
         var closed = 0
         var failed = 0
@@ -446,7 +456,7 @@ class ShellService(
     }
 
     private fun stoppable(packageName: String): Boolean {
-        if (packageName.isBlank() || packageName in ownPackages || packageName in NEVER_STOPPED) return false
+        if (packageName.isBlank() || packageName in ownPackages || packageName in NEVER_STOPPED || isHomePackage(packageName)) return false
         val info = runCatching { context.packageManager.getApplicationInfo(packageName, 0) }.getOrNull() ?: return false
         if (info.flags and android.content.pm.ApplicationInfo.FLAG_PERSISTENT != 0) return false
         val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setPackage(packageName)
@@ -668,6 +678,10 @@ class ShellService(
     private fun restart(displayId: Int, packageName: String, userId: Int): Int = synchronized(launchLock) {
         // 不是自己建的屏(含主屏)一律不动,更不能先结束进程
         if (!ownDisplay(displayId)) return START_ERROR
+        if (isHomePackage(packageName)) { // Build 90: never force-stop/relaunch the launcher
+            startNote = "$packageName user $userId display $displayId; refused: home/launcher is protected"
+            return START_IN_USE_ON_MAIN
+        }
         val decision = try {
             // 别的任务正在 Mika 另一块屏上用它:绝不结束它的进程
             if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) return START_IN_USE_BY_OTHER
@@ -959,6 +973,31 @@ class ShellService(
         (TASK_INFO.getField(it).get(task) as? ComponentName)?.packageName
     }
 
+    // Build 90: home/launcher protection. Resolved HOME packages cached briefly (default can change);
+    // HomeGuard.KNOWN is the fallback when PM resolution fails in the shell context.
+    @Volatile private var homeCache: Pair<Long, Set<String>>? = null
+    private fun homePackages(): Set<String> {
+        val now = SystemClock.elapsedRealtime()
+        homeCache?.let { if (now - it.first < 60_000) return it.second }
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val found = runCatching {
+            context.packageManager.queryIntentActivities(home, PackageManager.MATCH_ALL)
+                .mapNotNull { it.activityInfo?.packageName }.toSet()
+        }.getOrDefault(emptySet()) + runCatching {
+            setOfNotNull(context.packageManager.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName)
+        }.getOrDefault(emptySet())
+        homeCache = now to found
+        return found
+    }
+    private fun isHomePackage(packageName: String): Boolean = HomeGuard.isHomePackage(packageName, homePackages())
+    private fun isProtectedTask(task: Any): Boolean = HomeGuard.isProtectedTask(
+        packagesOf(task),
+        runCatching { TASK_INFO.getField("topActivityType").getInt(task) }.getOrNull(),
+        homePackages(),
+    )
+    private fun isProtectedTaskId(taskId: Int): Boolean =
+        runCatching { task(taskId)?.let { isProtectedTask(it) } }.getOrDefault(false)
+
     /** 该包在主屏有可见任务,或者就是主屏最上面的任务。[userId] 不为空时只看那份用户里的(见 [sameCopy])。 */
     private fun inUseOnMainScreen(packageName: String, userId: Int? = null): Boolean =
         mainScreenClaim(packageName, userId).inUse
@@ -978,7 +1017,7 @@ class ShellService(
                 listOfNotNull((TASK_INFO.getField(field).get(task) as? ComponentName)?.packageName), taskUser, packageName, userId)
             // A task the agent itself left behind the owner's screen (kept at a task's end) is not the owner's recent use.
             val idle = if (id in keptIds) null else activeField?.let { f -> runCatching { now - f.getLong(task) }.getOrNull() }
-            MainScreenClaim.Row(id, matches("baseActivity"), matches("topActivity"), visibleField?.getBoolean(task), idle)
+            MainScreenClaim.Row(id, matches("baseActivity"), matches("topActivity"), visibleField?.getBoolean(task), idle, protectedHome = isProtectedTask(task))
         }
         return MainScreenClaim.decide(rows, playing = playingOnOwnersSide(packageName, userId))
     }
@@ -1098,13 +1137,19 @@ class ShellService(
      * IActivityTaskManager.moveRootTaskToDisplay(taskId, displayId),即 `am display move-stack` 背后的调用。
      * 真机(安卓 14)手动验证:任务在虚拟屏与主屏之间双向都能挪。Mika 启动的任务都是根任务。
      */
-    override fun moveTask(taskId: Int, displayId: Int): Boolean = try {
-        taskManager.javaClass.getMethod("moveRootTaskToDisplay", Int::class.java, Int::class.java)
-            .invoke(taskManager, taskId, displayId)
-        true
-    } catch (t: Throwable) {
-        Log.w(TAG, "moveRootTaskToDisplay unavailable, falling back to am", t)
-        exec("am", "display", "move-stack", "$taskId", "$displayId") == 0
+    override fun moveTask(taskId: Int, displayId: Int): Boolean {
+        if (isProtectedTaskId(taskId)) { // Build 90: never steal the home/launcher task, any caller
+            Log.w(TAG, "moveTask refused: task $taskId is the home/launcher task")
+            return false
+        }
+        return try {
+            taskManager.javaClass.getMethod("moveRootTaskToDisplay", Int::class.java, Int::class.java)
+                .invoke(taskManager, taskId, displayId)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "moveRootTaskToDisplay unavailable, falling back to am", t)
+            exec("am", "display", "move-stack", "$taskId", "$displayId") == 0
+        }
     }
 
     /**
@@ -1360,11 +1405,17 @@ class ShellService(
     private fun moveRoot(taskId: Int, displayId: Int): Boolean = moveTask(taskId, displayId)
 
     /** IActivityTaskManager.removeTask(关掉任务,和最近任务里划掉一样);不行退回 `am stack remove`。 */
-    private fun removeTask(taskId: Int): Boolean = try {
-        taskManager.javaClass.getMethod("removeTask", Int::class.java).invoke(taskManager, taskId) as Boolean
-    } catch (t: Throwable) {
-        Log.w(TAG, "removeTask unavailable, falling back to am", t)
-        exec("am", "stack", "remove", "$taskId") == 0
+    private fun removeTask(taskId: Int): Boolean {
+        if (isProtectedTaskId(taskId)) { // Build 90: never close the home/launcher task, any caller
+            Log.w(TAG, "removeTask refused: task $taskId is the home/launcher task")
+            return false
+        }
+        return try {
+            taskManager.javaClass.getMethod("removeTask", Int::class.java).invoke(taskManager, taskId) as Boolean
+        } catch (t: Throwable) {
+            Log.w(TAG, "removeTask unavailable, falling back to am", t)
+            exec("am", "stack", "remove", "$taskId") == 0
+        }
     }
 
     /** 建一个 WindowContainerTransaction,经 IWindowOrganizerController.applyTransaction 交给系统;哪一步不行返回 false。 */
@@ -1467,9 +1518,12 @@ class ShellService(
     }
 
     override fun injectKey(displayId: Int, keyCode: Int): Boolean {
-        // Scoped keys additionally require a display owned by this agent shell.
+        // Scoped keys additionally require a display owned by this agent shell. Build 90 exception:
+        // HOME/BACK/RECENTS on display 0 (explicit screen/target=main request) — launcher protection
+        // guards claim move/close, it must never block pressing Home on the owner's screen.
         if (!PressKeys.isAllowed(keyCode) ||
-            (!PressKeys.isAllowed(keyCode, PressKeys.Scope.AnyDisplay) && !ownDisplay(displayId))) {
+            (!PressKeys.isAllowed(keyCode, PressKeys.Scope.AnyDisplay) && !ownDisplay(displayId) &&
+                !(displayId == Display.DEFAULT_DISPLAY && PressKeys.isNavigationKey(keyCode)))) {
             Log.w(TAG, "refused key $keyCode")
             return false
         }

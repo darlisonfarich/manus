@@ -27,14 +27,22 @@ object PressKeys {
     private val BY_CODE = DEFINITIONS.values.associateBy { it.code }
 
     fun isAllowed(keyCode: Int): Boolean = keyCode in BY_CODE
+    /** Build 90: navigation keys work the same on the virtual window and, when explicitly asked, the main screen. */
+    fun isNavigationKey(keyCode: Int): Boolean = keyCode == 3 || keyCode == 4 || keyCode == 187 // HOME, BACK, APP_SWITCH
     fun isAllowed(keyCode: Int, scope: Scope): Boolean = BY_CODE[keyCode]?.let {
         it.scope == Scope.AnyDisplay || scope == Scope.VirtualDisplay
     } == true
 
     /** Name or number, checked against the caller's encoded display scope. */
+    // Plain names callers naturally send (macro vocabulary); direct press_key must accept them too.
+    private val ALIASES = mapOf(
+        "home" to "KEYCODE_HOME", "recents" to "KEYCODE_APP_SWITCH", "back" to "KEYCODE_BACK",
+        "enter" to "KEYCODE_ENTER", "escape" to "KEYCODE_ESCAPE", "tab" to "KEYCODE_TAB",
+    )
+
     fun resolve(key: String, scope: Scope = Scope.AnyDisplay): Int? {
         val k = key.trim()
-        val code = k.toIntOrNull() ?: BY_NAME[k] ?: return null
+        val code = k.toIntOrNull() ?: BY_NAME[k] ?: ALIASES[k.lowercase()]?.let { BY_NAME[it] } ?: return null
         return code.takeIf { isAllowed(it, scope) }
     }
 

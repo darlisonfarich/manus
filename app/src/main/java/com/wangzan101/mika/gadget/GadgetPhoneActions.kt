@@ -88,7 +88,7 @@ internal object GadgetPhoneActions {
 
     /** Build 74 (owner, 09/12): the command to close one app; until now phone.cancel ended the whole session. */
     internal const val CLOSE_APP = "phone.close_app"
-    private const val CLOSE_APP_HOST = "phone_close_app"
+    internal const val CLOSE_APP_HOST = "phone_close_app"
     private val requestIdParam = ParamSpec(ParamType.STRING,
         "Unique idempotency key for this action, 8-64 characters of A-Z, a-z, 0-9, _ or -. Never reuse for a different operation.")
     private val closeAppDescription = "Close ONE app open in your windows (phone.status device.agentWindows) and keep the " +
@@ -117,9 +117,10 @@ internal object GadgetPhoneActions {
     private val closeAppsParam = ParamSpec(ParamType.BOOLEAN,
         "Also stop the apps of the released windows that still play (default false: music keeps playing).")
     private val pressKeyDescription = "Press a key allowed by the agent virtual-display key policy. HOME, volume and media " +
-        "keys are scoped to your window; Power remains blocked. Recents (KEYCODE_APP_SWITCH) is allowed in your " +
-        "window too (build 89). To close an app use phone.close_app, never keys. An unknown or disallowed key " +
-        "answers invalid_key."
+        "keys work the same in your window and, with screen=main (or target=main), on the phone main screen " +
+        "(home/back/recents included); Power remains blocked. Recents (KEYCODE_APP_SWITCH) is allowed in your " +
+        "window too (build 89). Plain aliases home, recents, back, enter, escape and tab are accepted too. " +
+        "To close an app use phone.close_app, never keys. An unknown or disallowed key answers invalid_key."
 
     /**
      * Build 64: what the Muse reads about the two commands that now do more than the generated catalog (the mika golden)
@@ -150,6 +151,9 @@ internal object GadgetPhoneActions {
      */
     internal val screenParam = ParamSpec(ParamType.STRING,
         "Screen: agent (default, the agent's own invisible window) or main (the phone's own screen, in front of the owner; only when the owner asked for it, or approved it when you asked because the agent's window could not do the job).")
+    /** Build 90: callers naturally send target=main/virtual (open_app vocabulary); accept it as screen alias. */
+    private val targetParam = ParamSpec(ParamType.STRING,
+        "Alias of screen: virtual/agent (default, agent's window) or main (phone's own screen; only when the owner asked).")
     private val screenActions = setOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",
         "phone.gesture", "phone.press_key", "phone.press_back", "phone.run_batch")
 
@@ -192,12 +196,15 @@ internal object GadgetPhoneActions {
                 (if (openApp) stub.optional + ("target" to openAppTarget) + ("stay" to stayParam) + ("user" to userParam)
                 else if (media) mediaSearchParams + stub.optional
                 else if (stub.name == "phone.cancel") stub.optional + (CLOSE_APPS_PARAM to closeAppsParam) else stub.optional) +
-                    (if (stub.name in screenActions) mapOf("screen" to screenParam) else emptyMap()),
+                    (if (stub.name in screenActions) mapOf("screen" to screenParam) + (if (openApp) emptyMap() else mapOf("target" to targetParam)) else emptyMap()),
                 stub.timeoutMs, stub.writes, implemented = true,
                 // Cancel ends the registration's pending work as its expected effect.
                 replayScope = if (stub.name == "phone.cancel") null else scope,
                 immediate = stub.name in immediateActions,
             ) { args ->
+                if (stub.name in screenActions && !openApp) targetProblem(args)?.let {
+                    return@CommandSpec CommandResult.Err(ErrorCode.EXECUTOR_ERROR, it)
+                }
                 val raw = try {
                     runBlocking {
                         if (stub.name in deviceActions) deviceCall(stub.name)
@@ -334,11 +341,30 @@ internal object GadgetPhoneActions {
         }
     }
 
+    /** Build 90: invalid/conflicting screen/target named, never silently dropped to the virtual window. */
+    internal fun targetProblem(args: JsonObject): String? {
+        fun norm(k: String): String? = when ((args[k] as? JsonPrimitive)?.content?.lowercase()) {
+            "main" -> "main"; "agent", "virtual" -> "agent"; else -> null
+        }
+        if ("screen" in args && norm("screen") == null) return "invalid_target: screen must be agent or main"
+        if ("target" in args && norm("target") == null) return "invalid_target: target must be virtual or main"
+        if ("screen" in args && "target" in args && norm("screen") != norm("target"))
+            return "invalid_target: screen and target disagree; give one"
+        return null
+    }
+
     /** A batch (and the reconcile of one) reaches the host with internal step names; other commands are untouched. */
     internal fun translate(name: String, args: JsonObject): JsonObject {
-        if (name != "phone.run_batch" && name != "phone.reconcile") return args
-        val commands = args["commands"] as? JsonArray ?: return args
-        return JsonObject(args + ("commands" to DirectPhoneBatchSteps.toInternal(commands, batchSteps)))
+        // Build 90: target=main/virtual -> screen=main/agent (open_app keeps its own target).
+        val aliased = if (name != "phone.open_app" && "target" in args) {
+            val screen = when ((args["target"] as? JsonPrimitive)?.content) {
+                "main" -> "main"; "virtual", "agent" -> "agent"; else -> null
+            }
+            if (screen == null) args else JsonObject(args - "target" + ("screen" to JsonPrimitive(screen)))
+        } else args
+        if (name != "phone.run_batch" && name != "phone.reconcile") return aliased
+        val commands = aliased["commands"] as? JsonArray ?: return aliased
+        return JsonObject(aliased + ("commands" to DirectPhoneBatchSteps.toInternal(commands, batchSteps)))
     }
 
     internal fun result(name: String, raw: JsonObject): CommandResult {
@@ -424,6 +450,9 @@ internal object GadgetPhoneActions {
             // the class is the detail, never the exception message.
             reason != null && OPERATION_FAILED.matches(reason) ->
                 CommandResult.Err(ErrorCode.EXECUTOR_ERROR, reason)
+            // Build 90: key/action failures keep their route name + fixed explanation, never bare executor_error.
+            reason != null && (reason == "action_failed" || reason.startsWith("action_failed_")) && SAFE_CODE.matches(reason) ->
+                CommandResult.Err(ErrorCode.EXECUTOR_ERROR, "$reason: ${EXPLANATIONS.getValue("action_failed")}")
             // Never mute: an internal code without a mapping (invalid_commands, request_id_required, ...) still
             // reaches the caller as the detail, as long as it is a plain fixed code and not screen content.
             // Build 80: no usable code at all is named too (host_error_missing), never a bare executor_error.
@@ -493,7 +522,10 @@ internal object GadgetPhoneActions {
         "app_not_in_agent_windows" to "that app (and user) is not open in any of your windows, so nothing was closed; see phone.status device.agentWindows",
         "app_not_closed" to "its window was released but the app still has a task in one of your windows; read phone.status before saying it closed",
         "close_failed" to "closing the app failed before an answer; read phone.status device.agentWindows to see whether it is still open",
-        "invalid_key" to "that key is unknown or not allowed here; use an allowed KEYCODE_* name (e.g. KEYCODE_HOME, KEYCODE_APP_SWITCH for Recents, KEYCODE_BACK)",
+        "invalid_key" to "that key is unknown or not allowed here; use home, recents, back, enter, escape, tab or an allowed KEYCODE_* name (e.g. KEYCODE_HOME, KEYCODE_APP_SWITCH for Recents, KEYCODE_BACK)",
+        "key_not_allowed" to "that key is not allowed on this display; use home, recents, back, enter, escape, tab or an allowed KEYCODE_* name",
+        "key_injection_failed" to "the key was allowed but the phone refused to inject it; read phone.status and retry once",
+        "action_failed" to "the action was sent but its effect could not be verified; read the screen/status before retrying",
         "volume_blocked_dnd" to "the phone refused the volume change (do-not-disturb/policy) and no helper could apply it; turn off do-not-disturb or start the helper",
         "volume_not_applied" to "the system held the volume (fixed volume, headphone safety limit or policy); the answer level is the real one",
         "audio_unavailable" to "the phone audio service refused; try again",

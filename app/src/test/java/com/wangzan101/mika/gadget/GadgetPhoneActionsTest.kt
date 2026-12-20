@@ -539,6 +539,32 @@ class GadgetPhoneActionsTest {
         assertTrue(press.description, "no_recents_in_agent_window" !in press.description)
     }
 
+    @Test fun keyAndActionFailuresAreNamedNotBareExecutorError() {
+        fun err(raw: String) = GadgetPhoneActions.result("phone.press_key", json(raw)) as CommandResult.Err
+        for (code in listOf("invalid_key", "key_not_allowed", "key_injection_failed", "action_failed", "action_failed_inject_key")) {
+            val e = err("""{"ok":false,"error":"$code","executed":false}""")
+            assertTrue(code, e.detail!!.startsWith("$code: ") && e.detail!!.length > code.length + 10)
+        }
+        assertTrue(err("""{"ok":false,"error":"invalid_key","executed":false}""").detail!!.contains("recents"))
+        val press = GadgetPhoneActions.specs({ "active" }) { _, _ -> json("""{"ok":true}""") }
+            .first { it.name == "phone.press_key" }
+        assertTrue(press.description, "home, recents, back, enter, escape and tab" in press.description)
+    }
+
+    @Test fun pressKeyTargetMainTranslatesToScreenMain() {
+        val t = GadgetPhoneActions.translate("phone.press_key", json("""{"key":"KEYCODE_HOME","target":"main"}"""))
+        assertEquals("main", (t["screen"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertFalse("target" in t)
+        val v = GadgetPhoneActions.translate("phone.press_key", json("""{"key":"home","target":"virtual"}"""))
+        assertEquals("agent", (v["screen"] as kotlinx.serialization.json.JsonPrimitive).content)
+        var sent: JsonObject? = null
+        val press = GadgetPhoneActions.specs({ "active" }) { _, args -> sent = args; json("""{"ok":true}""") }
+            .first { it.name == "phone.press_key" }
+        assertTrue("target" in press.optional && "screen" in press.optional)
+        press.handler.run(json("""{"key":"KEYCODE_HOME","target":"main","request_id":"r1"}"""))
+        assertEquals("main", (sent!!["screen"] as kotlinx.serialization.json.JsonPrimitive).content)
+    }
+
     @Test fun cancelSaysTheAppsItLeftPlayingAndCanCloseThem() {
         val catalog = CommandCatalog.museManus(emptyList(), controlCommands = GadgetPhoneActions.specs({ "active" }) { _, _ ->
             json("""{"ok":true,"closed":true,"cancelledIntents":0,"stillPlaying":[{"package":"app.morphe.android.apps.youtube.music"}]}""")

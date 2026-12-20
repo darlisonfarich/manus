@@ -264,7 +264,9 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         !FeatureFlags.get(context).quitRequested()
 
     /** The call names the phone's own screen (build 60: `screen=main`, only on the owner's order in the conversation). */
-    private fun onMainScreen(args: JsonObject): Boolean = (args[SCREEN_ARG] as? JsonPrimitive)?.contentOrNull == SCREEN_MAIN
+    private fun onMainScreen(args: JsonObject): Boolean = mainScreenRequested(args)
+
+    // mainScreenRequested: top-level below (build 90).
 
     /** [base]'s hands on the phone's own screen, made on first use (see [Session.twin]). */
     private suspend fun mainTwin(base: Session, now: Long): Session =
@@ -728,8 +730,8 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
 
     private suspend fun callOnce(owner: String, name: String, rawArgs: JsonObject, link: GadgetPhoneLease?): JsonObject {
         // Build 60: `screen=main` sends this call to the phone's own screen; the rest of the call never sees the key.
-        val onMain = link != null && onMainScreen(rawArgs)
-        val args = if (SCREEN_ARG in rawArgs) JsonObject(rawArgs - SCREEN_ARG) else rawArgs
+        val onMain = link != null && (if (name == "phone_launch_app") (rawArgs[SCREEN_ARG] as? JsonPrimitive)?.contentOrNull == SCREEN_MAIN else onMainScreen(rawArgs))
+        val args = JsonObject(rawArgs - SCREEN_ARG - (if (name == "phone_launch_app") emptySet() else setOf("target")))
         // A gadget call is authorized by its live registration, not by its session: a session retired
         // for a local task or a helper restart is re-created by maintainGadget, and until then queued
         // calls wait ("phone_session_pending"), while reconcile, status and cancel answer at once.
@@ -2625,3 +2627,8 @@ internal object DirectPhoneFailure {
         put("ok", false); put("error", code); put("executed", false)
     }
 }
+
+/** Build 90: screen=main OR target=main (open_app vocabulary) both mean the phone's own screen. */
+internal fun mainScreenRequested(args: JsonObject): Boolean =
+    (args[AndroidDirectPhoneHost.SCREEN_ARG] as? JsonPrimitive)?.contentOrNull == AndroidDirectPhoneHost.SCREEN_MAIN ||
+        (args["target"] as? JsonPrimitive)?.contentOrNull == AndroidDirectPhoneHost.SCREEN_MAIN

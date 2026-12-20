@@ -737,4 +737,52 @@ class PhoneMacroTest {
         assertEquals(2, PhoneMacro.findAll(
             PhoneMacro.Selector(listOf("sex"), PhoneMacro.Match.CONTAINS, "TextView", 0, false), s).size)
     }
+
+    @Test fun closeAppStepRunsPhoneCloseAppWithPackageUserAndForceStop() {
+        val phone = FakePhone()
+        val out = ok(run(phone, json(
+            """{"request_id":"c1","steps":[{"op":"close_app","package":"com.example.app","user":999,"force_stop":true}]}""")))
+        assertEquals(1, out["completed"]!!.jsonPrimitive.content.toInt())
+        assertEquals(listOf("phone.close_app"), phone.acts.map { it.first })
+        val args = phone.acts[0].second
+        assertEquals("com.example.app", args["package"]!!.jsonPrimitive.content)
+        assertEquals(999, args["user"]!!.jsonPrimitive.content.toInt())
+        assertEquals(JsonPrimitive(true), args["force_stop"])
+        assertTrue("request_id" in args)
+    }
+
+    @Test fun closeAppStepRejectsBadFieldsAndKeepsUnknownOpUnknown() {
+        for ((step, detail) in listOf(
+            """{"op":"close_app"}""" to "field=package",
+            """{"op":"close_app","package":"x","user":-1}""" to "field=user",
+            """{"op":"close_app","package":"x","user":"999"}""" to "field=user",
+            """{"op":"close_app","package":"x","force_stop":"yes"}""" to "field=force_stop",
+            """{"op":"close_app","package":"x","target":"main"}""" to "reason=unknown_field",
+            """{"op":"rm_rf"}""" to "reason=unknown_op",
+        )) {
+            val phone = FakePhone()
+            val r = err(run(phone, json("""{"request_id":"c2","steps":[$step]}""")))
+            assertTrue("$step -> ${r.detail}", detail in (r.detail ?: ""))
+            assertTrue(phone.acts.isEmpty())
+        }
+    }
+
+    @Test fun keyTargetMainHomeBackRecents() {
+        val phone = FakePhone()
+        ok(run(phone, json("""{"request_id":"k1","steps":[
+            {"op":"key","key":"home","target":"main"},
+            {"op":"key","key":"recents","target":"main"},
+            {"op":"key","key":"back","target":"main"},
+            {"op":"key","key":"home"}]}""")))
+        assertEquals(listOf("phone.press_key", "phone.press_key", "phone.press_back", "phone.press_key"),
+            phone.acts.map { it.first })
+        assertEquals("KEYCODE_HOME", phone.acts[0].second["key"]!!.jsonPrimitive.content)
+        assertEquals("main", phone.acts[0].second["target"]!!.jsonPrimitive.content)
+        assertEquals("KEYCODE_APP_SWITCH", phone.acts[1].second["key"]!!.jsonPrimitive.content)
+        assertEquals("main", phone.acts[2].second["target"]!!.jsonPrimitive.content)
+        assertFalse("target" in phone.acts[3].second)
+        val bad = err(run(FakePhone(), json(
+            """{"request_id":"k2","steps":[{"op":"key","key":"home","target":"elsewhere"}]}""")))
+        assertTrue(bad.detail, "field=target" in (bad.detail ?: ""))
+    }
 }

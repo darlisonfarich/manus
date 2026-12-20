@@ -59,4 +59,14 @@ class MainScreenClaimTest {
         val rows = listOf(mine(9, visible = true), mine(10, visible = false, idleMs = 600_000), mine(11, visible = false, idleMs = 5_000))
         assertEquals(plan(move = listOf(9, 11), close = listOf(10), inUse = true), MainScreenClaim.decide(rows))
     }
+
+    @Test fun homeLauncherTaskIsNeverMovedOrClosed() {
+        val visible = Row(9, base = true, top = true, visible = true, protectedHome = true)
+        assertEquals(plan(inUse = true), MainScreenClaim.decide(listOf(visible)))
+        val background = Row(9, base = true, top = true, visible = false, idleMs = 600_000, protectedHome = true)
+        assertEquals(plan(inUse = true), MainScreenClaim.decide(listOf(background), playing = true))
+        // A normal app behind the protected home task still moves/closes as before.
+        assertEquals(plan(move = listOf(10), inUse = true),
+            MainScreenClaim.decide(listOf(visible, mine(10, visible = true))))
+    }
 }
