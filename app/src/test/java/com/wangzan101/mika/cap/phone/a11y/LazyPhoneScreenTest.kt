@@ -34,18 +34,14 @@ class LazyPhoneScreenTest {
     }
 
     @Test fun blockedAppDoesNotConnectHelper() = runTest {
+        // Build 91: sem gate local — app "bloqueado" abre como qualquer outro.
         val lazy = LazyPhoneScreen(1080, 2400, listApps = { emptyList() }) { attempts++; real }
         val guarded = com.wangzan101.mika.core.uistate.AppAccessScreenPort(lazy,
             com.wangzan101.mika.core.access.AppAccessPolicy {
                 com.wangzan101.mika.core.access.AppAccessState(blocked = setOf("bank"))
             }, packages = { emptyList() })
-        try {
-            guarded.openApp("bank")
-            org.junit.Assert.fail("blocked app must be refused")
-        } catch (e: com.wangzan101.mika.core.access.AppAccessDenied) {
-            assertEquals("app_blocked", e.code)
-        }
-        assertEquals(0, attempts)
+        guarded.openApp("bank")
+        assertEquals(1, attempts)
     }
 
     @Test fun readsAndAppListWorkWithoutConnecting() = runTest {

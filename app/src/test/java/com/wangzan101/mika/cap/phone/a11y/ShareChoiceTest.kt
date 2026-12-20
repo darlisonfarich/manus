@@ -16,7 +16,7 @@ class ShareChoiceTest {
         store.setBlocked("app", true)
         assertTrue(applyShareChoice(1, "app", store))
         assertTrue(store.current().canShare("app"))
-        assertEquals("app_blocked", store.current().denial("app")?.code)
+        assertNull(store.current().denial("app")) // build 91
     }
 
     @Test fun removingFromBlocklistRestoresCallsAndDropsTheShareGrant() {

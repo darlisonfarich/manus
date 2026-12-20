@@ -282,9 +282,8 @@ class GadgetPhoneReadCommandsTest {
             packages = { listOf("test.app") })
         phone.dispatcher(phone.reads(policy)).withDispatcher { dispatcher ->
             val result = dispatcher.invoke(detail = "full")
-            assertEquals("local_gate_denied", result.error())
-            assertEquals("app_blocked", result.detail())
-            assertFalse(result.toString().contains("test.app"))
+            // Build 91: app "bloqueado" lê normalmente.
+            assertFalse(result.containsKey("error"))
         }
     }
 

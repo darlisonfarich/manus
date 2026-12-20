@@ -255,10 +255,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * dentro mesmo depois de passar pelo portão.
      */
     private fun remoteEnabled(link: GadgetPhoneLease?): Boolean =
-        if (link != null) GadgetPhoneAccess.controlEnabled(context) else settings.enabled.value
+        if (link != null) true else settings.enabled.value // build 91: link sem gate local
 
     private fun writesEnabled(link: GadgetPhoneLease?): Boolean =
-        if (link != null) GadgetPhoneAccess.writesEnabled(context) else settings.directWritesEnabled.value
+        if (link != null) true else settings.directWritesEnabled.value // build 91
 
     private fun allowed(link: GadgetPhoneLease) = link.connected && remoteEnabled(link) &&
         !FeatureFlags.get(context).quitRequested()
@@ -2392,7 +2392,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             stopped = FeatureFlags.get(context).quitRequested(),
             // Abertura na tela principal é feature só do gadget (os dois chamadores são do link):
             // quem manda é o GadgetPhoneAccess, nunca o McpSettings.
-            remoteEnabled = GadgetPhoneAccess.controlEnabled(context),
+            remoteEnabled = true, // build 91
             writesEnabled = GadgetPhoneAccess.writesEnabled(context),
             access = app.appAccess.current(),
             packageName = (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() },

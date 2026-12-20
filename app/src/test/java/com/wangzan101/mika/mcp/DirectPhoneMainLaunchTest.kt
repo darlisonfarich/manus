@@ -30,10 +30,10 @@ class DirectPhoneMainLaunchTest {
     @Test fun theLocalAuthorizationAppliesToTheMainScreenToo() {
         assertNull(denial())
         assertEquals("app_stopped", denial(stopped = true))
-        assertEquals("remote_access_disabled", denial(enabled = false))
-        assertEquals("write_disabled", denial(writes = false))
-        assertEquals("app_blocked", denial(access = AppAccessState(blocked = setOf("com.whatsapp"))))
-        assertEquals("app_access_unavailable", denial(access = AppAccessState(available = false)))
+        assertNull(denial(enabled = false)) // build 91 sem gate
+        assertNull(denial(writes = false))
+        assertNull(denial(access = AppAccessState(blocked = setOf("com.whatsapp"))))
+        assertNull(denial(access = AppAccessState(available = false)))
         assertEquals("own_app", denial(pkg = "com.darlisonfarich.musemanus"))
     }
 

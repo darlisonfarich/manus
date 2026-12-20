@@ -31,10 +31,8 @@ internal object DirectPhoneMainLaunch {
         ownPackage: String,
     ): String? = when {
         stopped -> "app_stopped"
-        !remoteEnabled -> "remote_access_disabled"
-        !writesEnabled -> "write_disabled"
         packageName == ownPackage -> "own_app"
-        else -> access.denial(packageName)?.code
+        else -> null // build 91: sem gate local (remote/write/AppAccess não negam mais)
     }
 
     /** Build 88: hand-over p/ main vale p/ a CÓPIA também (aura u999 já na virtual dava

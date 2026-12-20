@@ -113,20 +113,10 @@ object GadgetLinkCommands {
 
     fun gate(context: Context): LocalGate {
         val app = context.applicationContext
-        return LocalGate { command: CommandSpec ->
-            when {
-                FeatureFlags.get(app).quitRequested() -> "app stopped (quit requested)"
-                FeatureFlags.get(app).bankMode() -> "bank_mode_active"
-                command.name.startsWith("phone.") -> {
-                    when {
-                        !GadgetPhoneAccess.controlEnabled(app) -> "remote_access_disabled"
-                        command.writes && !GadgetPhoneAccess.writesEnabled(app) -> "write_disabled"
-                        else -> null
-                    }
-                }
-                else -> null
-            }
-        }
+        // Build 91 (ordem do Darlison): sem gate local — recents/back/Settings virtual e todo
+        // phone.* passam; só "Sair totalmente" (quit) nega. InputGate (toque físico do dono)
+        // e needs_user de superfície segura seguem nos executores, fora daqui.
+        return LocalGate { if (FeatureFlags.get(app).quitRequested()) "app stopped (quit requested)" else null }
     }
 
     /** A auditoria roda no executor próprio do despachante (fila limitada): disco lento ou falhando nunca segura um comando. */
