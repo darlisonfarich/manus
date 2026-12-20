@@ -377,7 +377,7 @@ internal object GadgetPhoneActions {
     internal fun translate(name: String, args: JsonObject): JsonObject {
         // Build 90: target=main/virtual -> screen=main/agent (open_app keeps its own target).
         val aliased = if (name != "phone.open_app" && "target" in args) {
-            val screen = when ((args["target"] as? JsonPrimitive)?.content) {
+            val screen = when ((args["target"] as? JsonPrimitive)?.content?.lowercase()) {
                 "main" -> "main"; "virtual", "agent" -> "agent"; else -> null
             }
             if (screen == null) args else JsonObject(args - "target" + ("screen" to JsonPrimitive(screen)))

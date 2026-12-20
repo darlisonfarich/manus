@@ -996,7 +996,7 @@ class ShellService(
         homePackages(),
     )
     private fun isProtectedTaskId(taskId: Int): Boolean =
-        runCatching { task(taskId)?.let { isProtectedTask(it) } }.getOrDefault(false)
+        runCatching { task(taskId)?.let { isProtectedTask(it) } ?: false }.getOrDefault(false)
 
     /** 该包在主屏有可见任务,或者就是主屏最上面的任务。[userId] 不为空时只看那份用户里的(见 [sameCopy])。 */
     private fun inUseOnMainScreen(packageName: String, userId: Int? = null): Boolean =

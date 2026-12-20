@@ -2630,5 +2630,5 @@ internal object DirectPhoneFailure {
 
 /** Build 90: screen=main OR target=main (open_app vocabulary) both mean the phone's own screen. */
 internal fun mainScreenRequested(args: JsonObject): Boolean =
-    (args[AndroidDirectPhoneHost.SCREEN_ARG] as? JsonPrimitive)?.contentOrNull == AndroidDirectPhoneHost.SCREEN_MAIN ||
-        (args["target"] as? JsonPrimitive)?.contentOrNull == AndroidDirectPhoneHost.SCREEN_MAIN
+    (args[AndroidDirectPhoneHost.SCREEN_ARG] as? JsonPrimitive)?.contentOrNull?.lowercase() == AndroidDirectPhoneHost.SCREEN_MAIN ||
+        (args["target"] as? JsonPrimitive)?.contentOrNull?.lowercase() == AndroidDirectPhoneHost.SCREEN_MAIN

@@ -14,5 +14,6 @@ class MainScreenRequestedTest {
         assertTrue(mainScreenRequested(json("""{"key":"recents","target":"main"}""")))
         assertFalse(mainScreenRequested(json("""{"key":"KEYCODE_HOME","target":"virtual"}""")))
         assertFalse(mainScreenRequested(json("""{"key":"KEYCODE_HOME"}""")))
+        assertTrue(mainScreenRequested(json("""{"key":"home","target":"MAIN"}""")))
     }
 }
