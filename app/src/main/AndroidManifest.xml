@@ -379,6 +379,11 @@
         <receiver android:name=".task.TriggerAlarmReceiver" android:exported="false" />
         <!-- Vigia do link (build 61): alarme exato que acorda o celular mesmo no Doze e roda a reconexão parada pelo sono -->
         <receiver android:name=".gadget.LinkWatchdogReceiver" android:exported="false" />
+        <!-- Build 88 opção C: revival invisível pelo helper (shell); permissão que app comum não tem -->
+        <receiver android:name=".gadget.LinkRevivalReceiver" android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL">
+            <intent-filter><action android:name="com.wangzan101.mika.gadget.REVIVE_LINK" /></intent-filter>
+        </receiver>
         <!-- Build 85 plano C: JobScheduler 15 min persistido, acorda e religa o link se devia estar de pé -->
         <service android:name=".gadget.LinkRescueJobService" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".teach.TeachReceiver" android:exported="false" />

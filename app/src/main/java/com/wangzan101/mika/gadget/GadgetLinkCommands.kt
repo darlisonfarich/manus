@@ -81,6 +81,9 @@ object GadgetLinkCommands {
             extraCommands = listOf(
                 // Build 74: one app of the Muse's windows closed, the session and the other windows kept.
                 GadgetPhoneActions.closeAppSpec(lease::scope, note = { GadgetLink.log(it) }) { name, args -> host.callGadget(lease, name, args) },
+                GadgetPhoneReadCommands.printAppSpec(scope, note = { GadgetLink.log(it) },
+                    open = { args -> host.callGadget(lease, "phone_launch_app", args) },
+                    read = { host.readForGadget(lease, true, false) }),
                 PhoneMacro.spec(
                     device = { GadgetPhoneMacroDevice(note = { GadgetLink.log(it) }, timing = { GadgetLink.log(it) }, read = { host.readForGadget(lease, false, false) }) { name, args -> host.callGadget(lease, name, args) } },
                     replayScope = lease::scope,

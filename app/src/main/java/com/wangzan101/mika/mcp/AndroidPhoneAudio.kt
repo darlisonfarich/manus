@@ -14,11 +14,21 @@ import kotlinx.serialization.json.put
  * Volume and media of the phone itself (build 61, see [PhoneAudio]): the media stream through the AudioManager, the media
  * keys to the active player. No screen, no helper, no permission: works with no app open and the screen off.
  */
-internal class AndroidPhoneAudio(context: Context) {
+internal class AndroidPhoneAudio(context: Context, private val shell: (String) -> Boolean = { false }) {
     private val audio = context.applicationContext.getSystemService(AudioManager::class.java)
     private val stream = AudioManager.STREAM_MUSIC
 
-    fun apply(plan: PhoneAudio.Plan): JsonObject = when (plan) {
+    fun apply(plan: PhoneAudio.Plan): JsonObject = try { applyDirect(plan) } catch (e: Exception) {
+        // Build 88: DND/HyperOS SecurityException não vira executor_error mudo: helper shell tenta,
+        // e o read-back prova. Sem helper, erro nomeado (volume_blocked_dnd), não genérico.
+        val (min, max) = range()
+        val cmd = PhoneAudio.shellFallback(plan, min, max)
+        if (cmd != null && PhoneAudio.needsShellFallback(e.javaClass.simpleName) && shell(cmd)) state()
+        else if (cmd != null && PhoneAudio.needsShellFallback(e.javaClass.simpleName)) state(error = "volume_blocked_dnd")
+        else throw e
+    }
+
+    private fun applyDirect(plan: PhoneAudio.Plan): JsonObject = when (plan) {
         is PhoneAudio.Plan.SetLevel -> {
             val (min, max) = range()
             val wanted = PhoneAudio.index(plan.percent, min, max)
@@ -26,7 +36,9 @@ internal class AndroidPhoneAudio(context: Context) {
             audio.setStreamVolume(stream, wanted, 0)
             // Read back: the system may hold it (do-not-disturb, fixed volume, the headphone safety limit).
             val now = audio.getStreamVolume(stream)
-            if (now == wanted) state() else state(error = "volume_not_applied")
+            if (now == wanted) state()
+            else if (shell(PhoneAudio.shellFallback(plan, min, max)!!) && audio.getStreamVolume(stream) == wanted) state()
+            else state(error = "volume_not_applied")
         }
         is PhoneAudio.Plan.Step -> {
             audio.adjustStreamVolume(stream, when (plan.direction) {

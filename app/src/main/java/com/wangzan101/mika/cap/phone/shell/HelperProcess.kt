@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.content.AttributionSource
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.content.pm.ProviderInfo
@@ -20,6 +21,7 @@ import com.wangzan101.mika.core.shell.HandoffNonces
 import com.wangzan101.mika.core.shell.HelperHandoff
 import com.wangzan101.mika.core.shell.HelperOrphanWait
 import com.wangzan101.mika.core.shell.HelperRestorePolicy
+import com.wangzan101.mika.core.shell.HelperRevivalPlan
 import com.wangzan101.mika.core.shell.InstallState
 import com.wangzan101.mika.core.shell.PermissionCommands
 import com.wangzan101.mika.core.shell.RestoreCommands
@@ -93,6 +95,7 @@ object HelperProcess {
         /** Mika 进程交给我们的令牌;为 null 表示 Mika 现在不在。 */
         private var appToken: IBinder? = null
         private var retrying = false
+        private var failedInvisibleCycles = 0
         /** A successor from the updated APK has been started; this process only waits to be stopped. */
         private var upgrading = false
         /** Mika 最后交来的心愿;助手刚起来时什么都不做。 */
@@ -548,8 +551,32 @@ object HelperProcess {
             }
             Log.i(TAG, "restoring $packageName (${restorePolicy.report(now).recent} in the last window)")
             if (wish.accessibility) restoreAccessibility()
+            // Build 88 opção C: invisível primeiro; flash só último recurso.
+            when (HelperRevivalPlan.route(failedInvisibleCycles)) {
+                HelperRevivalPlan.Route.INVISIBLE_BROADCAST -> reviveInvisible()
+                HelperRevivalPlan.Route.FLASH_LAST_RESORT -> reviveFlash()
+            }
             retrying = true
             redeliver(0)
+        }
+
+        /** Broadcast explícito protegido (receiver exige INTERACT_ACROSS_USERS_FULL, shell tem)
+         * + FLAG_INCLUDE_STOPPED_PACKAGES: acorda sem flash. Falha só loga; provider segue. */
+        private fun reviveInvisible() {
+            runCatching {
+                context.sendBroadcast(Intent(HelperRevivalPlan.ACTION).setPackage(packageName)
+                    .addFlags(Intent.FLAG_INCLUDE_STOPPED_PACKAGES))
+                Log.i(TAG, "revival broadcast sent (invisible, cycle=$failedInvisibleCycles)")
+            }.onFailure { Log.w(TAG, "revival broadcast failed", it) }
+        }
+        /** Último recurso: activity principal (flash visível) — só após ciclos invisíveis falharem. */
+        private fun reviveFlash() {
+            Log.w(TAG, "revival flash last resort after $failedInvisibleCycles invisible cycles")
+            runCatching {
+                val r = service.runCommand("am start --include-stopped-packages -n $packageName/com.wangzan101.mika.ui.MainActivity")
+                Log.i(TAG, "revival flash exit=${r.getInt("exitCode", -1)}")
+            }.onFailure { Log.w(TAG, "revival flash failed", it) }
+            failedInvisibleCycles = 0 // próximo episódio recomeça invisível
         }
 
         /** 强行停止会由系统记下 stopped 标记;读取失败时不猜,维持原有的异常恢复路径。 */
@@ -619,7 +646,7 @@ object HelperProcess {
         private fun redeliver(attempt: Int) {
             if (appToken != null) return
             when (deliver()) {
-                Outcome.Accepted -> retrying = false
+                Outcome.Accepted -> { retrying = false; failedInvisibleCycles = 0 }
                 // Mika 更新过:从新的 APK 起一个接班的助手
                 Outcome.Stale -> upgrade(key)
                 Outcome.Orphaned -> waitForReinstall()
@@ -628,6 +655,7 @@ object HelperProcess {
                 Outcome.Failed -> {
                     retrying = attempt + 1 < RETRY_DELAYS_MS.size
                     if (retrying) worker.postDelayed({ redeliver(attempt + 1) }, RETRY_DELAYS_MS[attempt + 1])
+                    else failedInvisibleCycles++ // ciclo invisível+provider falhou inteiro
                 }
             }
         }

@@ -160,8 +160,9 @@ object GadgetLink {
         publishLinkWanted(app)
         // Build 85: arma as camadas ANTES de subir o serviço — se ele morrer no caminho, o
         // vigia de 2 min e o job de 15 min já existem para trazer de volta.
-        LinkWatchdog.arm(app)
-        LinkRescueJob.schedule(app)
+        LinkExitDiagnostics.collect(app, "connect")
+        ExactAlarmLink.requestIfNeeded(app, userConnect = true)
+        LinkWatchdog.arm(app, "connect"); LinkRescueJob.schedule(app, "connect") // connect explícito arma mesmo pré-pareamento (ensure cancela Absent)
         app.startForegroundService(Intent(app, GadgetConnectService::class.java).setAction(GadgetConnectService.ACTION_START))
     }
 
@@ -196,8 +197,9 @@ object GadgetLink {
         }
         if (presence == LinkWatchdogPlan.PairingPresence.Unknown)
             GadgetBackgroundLog.record(app, "${reason}_resume", "pairing_unknown", critical = true)
-        LinkWatchdog.arm(app)
-        LinkRescueJob.schedule(app)
+        LinkExitDiagnostics.collect(app, reason)
+        ExactAlarmLink.requestIfNeeded(app, userConnect = false)
+        LinkLayers.ensure(app, reason)
         log("LINK resume after $reason")
         GadgetBackgroundLog.record(app, "${reason}_resume")
         // A refusal of the foreground start (Android 14+ checks the service type's prerequisites) must leave a trace

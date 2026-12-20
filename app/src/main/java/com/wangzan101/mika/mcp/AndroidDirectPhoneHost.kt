@@ -2092,7 +2092,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         true
     }
 
-    private val phoneAudio by lazy { AndroidPhoneAudio(context) }
+    private val phoneAudio by lazy { AndroidPhoneAudio(context) { cmd ->
+        // Build 88 fallback volume: helper (shell) roda cmd media volume; sem helper = false nomeado.
+        runCatching { PhoneServices.of(context).hub.shell.value?.runCommand(cmd)?.getInt("exitCode", -1) == 0 }
+            .getOrDefault(false)
+    } }
     private val devicePortrait by lazy { AndroidDevicePortrait(context) }
 
     /**
@@ -2412,12 +2416,15 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * login kept there is what the owner sees), and forgets it in the agent's windows. False when it is not the top task
      * of an agent window or the move is refused.
      */
-    private fun handOverToMain(s: Session, pkg: String): Boolean {
+    private fun handOverToMain(s: Session, pkg: String, userId: Int? = null, ownUser: Int = android.os.Process.myUid() / 100_000): Boolean {
         val shell = s.shell
         val display = runCatching { shell.displayOfPackage(pkg) }.getOrDefault(-1)
         if (display < 0 || display == android.view.Display.DEFAULT_DISPLAY) return false
         val task = runCatching { shell.topTaskId(display) }.getOrDefault(-1)
         if (task < 0 || runCatching { shell.packageOfTask(task) }.getOrNull() != pkg) return false
+        // Build 88: só move a task da cópia pedida (aura u999), nunca a de outro user.
+        if (!DirectPhoneMainLaunch.mayHandOver(userId,
+                runCatching { shell.userOfTask(task) }.getOrDefault(-1), ownUser)) return false
         if (!runCatching { shell.moveTask(task, android.view.Display.DEFAULT_DISPLAY) }.getOrDefault(false)) return false
         (s.display as? AgentWindows<*>)?.forget(pkg)
         s.androidScreen()?.clearNeedsUser()
@@ -2441,8 +2448,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         // Build 64: the app is held in one of the agent's windows (a login kept there for the owner, see
         // AndroidScreen.parkPopup): the owner said yes, so that very task goes to their screen, as it is.
         // The hand-over moves the held task of the owner's own copy; another copy's task is never moved blind.
-        val handedOver = started == ShellService.START_IN_USE_BY_OTHER &&
-            (userId == null || userId == ownUser) && handOverToMain(s, pkg)
+        val handedOver = started == ShellService.START_IN_USE_BY_OTHER && handOverToMain(s, pkg, userId, ownUser)
         if (started != ShellService.START_OK && !handedOver) return@withContext fail(DirectPhoneMainLaunch.startFailure(started))
         val user = userId ?: ownUser
         val deadline = SystemClock.uptimeMillis() + MAIN_VISIBLE_WAIT_MS

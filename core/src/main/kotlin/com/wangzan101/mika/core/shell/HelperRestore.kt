@@ -218,6 +218,16 @@ class HelperRestorePolicy(
     }
 }
 
+/** Build 88 opção C: revival invisível primeiro (broadcast protegido + INCLUDE_STOPPED),
+ * provider depois; flash de activity SÓ após ciclos invisíveis falharem. */
+object HelperRevivalPlan {
+    enum class Route { INVISIBLE_BROADCAST, FLASH_LAST_RESORT }
+    const val FLASH_AFTER_FAILED_CYCLES = 2
+    fun route(failedInvisibleCycles: Int): Route =
+        if (failedInvisibleCycles >= FLASH_AFTER_FAILED_CYCLES) Route.FLASH_LAST_RESORT else Route.INVISIBLE_BROADCAST
+    const val ACTION = "com.wangzan101.mika.gadget.REVIVE_LINK"
+}
+
 /** 助手把 Mika 拉起来之前,写回无障碍服务的命令(安卓原版 settings 的写法)。 */
 object RestoreCommands {
     const val ENABLE_ACCESSIBILITY = "settings put secure accessibility_enabled 1"

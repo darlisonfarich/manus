@@ -13,6 +13,10 @@ import android.app.job.JobParameters
 import android.app.job.JobScheduler
 import android.app.job.JobService
 import android.content.ComponentName
+import android.app.Notification
+import android.app.NotificationManager
+import android.net.Uri
+import android.provider.Settings
 
 /**
  * O que o vigia do link faz quando o alarme dele toca (build 61). Puro, para as decisões rodarem na JVM.
@@ -175,6 +179,20 @@ internal object LinkWatchdogPlan {
     fun onTerminalState(): Set<LayerAction> = setOf(LayerAction.KEEP, LayerAction.RESCHEDULE_JOB, LayerAction.ARM_WATCHDOG)
 
 
+    /** Build 88 (3): finally do watchdog — rearma sem desfazer END/disconnect.
+     * END (link off/sem pareamento) cancela; espaçado já armou 15 min (não encurtar);
+     * exceção/nudge/resume garantem as camadas. Estado é relido no finally. */
+    enum class FinallyAction { ENSURE, CANCEL, KEEP_SPACED }
+    fun finallyAction(threw: Boolean, spaced: Boolean, linkEnabled: Boolean, presence: PairingPresence): FinallyAction = when {
+        !linkEnabled || presence == PairingPresence.Absent -> FinallyAction.CANCEL
+        spaced && !threw -> FinallyAction.KEEP_SPACED
+        else -> FinallyAction.ENSURE
+    }
+    /** Build 88 (2): pedir exact alarm só no fluxo do link (connect do dono), sem spam:
+     * já concedido ou já pedido e ainda negado há <24h = não pede de novo. */
+    fun shouldRequestExact(granted: Boolean, lastPromptMs: Long, nowMs: Long, userConnect: Boolean): Boolean =
+        userConnect && !granted && (lastPromptMs <= 0 || nowMs - lastPromptMs >= 24 * 3600_000L || nowMs < lastPromptMs)
+
     /** O alarme exato quando o sistema deixa (Android 11, permissão de alarme exato ou app fora da otimização de bateria). */
     fun exact(sdk: Int, canScheduleExact: () -> Boolean): Boolean = sdk < Build.VERSION_CODES.S || canScheduleExact()
 
@@ -259,6 +277,7 @@ internal object LinkWatchdog {
             if (exact) alarms.setExactAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending(context))
             else alarms.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, at, pending(context))
             val mode = if (exact) "exact" else "inexact"
+            ExactAlarmLink.persistMode(context, mode)
             if (mode != lastMode) {
                 lastMode = mode
                 GadgetLink.log("link: watchdog armed ($mode, every ${LinkWatchdogPlan.INTERVAL_MS / 60_000} min)")
@@ -369,5 +388,71 @@ class LinkRescueJobService : JobService() {
         val reason = if (Build.VERSION.SDK_INT >= 31) "stop_reason=${params?.stopReason}" else "stop"
         GadgetBackgroundLog.record(applicationContext, "rescue_job_stop", reason, critical = true)
         return true
+    }
+}
+
+/** Build 88 (2+3): garante as duas camadas (watchdog+job) se o link deve viver; END cancela. */
+internal object LinkLayers {
+    fun ensure(context: Context, reason: String) {
+        val app = context.applicationContext
+        when (LinkWatchdogPlan.finallyAction(false, false, GadgetLink.linkEnabled(app), GadgetLink.pairingPresence(app))) {
+            LinkWatchdogPlan.FinallyAction.CANCEL -> {
+                LinkWatchdog.cancel(app, "ensure_end:$reason"); LinkRescueJob.cancel(app, "ensure_end:$reason")
+            }
+            else -> { LinkWatchdog.arm(app, reason); LinkRescueJob.schedule(app, reason) }
+        }
+    }
+}
+
+/** Build 88 (2): exact alarm no fluxo do link — modo persistido, pedido sem spam,
+ * e ao conceder (broadcast do sistema) rearma watchdog+job na hora. */
+internal object ExactAlarmLink {
+    private const val PREFS = "gadget_link"
+    fun granted(context: Context): Boolean = LinkWatchdogPlan.exact(Build.VERSION.SDK_INT) {
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            context.getSystemService(AlarmManager::class.java).canScheduleExactAlarms()
+    }
+    fun persistMode(context: Context, mode: String) {
+        val prefs = context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        if (prefs.getString("watchdog_alarm_mode", null) != mode)
+            prefs.edit().putString("watchdog_alarm_mode", mode).apply()
+    }
+    fun mode(context: Context): String? =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("watchdog_alarm_mode", null)
+    /** Connect do dono sem exact: notificação p/ a tela de concessão (1x/24h), nunca tela pulando sozinha. */
+    fun requestIfNeeded(context: Context, userConnect: Boolean) {
+        val app = context.applicationContext
+        val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val now = System.currentTimeMillis()
+        persistMode(app, if (granted(app)) "exact" else "inexact")
+        if (!LinkWatchdogPlan.shouldRequestExact(granted(app), prefs.getLong("exact_prompt_ms", 0), now, userConnect)) return
+        val notifications = app.getSystemService(NotificationManager::class.java) ?: return
+        if (!notifications.areNotificationsEnabled()) return
+        // Canal do serviço do link já existe quando ele sobe; sem canal a notificação some — cria o mesmo id.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+            notifications.createNotificationChannel(android.app.NotificationChannel(
+                GadgetConnectService.CHANNEL, "Muse link", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(app, 0x6d79,
+            Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:${app.packageName}"))
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val ok = runCatching { notifications.notify(0x6d79, Notification.Builder(app, GadgetConnectService.CHANNEL)
+            .setSmallIcon(com.wangzan101.mika.R.drawable.ic_notification)
+            .setContentTitle("Alarme exato do link")
+            .setContentText("Sem ele o vigia do link pode atrasar no Doze. Toque para permitir.")
+            .setContentIntent(open).setAutoCancel(true).build()) }.isSuccess
+        if (ok) {
+            prefs.edit().putLong("exact_prompt_ms", now).apply()
+            GadgetBackgroundLog.record(app, "exact_alarm_prompted", "connect", critical = true)
+        }
+    }
+    /** Concedeu (ou revogou): persiste o modo e rearma as camadas já — sem esperar o próximo fire. */
+    fun onPermissionChanged(context: Context) {
+        val app = context.applicationContext
+        val nowGranted = granted(app)
+        persistMode(app, if (nowGranted) "exact" else "inexact")
+        GadgetBackgroundLog.record(app, "exact_alarm_changed", "granted=$nowGranted", critical = true)
+        LinkLayers.ensure(app, if (nowGranted) "exact_granted" else "exact_revoked") // revogar cancela alarmes exatos: rearma inexato
     }
 }

@@ -72,7 +72,7 @@ class GadgetConnectService : Service() {
         const val ACTION_STOP = "com.wangzan101.mika.gadget.CONNECT_STOP"
         /** The one-shot restart left by [onTaskRemoved]: unlike ACTION_START it still checks that the user wants the link. */
         const val ACTION_RESTART = "com.wangzan101.mika.gadget.CONNECT_RESTART"
-        private const val CHANNEL = "gadget_link"
+        internal const val CHANNEL = "gadget_link"
         private const val NOTIFICATION_ID = 0x6d76
         private const val RESTART_INSURANCE_MS = 5_000L
 
@@ -100,11 +100,28 @@ class GadgetConnectService : Service() {
                 android.os.Handler(android.os.Looper.getMainLooper()).post { onWatchdog(context, fromJob, onDone) }
                 return
             }
-            try { onWatchdogMain(context, fromJob) } finally { onDone?.invoke() }
+            var threw = false; var spaced = false
+            try { spaced = onWatchdogMain(context, fromJob) } catch (e: Exception) {
+                threw = true
+                GadgetBackgroundLog.record(context.applicationContext, "watchdog_failed", e.javaClass.simpleName, critical = true)
+            } finally {
+                // Build 88 (3): finally rearma sem desfazer END/disconnect (estado relido agora).
+                val app = context.applicationContext
+                try { when (LinkWatchdogPlan.finallyAction(threw, spaced, GadgetLink.linkEnabled(app), GadgetLink.pairingPresence(app))) {
+                    LinkWatchdogPlan.FinallyAction.ENSURE -> LinkLayers.ensure(app, "watchdog_finally")
+                    LinkWatchdogPlan.FinallyAction.CANCEL -> {
+                        LinkWatchdog.cancel(app, "watchdog_finally_end"); LinkRescueJob.cancel(app, "watchdog_finally_end")
+                    }
+                    LinkWatchdogPlan.FinallyAction.KEEP_SPACED -> Unit // já armou 15 min; não encurtar
+                } } catch (e: Exception) {
+                    GadgetBackgroundLog.record(app, "watchdog_finally_failed", e.javaClass.simpleName, critical = true)
+                } finally { onDone?.invoke() }
+            }
         }
-        private fun onWatchdogMain(context: Context, fromJob: Boolean) {
+        private fun onWatchdogMain(context: Context, fromJob: Boolean): Boolean {
             val app = context.applicationContext
             val service = live
+            LinkExitDiagnostics.collect(app, "watchdog")
             GadgetBackgroundLog.record(app, "watchdog_fire", "live=${isLive()} state=${service?.lastState}")
             GadgetBackgroundLog.heartbeat(app, "watchdog state=${service?.lastState}")
             val presence = GadgetLink.pairingPresence(app)
@@ -116,7 +133,7 @@ class GadgetConnectService : Service() {
                 LinkRescueJob.schedule(app, "spaced_unknown_terminal")
                 // Backup: alarme volta na cadência espaçada (15 min), não morre nem gira 2 min.
                 LinkWatchdog.arm(app, "spaced_rearm", LinkWatchdogPlan.SPACED_REARM_MS)
-                return
+                return true
             }
             if (spacedGate.streak == 3) GadgetBackgroundLog.record(app, "watchdog_spaced", "unknown_or_terminal", critical = true)
             LinkWatchdogPlan.dispatchFire(
@@ -130,6 +147,7 @@ class GadgetConnectService : Service() {
                 },
                 end = { LinkWatchdog.cancel(app, "watchdog_end"); LinkRescueJob.cancel(app, "watchdog_end") },
             )
+            return false
         }
 
         /**

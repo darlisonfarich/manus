@@ -489,6 +489,9 @@ internal object GadgetPhoneActions {
         "app_not_closed" to "its window was released but the app still has a task in one of your windows; read phone.status before saying it closed",
         "close_failed" to "closing the app failed before an answer; read phone.status device.agentWindows to see whether it is still open",
         "no_recents_in_agent_window" to "your window has no Recents screen (only the owner's main screen has one); to close an app use phone.close_app",
+        "volume_blocked_dnd" to "the phone refused the volume change (do-not-disturb/policy) and no helper could apply it; turn off do-not-disturb or start the helper",
+        "volume_not_applied" to "the system held the volume (fixed volume, headphone safety limit or policy); the answer level is the real one",
+        "audio_unavailable" to "the phone audio service refused; try again",
         "invalid_arguments" to "an argument was not accepted; check the command's parameters and their allowed values (keys: the allowed KEYCODE_* names)",
     )
 

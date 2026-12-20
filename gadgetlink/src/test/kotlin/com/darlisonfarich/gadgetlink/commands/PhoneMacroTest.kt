@@ -356,6 +356,15 @@ class PhoneMacroTest {
     }
 
     @Test
+    fun build88VolumeDirectionAndKeyVolumeDown() {
+        val phone = FakePhone(screen = "playing")
+        ok(run(phone, json("""{"request_id":"r88","steps":[{"op":"volume","direction":"down"},{"op":"key","key":"volume_down"}]}""")))
+        assertEquals(listOf("phone.volume", "phone.volume"), phone.acts.map { it.first })
+        assertEquals("down", phone.acts[0].second["direction"]!!.jsonPrimitive.content)
+        assertEquals("down", phone.acts[1].second["direction"]!!.jsonPrimitive.content)
+    }
+
+    @Test
     fun selectorsMatchExactContainsPrefixRoleAndIndexTopToBottom() {
         val phone = FakePhone(screen = "ytm_results")
         val s = PhoneMacro.screen(phone.tree())

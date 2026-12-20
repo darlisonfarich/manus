@@ -250,4 +250,11 @@ class HelperRestoreTest {
         assertEquals(HelperRestorePolicy.Decision.Restore,
             policy.decide(wish, false, 1_000 + HelperRestorePolicy.WINDOW_MS + 3_000))
     }
+
+    @org.junit.Test fun build88RevivalInvisibleFirstFlashLast() {
+        org.junit.Assert.assertEquals(HelperRevivalPlan.Route.INVISIBLE_BROADCAST, HelperRevivalPlan.route(0))
+        org.junit.Assert.assertEquals(HelperRevivalPlan.Route.INVISIBLE_BROADCAST, HelperRevivalPlan.route(1))
+        org.junit.Assert.assertEquals(HelperRevivalPlan.Route.FLASH_LAST_RESORT, HelperRevivalPlan.route(2))
+    }
+
 }

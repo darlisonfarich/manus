@@ -89,4 +89,15 @@ class PhoneAudioTest {
         assertEquals("action=play_search;package=com.spotify.music", line)
         assertEquals("action=play_search;package=auto", PhoneAudio.audited(Plan.Search("x", null)))
     }
+
+    @org.junit.Test fun build88ShellFallbackVolume() {
+        org.junit.Assert.assertEquals("cmd media volume --stream 3 --adj lower",
+            PhoneAudio.shellFallback(PhoneAudio.Plan.Step(PhoneAudio.Direction.DOWN), 0, 15))
+        org.junit.Assert.assertEquals("cmd media volume --stream 3 --set 8",
+            PhoneAudio.shellFallback(PhoneAudio.Plan.SetLevel(50), 0, 15))
+        org.junit.Assert.assertNull(PhoneAudio.shellFallback(PhoneAudio.Plan.Invalid("x"), 0, 15))
+        org.junit.Assert.assertTrue(PhoneAudio.needsShellFallback("SecurityException"))
+        org.junit.Assert.assertFalse(PhoneAudio.needsShellFallback("IllegalArgumentException"))
+    }
+
 }

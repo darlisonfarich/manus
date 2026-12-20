@@ -58,7 +58,7 @@ object PhoneMacro {
     /** "tap" é apelido de tap_xy no parse (mesmos campos estritos); o passo guarda o nome canônico. */
     private val OP_ALIASES = mapOf("tap" to "tap_xy")
     private val MEDIA = setOf("next", "previous", "play_pause")
-    private val KEYS = setOf("back", "home", "enter")
+    private val KEYS = setOf("back", "home", "enter", "volume_up", "volume_down", "volume_mute")
     private val MATCHES = setOf("exact", "contains", "prefix")
     private val SAFE = Regex("[a-z0-9_]{1,40}")
     private val VAR_NAME = Regex("[A-Za-z_][A-Za-z0-9_]{0,31}")
@@ -90,7 +90,7 @@ object PhoneMacro {
         class WaitText(val selector: Selector, val timeoutMs: Long) : Step("wait_text")
         class Media(val action: String) : Step("media")
         /** Build 61: o volume de mídia do celular direto no nível (phone.volume level), sem tela. */
-        class Volume(val level: Int) : Step("volume")
+        class Volume(val level: Int?, val direction: String? = null) : Step("volume")
         class Key(val key: String) : Step("key")
         class WaitMs(val ms: Long) : Step("wait_ms")
     }
@@ -111,7 +111,7 @@ object PhoneMacro {
             "between steps). Ops: open_app{package,cold?,target?}, tap_text/tap_desc{text|any,match?,role?,index?,timeout_ms?}, " +
             "type_text{text,field?,field_match?,enter?,timeout_ms?}, wait_text{text|any,match?,role?,timeout_ms?}, " +
             "tap_xy{x,y} (alias tap; normalized 0-999 coordinates, no tree read), " +
-            "media{action: next|previous|play_pause}, volume{level: 0-100}, key{key: back|home|enter}, wait_ms{ms}. match: exact (default), " +
+            "media{action: next|previous|play_pause}, volume{level: 0-100 | direction: up|down|mute}, key{key: back|home|enter|volume_up|volume_down|volume_mute}, wait_ms{ms}. match: exact (default), " +
             "contains or prefix, case-insensitive; matches are ordered topmost first and contains/prefix take the topmost. " +
             "An exact-match tap whose text appears on more than one element taps the single actionable one (a display " +
             "showing the same text as its button is not ambiguity); with zero or several actionable matches it stops " +
@@ -222,10 +222,18 @@ object PhoneMacro {
                 Step.Media(str(where, o, "action")?.takeIf { it in MEDIA } ?: throw Invalid("invalid_macro $where field=action"))
             }
             "volume" -> {
-                checkKeys(where, o, setOf("op", "level"))
-                val level = (o["level"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
-                    ?.takeIf { it in 0..100 } ?: throw Invalid("invalid_macro $where field=level")
-                Step.Volume(level)
+                // Build 88: direction também (volume_down na macro era invalid_macro -> executor_error).
+                checkKeys(where, o, setOf("op", "level", "direction"))
+                val direction = str(where, o, "direction")
+                if (direction != null) {
+                    if ("level" in o || direction !in setOf("up", "down", "mute"))
+                        throw Invalid("invalid_macro $where field=direction")
+                    Step.Volume(null, direction)
+                } else {
+                    val level = (o["level"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+                        ?.takeIf { it in 0..100 } ?: throw Invalid("invalid_macro $where field=level")
+                    Step.Volume(level)
+                }
             }
             "key" -> {
                 checkKeys(where, o, setOf("op", "key"))
@@ -552,10 +560,15 @@ object PhoneMacro {
                 emptyMap()
             }
             is Step.Media -> { lastTapKey = null; act("phone.media", mapOf("action" to JsonPrimitive(step.action))); emptyMap() }
-            is Step.Volume -> { lastTapKey = null; act("phone.volume", mapOf("level" to JsonPrimitive(step.level))); emptyMap() }
+            is Step.Volume -> { lastTapKey = null
+                act("phone.volume", if (step.direction != null) mapOf("direction" to JsonPrimitive(step.direction))
+                    else mapOf("level" to JsonPrimitive(step.level!!))); emptyMap() }
             is Step.Key -> {
                 lastTapKey = null
                 when (step.key) {
+                    "volume_up" -> act("phone.volume", mapOf("direction" to JsonPrimitive("up")))
+                    "volume_down" -> act("phone.volume", mapOf("direction" to JsonPrimitive("down")))
+                    "volume_mute" -> act("phone.volume", mapOf("direction" to JsonPrimitive("mute")))
                     "back" -> act("phone.press_back", emptyMap())
                     "home" -> act("phone.press_key", mapOf("key" to JsonPrimitive("KEYCODE_HOME")))
                     else -> act("phone.press_key", mapOf("key" to JsonPrimitive("KEYCODE_ENTER")))

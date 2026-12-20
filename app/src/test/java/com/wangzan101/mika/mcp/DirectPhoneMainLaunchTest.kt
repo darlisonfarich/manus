@@ -49,4 +49,12 @@ class DirectPhoneMainLaunchTest {
         assertEquals("main_launch_failed", DirectPhoneMainLaunch.startFailure(ShellService.START_ERROR))
         assertEquals("main_launch_failed", DirectPhoneMainLaunch.startFailure(99))
     }
+
+    @org.junit.Test fun build88HandOverCopyToMain() {
+        // aura cópia u999 na virtual -> main: move; task u0 pedindo u999: nunca.
+        org.junit.Assert.assertTrue(DirectPhoneMainLaunch.mayHandOver(999, 999, 0))
+        org.junit.Assert.assertFalse(DirectPhoneMainLaunch.mayHandOver(999, 0, 0))
+        org.junit.Assert.assertTrue(DirectPhoneMainLaunch.mayHandOver(null, 0, 0))
+        org.junit.Assert.assertFalse(DirectPhoneMainLaunch.mayHandOver(null, -1, 0))
+    }
 }
