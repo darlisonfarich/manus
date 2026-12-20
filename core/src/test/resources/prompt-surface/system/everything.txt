@@ -528,7 +528,7 @@ phone_swipe #7573c5a3249b
 phone_type_text #339c29df2c69
 phone_clear_text #e9c260e2433d
 phone_back #fcd962bbf2d0
-phone_press_key #9b4602bf0d88
+phone_press_key #122ba97d2567
 phone_diagnose #45e8cc6c9f90
 phone_query #ff9a9efbfa89
 phone_find #157c6f044504

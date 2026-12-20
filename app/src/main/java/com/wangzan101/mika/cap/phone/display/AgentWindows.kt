@@ -175,8 +175,7 @@ class AgentWindows<T : Any>(
      * So null means the agent's own version: a window labeled null or user 0. Provenance fallback: when exactly
      * one window holds [app] (the agent opened that copy, e.g. agentUses copy 999), null means that window —
      * closing where the agent opened. With several copies held and none own/null, null is ambiguous: no match,
-     * the caller must name the user. An explicit [user] still matches only that copy (or an unlabeled window
-     * when it is the only one holding [app]).
+     * the caller must name the user. An explicit [user] still matches only that copy.
      */
     private fun indexOfHeld(app: String, user: Int?): Int {
         val exact = windows.indexOfFirst { it.app == app && it.user == user }
@@ -186,7 +185,7 @@ class AgentWindows<T : Any>(
             if (own >= 0) return own
         }
         val candidates = windows.indices.filter { windows[it].app == app }
-        if (candidates.size == 1 && (user == null || windows[candidates[0]].user == null)) return candidates[0]
+        if (user == null && candidates.size == 1) return candidates[0]
         return -1
     }
 
