@@ -103,7 +103,7 @@ class GadgetPhoneActionsTest {
         assertEquals(json("""{"ok":true,"action":"next"}"""),
             (media.handler.run(json("""{"action":"next","request_id":"med-0001"}""")) as CommandResult.Ok).payload)
         val held = GadgetPhoneActions.result("phone.volume", json("""{"ok":false,"error":"volume_not_applied","level":60}""")) as CommandResult.Err
-        assertEquals("volume_not_applied", held.detail)
+        assertTrue(held.detail!!, held.detail!!.startsWith("volume_not_applied: "))
     }
 
     @Test fun playSearchIsAnnouncedAndAnswersWhatThePlayerSays() {
