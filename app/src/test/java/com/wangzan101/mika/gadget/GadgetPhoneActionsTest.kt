@@ -103,7 +103,7 @@ class GadgetPhoneActionsTest {
         assertEquals(json("""{"ok":true,"action":"next"}"""),
             (media.handler.run(json("""{"action":"next","request_id":"med-0001"}""")) as CommandResult.Ok).payload)
         val held = GadgetPhoneActions.result("phone.volume", json("""{"ok":false,"error":"volume_not_applied","level":60}""")) as CommandResult.Err
-        assertEquals("volume_not_applied", held.detail)
+        assertTrue(held.detail!!, held.detail!!.startsWith("volume_not_applied: "))
     }
 
     @Test fun playSearchIsAnnouncedAndAnswersWhatThePlayerSays() {
@@ -179,7 +179,7 @@ class GadgetPhoneActionsTest {
         fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
         for (code in GadgetPhoneActions.EXPLANATIONS.keys) {
             val e = err("""{"ok":false,"error":"$code","executed":false,"message":"Private Label 42"}""")
-            val expected = if (code in GadgetPhoneActions.MISSING_SOMETHING) ErrorCode.UNAVAILABLE else ErrorCode.EXECUTOR_ERROR
+            val expected = if (code in GadgetPhoneActions.MISSING_SOMETHING || code in GadgetPhoneActions.CLOSE_REFUSALS) ErrorCode.UNAVAILABLE else ErrorCode.EXECUTOR_ERROR
             assertEquals(code, expected, e.code)
             val detail = e.detail!!
             assertTrue(detail, detail.startsWith("$code: "))
@@ -521,7 +521,7 @@ class GadgetPhoneActionsTest {
     @Test fun closeAppRefusalsCarryTheReasonAndTheNextStep() {
         fun err(raw: String) = GadgetPhoneActions.result("phone.close_app", json(raw)) as CommandResult.Err
         val absent = err("""{"ok":false,"error":"app_not_in_agent_windows","executed":false}""")
-        assertEquals(ErrorCode.EXECUTOR_ERROR, absent.code)
+        assertEquals(ErrorCode.UNAVAILABLE, absent.code)
         assertTrue(absent.detail!!, absent.detail!!.startsWith("app_not_in_agent_windows: ") && "phone.status" in absent.detail!!)
         val left = err("""{"ok":false,"error":"app_not_closed"}""")
         assertTrue(left.detail!!, left.detail!!.startsWith("app_not_closed: "))
@@ -529,10 +529,58 @@ class GadgetPhoneActionsTest {
         assertEquals("reconcile_request_id", err("""{"ok":false,"error":"delivery_unknown","executed":false}""").detail)
     }
 
-    @Test fun recentsOnTheAgentsWindowIsRefusedPointingAtCloseApp() {
-        val e = GadgetPhoneActions.result("phone.press_key", json("""{"ok":false,"error":"no_recents_in_agent_window","executed":false}""")) as CommandResult.Err
+    @Test fun recentsIsAllowedAndAnUnknownKeyExplainsInvalidKey() {
+        val e = GadgetPhoneActions.result("phone.press_key", json("""{"ok":false,"error":"invalid_key","executed":false}""")) as CommandResult.Err
         assertEquals(ErrorCode.EXECUTOR_ERROR, e.code)
-        assertTrue(e.detail!!, "phone.close_app" in e.detail!!)
+        assertTrue(e.detail!!, e.detail!!.startsWith("invalid_key: ") && "KEYCODE_APP_SWITCH" in e.detail!!)
+        val press = GadgetPhoneActions.specs({ "active" }) { _, _ -> json("""{"ok":true}""") }
+            .first { it.name == "phone.press_key" }
+        assertTrue(press.description, "Recents (KEYCODE_APP_SWITCH) is allowed in your window" in press.description)
+        assertTrue(press.description, "no_recents_in_agent_window" !in press.description)
+    }
+
+    @Test fun keyAndActionFailuresAreNamedNotBareExecutorError() {
+        fun err(raw: String) = GadgetPhoneActions.result("phone.press_key", json(raw)) as CommandResult.Err
+        for (code in listOf("invalid_key", "key_not_allowed", "key_injection_failed", "action_failed", "action_failed_inject_key")) {
+            val e = err("""{"ok":false,"error":"$code","executed":false}""")
+            assertTrue(code, e.detail!!.startsWith("$code: ") && e.detail!!.length > code.length + 10)
+        }
+        assertTrue(err("""{"ok":false,"error":"invalid_key","executed":false}""").detail!!.contains("recents"))
+        val press = GadgetPhoneActions.specs({ "active" }) { _, _ -> json("""{"ok":true}""") }
+            .first { it.name == "phone.press_key" }
+        assertTrue(press.description, "home, recents, back, enter, escape and tab" in press.description)
+    }
+
+    @Test fun pressKeyTargetMainTranslatesToScreenMain() {
+        val t = GadgetPhoneActions.translate("phone.press_key", json("""{"key":"KEYCODE_HOME","target":"main"}"""))
+        assertEquals("main", (t["screen"] as kotlinx.serialization.json.JsonPrimitive).content)
+        assertFalse("target" in t)
+        val v = GadgetPhoneActions.translate("phone.press_key", json("""{"key":"home","target":"virtual"}"""))
+        assertEquals("agent", (v["screen"] as kotlinx.serialization.json.JsonPrimitive).content)
+        var sent: JsonObject? = null
+        val press = GadgetPhoneActions.specs({ "active" }) { _, args -> sent = args; json("""{"ok":true}""") }
+            .first { it.name == "phone.press_key" }
+        assertTrue("target" in press.optional && "screen" in press.optional)
+        press.handler.run(json("""{"key":"KEYCODE_HOME","target":"main","request_id":"r1"}"""))
+        assertEquals("main", (sent!!["screen"] as kotlinx.serialization.json.JsonPrimitive).content)
+    }
+
+    @Test fun swipeScrollSpecsExposeDirectionDistanceDurationAndTarget() {
+        val sent = ArrayList<Pair<String, JsonObject>>()
+        val specs = GadgetPhoneActions.specs({ "active" }) { name, args -> sent += name to args; json("""{"ok":true}""") }
+        val swipe = specs.first { it.name == "phone.swipe" }
+        val scroll = specs.first { it.name == "phone.scroll" }
+        for (k in listOf("direction", "distance", "x", "y", "durationMs", "duration_ms", "target", "screen"))
+            assertTrue("swipe $k", k in swipe.optional)
+        for (k in listOf("distance", "durationMs", "duration_ms", "target", "screen"))
+            assertTrue("scroll $k", k in scroll.optional)
+        swipe.handler.run(json("""{"request_id":"s1","direction":"up","distance":600,"duration_ms":250,"target":"main"}"""))
+        scroll.handler.run(json("""{"request_id":"s2","direction":"down","distance":450,"durationMs":300,"target":"virtual"}"""))
+        assertEquals("phone_swipe", sent[0].first)
+        assertEquals("main", sent[0].second["screen"]!!.jsonPrimitive.content)
+        assertFalse("target" in sent[0].second)
+        assertEquals("phone_scroll", sent[1].first)
+        assertEquals("agent", sent[1].second["screen"]!!.jsonPrimitive.content)
     }
 
     @Test fun cancelSaysTheAppsItLeftPlayingAndCanCloseThem() {

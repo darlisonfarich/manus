@@ -29,18 +29,24 @@ import com.wangzan101.mika.core.uistate.ScreenSnapshot
 internal class CheckedVerdictCache(private val ttlMs: Long = TTL_MS) {
     class Entry(val generation: Long, val fingerprint: Long, val protection: VirtualWindowProtection, val atMs: Long)
 
-    @Volatile private var entry: Entry? = null
+    // Build 89 (5 windows): one entry PER display — alternating windows no longer evict
+    // each other's verdict (single entry meant every switch paid a full dumpsys).
+    private val entries = java.util.concurrent.ConcurrentHashMap<Int, Entry>()
 
     /** O veredito guardado, se ainda vale pra [generation] em [nowMs]; senão null (checar tudo). */
-    fun lookup(generation: Long, nowMs: Long): Entry? =
-        entry?.takeIf { it.generation == generation && nowMs - it.atMs in 0..ttlMs }
+    fun lookup(generation: Long, nowMs: Long, displayId: Int = -1): Entry? =
+        entries[displayId]?.takeIf { it.generation == generation && nowMs - it.atMs in 0..ttlMs }
 
-    fun store(generation: Long, fingerprint: Long, protection: VirtualWindowProtection, nowMs: Long) {
-        entry = Entry(generation, fingerprint, protection, nowMs)
+    fun store(generation: Long, fingerprint: Long, protection: VirtualWindowProtection, nowMs: Long, displayId: Int = -1) {
+        entries[displayId] = Entry(generation, fingerprint, protection, nowMs)
+        // Bound: drop expired, then oldest beyond a handful of displays. Secure gate is
+        // untouched: only permissive verdicts are ever stored (see class doc).
+        entries.entries.removeIf { nowMs - it.value.atMs > ttlMs }
+        while (entries.size > MAX_DISPLAYS) entries.minByOrNull { it.value.atMs }?.let { entries.remove(it.key) } ?: break
     }
 
     fun clear() {
-        entry = null
+        entries.clear()
     }
 
     companion object {
@@ -50,6 +56,7 @@ internal class CheckedVerdictCache(private val ttlMs: Long = TTL_MS) {
          * no poll, o dumpsys cai de 1×/200 ms pra no máximo 1×/TTL.
          */
         const val TTL_MS = 1_500L
+        const val MAX_DISPLAYS = 8
 
         /**
          * Fingerprint do que o veredito aprovou: pacote, flags de recusa e os elementos (ref,

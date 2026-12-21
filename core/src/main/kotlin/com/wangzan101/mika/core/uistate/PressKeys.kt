@@ -20,19 +20,29 @@ object PressKeys {
         "KEYCODE_VOLUME_MUTE" to Definition(164, Scope.VirtualDisplay),
         "KEYCODE_MEDIA_PLAY_PAUSE" to Definition(85, Scope.VirtualDisplay), "KEYCODE_MEDIA_STOP" to Definition(86, Scope.VirtualDisplay),
         "KEYCODE_MEDIA_NEXT" to Definition(87, Scope.VirtualDisplay), "KEYCODE_MEDIA_PREVIOUS" to Definition(88, Scope.VirtualDisplay),
+        // Build 89: real pause/play (not toggle) — 126/127, same virtual scope as other media keys.
+        "KEYCODE_MEDIA_PLAY" to Definition(126, Scope.VirtualDisplay), "KEYCODE_MEDIA_PAUSE" to Definition(127, Scope.VirtualDisplay),
     )
     val BY_NAME: Map<String, Int> = DEFINITIONS.mapValues { it.value.code }
     private val BY_CODE = DEFINITIONS.values.associateBy { it.code }
 
     fun isAllowed(keyCode: Int): Boolean = keyCode in BY_CODE
+    /** Build 90: navigation keys work the same on the virtual window and, when explicitly asked, the main screen. */
+    fun isNavigationKey(keyCode: Int): Boolean = keyCode == 3 || keyCode == 4 || keyCode == 187 // HOME, BACK, APP_SWITCH
     fun isAllowed(keyCode: Int, scope: Scope): Boolean = BY_CODE[keyCode]?.let {
         it.scope == Scope.AnyDisplay || scope == Scope.VirtualDisplay
     } == true
 
     /** Name or number, checked against the caller's encoded display scope. */
+    // Plain names callers naturally send (macro vocabulary); direct press_key must accept them too.
+    private val ALIASES = mapOf(
+        "home" to "KEYCODE_HOME", "recents" to "KEYCODE_APP_SWITCH", "back" to "KEYCODE_BACK",
+        "enter" to "KEYCODE_ENTER", "escape" to "KEYCODE_ESCAPE", "tab" to "KEYCODE_TAB",
+    )
+
     fun resolve(key: String, scope: Scope = Scope.AnyDisplay): Int? {
         val k = key.trim()
-        val code = k.toIntOrNull() ?: BY_NAME[k] ?: return null
+        val code = k.toIntOrNull() ?: BY_NAME[k] ?: ALIASES[k.lowercase()]?.let { BY_NAME[it] } ?: return null
         return code.takeIf { isAllowed(it, scope) }
     }
 

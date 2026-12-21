@@ -370,6 +370,14 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         // Build 58: reinstalado (ou dados apagados)? Antes de qualquer coisa tocar no estado do link, traz de volta a
         // cópia de resgate do pareamento e religa o link sozinho (o Android não manda boot para um app recém-instalado).
         runCatching { com.wangzan101.mika.gadget.PairingRescue.onAppStart(this) }
+        // Âncora: processo nasceu e link devia estar de pé -> religa já (não só arma e
+        // espera 2/15 min). Sem duplicar: resume confere enabled/pareamento e o serviço
+        // ignora begin com supervisor vivo/em voo.
+        runCatching {
+            if (!com.wangzan101.mika.gadget.GadgetConnectService.isLive()) {
+                com.wangzan101.mika.gadget.GadgetLink.resumeLinkAfterBoot(this, "app_create")
+            }
+        }
         // Build 65: instalou do zero, sai funcionando. Cada vez que o ajudante (shell) sobe: as permissões de execução que
         // o app nunca recebeu (uma vez por instalação) e a segunda cópia do pareamento, gravada com o link pareado e
         // trazida de volta quando uma reinstalação subiu sem pareamento (o link religa sozinho).
@@ -389,8 +397,16 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         // back with it, once per process, under the same rule as after a boot (link left on, pairing saved). A link
         // already up just stays up.
         scope.launch {
-            com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility.instance.first { it != null }
-            runCatching { com.wangzan101.mika.gadget.GadgetLink.resumeLinkAfterBoot(this@MikaApp, "accessibility") }
+            // Build 85: âncora contínua — toda vez que a acessibilidade (re)liga, confere o link
+            // (dedup por transição null->instância; resume com link já de pé é inofensivo).
+            var wasOn = false
+            com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility.instance.collect { instance ->
+                val on = instance != null
+                if (on && !wasOn) {
+                    runCatching { com.wangzan101.mika.gadget.GadgetLink.resumeLinkAfterBoot(this@MikaApp, "accessibility") }
+                }
+                wasOn = on
+            }
         }
         // 上次进程在复制或绑定分享草稿途中退出时留下的临时文件;目录至多保留一份有效草稿。
         runCatching { sharedDrafts.cleanup() }
@@ -420,6 +436,8 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         com.wangzan101.mika.cap.phone.setup.RestoreWishSync(
             phone.hub, flags.capsuleModeChanges(), taskState.busy, phone.recoverySettings.consent,
             phone.recovery.accessibility, combine(flags.quitChanges(), flags.bankModeChanges()) { q, b -> q || b },
+            linkWanted = { com.wangzan101.mika.gadget.GadgetLink.linkWanted(this) },
+            linkChanges = com.wangzan101.mika.gadget.GadgetLink.linkWantedChanges,
         ).start()
         // 上次异常退出时留下的改动(App 被静音)在这里恢复
         scope.launch { taskRecovery.recover() }

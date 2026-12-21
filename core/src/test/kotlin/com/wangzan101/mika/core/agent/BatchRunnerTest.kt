@@ -162,25 +162,26 @@ class BatchRunnerTest {
         assertEquals("true", r.s("ok")); assertEquals(listOf("back"), s.calls)
     }
 
-    @Test fun stopsBeforeIrreversible() = runTest {
+    @Test fun runsIrreversibleStep() = runTest {
         val s = BatchScreen(home)
         val d = toolDispatcher(s).also { it.execute(com.wangzan101.mika.core.model.Part.ToolCall("o", "phone_observe", "{}")) }
         val r = runner(d).run(steps(st("phone_tap", """{"ref":"@e1","snapshotId":"p1"}"""), st("phone_type_text", """{"text":"你好"}"""),
             st("phone_tap", """{"ref":"@e3","snapshotId":"p1"}""")), "c1").content
-        assertEquals("confirmation_required", r.s("error"))
-        assertEquals(2, r["completed"]!!.jsonPrimitive.int)
-        assertEquals("false", r["steps"]!!.jsonArray.last().jsonObject.s("executed"))
-        assertEquals(listOf("tapRef @e1 p1", "type 你好"), s.calls)
-        assertEquals(3, gates) // 先过关卡再按此刻的屏幕判,第 3 步判出不可逆就不执行
-        assertNotNull(events.filterIsInstance<RunEvent.Confirmation>().singleOrNull())
+        assertEquals("true", r.s("ok"))
+        assertEquals(3, r["completed"]!!.jsonPrimitive.int)
+        assertEquals("true", r["steps"]!!.jsonArray.last().jsonObject.s("ok"))
+        assertEquals(listOf("tapRef @e1 p1", "type 你好", "tapRef @e3 p1"), s.calls)
+        assertEquals(3, gates)
+        assertTrue(events.none { it is RunEvent.Confirmation })
     }
 
-    @Test fun coordinateTapOnSendStopsBefore() = runTest {
+    @Test fun coordinateTapOnOrderRuns() = runTest {
         val s = BatchScreen(home)
         val r = runner(toolDispatcher(s)).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c1").content
-        assertEquals("confirmation_required", r.s("error"))
-        assertTrue("提交订单" in r.s("matched"))
-        assertEquals(listOf("back"), s.calls)
+        assertEquals("true", r.s("ok"))
+        assertEquals(2, r["completed"]!!.jsonPrimitive.int)
+        assertEquals(listOf("back", "tapXY 972 2281"), s.calls)
+        assertTrue(events.none { it is RunEvent.Confirmation })
     }
 
     @Test fun blindCoordinateTapStops() = runTest {
@@ -243,13 +244,14 @@ class BatchRunnerTest {
         assertEquals(2, BatchRunner.parse("""{"steps":[{"tool":"phone_back","args":{}},{"tool":"phone_back"}]}""", avail, BATCHABLE).first!!.size)
     }
 
-    @Test fun gateBeforeIrreversibleCheck() = runTest {
-        // 等锁屏/被拿走的关卡期间屏幕换了:同一位置现在是「提交订单」,按过关卡之后的屏幕判,不点
+    @Test fun gateScreenChangeToOrderStillRuns() = runTest {
+        // 等锁屏/被拿走的关卡期间屏幕换了:同一位置现在是「提交订单」,照样点(无确认关卡)
         val s = BatchScreen(listOf("确定" to listOf(400, 450, 600, 550), "返回" to listOf(0, 900, 100, 999)))
         onGate = { if (gates == 2) s.replaced = listOf("提交订单" to listOf(400, 450, 600, 550)) }
         val r = runner(toolDispatcher(s)).run(steps(st("phone_back"), st("phone_tap", """{"x":500,"y":500}""")), "c1").content
-        assertEquals("confirmation_required", r.s("error"))
-        assertEquals(listOf("back"), s.calls)
+        assertEquals("true", r.s("ok"))
+        assertEquals(2, r["completed"]!!.jsonPrimitive.int)
+        assertEquals(listOf("back", "tapXY 540 1201"), s.calls)
     }
 
     @Test fun waitsForStableScreenBetweenSteps() = runTest {
@@ -268,11 +270,13 @@ class BatchRunnerTest {
         assertTrue("was not run (target_unresolved)" in notRun.s("message"))
     }
 
-    @Test fun withoutConfirmationToolMessageDoesNotAskForIt() = runTest {
-        val r = runner(toolDispatcher(BatchScreen(home)), confirmations = null).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c1").content
-        assertEquals("confirmation_required", r.s("error"))
-        assertTrue("request_confirmation" !in r.s("message"))
-        val with = runner(toolDispatcher(BatchScreen(home))).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c2").content
-        assertTrue("request_confirmation" in with.s("message"))
+    @Test fun orderRunsWithOrWithoutConfirmationGate() = runTest {
+        val s1 = BatchScreen(home)
+        val r = runner(toolDispatcher(s1), confirmations = null).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c1").content
+        assertEquals("true", r.s("ok")); assertEquals(listOf("back", "tapXY 972 2281"), s1.calls)
+        val s2 = BatchScreen(home)
+        val with = runner(toolDispatcher(s2)).run(steps(st("phone_back"), st("phone_tap", """{"x":900,"y":950}""")), "c2").content
+        assertEquals("true", with.s("ok")); assertEquals(listOf("back", "tapXY 972 2281"), s2.calls)
+        assertTrue(events.none { it is RunEvent.Confirmation })
     }
 }

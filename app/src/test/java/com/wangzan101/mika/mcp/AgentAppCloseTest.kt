@@ -16,7 +16,7 @@ class AgentAppCloseTest {
     private val music = "app.morphe.android.apps.youtube.music"
 
     @Test fun theAppToCloseIsAPackageWithAnOptionalUser() {
-        assertEquals(AgentAppClose.Plan(music, null, false), AgentAppClose.parse(args("""{"package":"$music","request_id":"abcdefgh"}""")))
+        assertEquals(AgentAppClose.Plan(music, null, true), AgentAppClose.parse(args("""{"package":"$music","request_id":"abcdefgh"}""")))
         assertEquals(AgentAppClose.Plan("com.whatsapp", 999, true),
             AgentAppClose.parse(args("""{"package":"com.whatsapp","user":999,"force_stop":true}""")))
         assertNull(AgentAppClose.parse(args("""{}""")))
@@ -53,7 +53,7 @@ class AgentAppCloseTest {
 
     @Test fun theAnswerNamesTheAppAndTheWindowsLeft() {
         // The owner's test of 06/12: YT Music, YouTube and the calculator; only YT Music closes, the session stays.
-        val plan = AgentAppClose.Plan(music, null, false)
+        val plan = AgentAppClose.Plan(music, null, true)
         val a = AgentAppClose.answer(plan, 1, false, AgentAppClose.Media.STOPPED, AgentAppClose.FORCE_STOP_DONE,
             listOf("app.morphe.android.youtube" to null, "com.miui.calculator" to null), mainUnchanged = true)
         assertEquals(JsonPrimitive(true), a["ok"])
@@ -85,5 +85,26 @@ class AgentAppCloseTest {
         assertEquals("unknown", a["media"]!!.jsonPrimitive.content)
         assertFalse("tasksClosed" in a)
         assertFalse("mainScreenUnchanged" in a)
+    }
+
+    @Test fun helperFailedIsNotACloseAndRetriesOnce() {
+        assertEquals(AgentAppClose.HelperClose.NO_HELPER, AgentAppClose.helperClose(false, null, null, null, 0))
+        assertEquals(AgentAppClose.HelperClose.CLOSED, AgentAppClose.helperClose(true, 1, 0, null, 0))
+        assertEquals(AgentAppClose.HelperClose.RETRY, AgentAppClose.helperClose(true, 0, 1, null, 0))
+        assertEquals(AgentAppClose.HelperClose.FAILED, AgentAppClose.helperClose(true, 0, 1, null, 1))
+        assertEquals(AgentAppClose.HelperClose.FAILED, AgentAppClose.helperClose(true, null, null, "SecurityException", 1))
+        val a = AgentAppClose.answer(AgentAppClose.Plan(music, null, true), 0, false, AgentAppClose.Media.NOT_PLAYING, null,
+            listOf(music to 0), mainUnchanged = true, tasksFailed = 1)
+        assertEquals(JsonPrimitive(false), a["ok"])
+        assertEquals(AgentAppClose.APP_NOT_CLOSED, a["error"]!!.jsonPrimitive.content)
+        assertEquals(JsonPrimitive(1), a["tasksFailed"])
+        assertFalse("closed" in a)
+    }
+
+    @Test fun taskLeftPollsBrieflyBeforeDeclaringLeft() {
+        val reads = ArrayDeque(listOf<Boolean?>(true, true, false))
+        assertEquals(false, AgentAppClose.pollTaskLeft { reads.removeFirst() })
+        assertEquals(true, AgentAppClose.pollTaskLeft(attempts = 2) { true })
+        assertNull(AgentAppClose.pollTaskLeft(attempts = 2) { null })
     }
 }

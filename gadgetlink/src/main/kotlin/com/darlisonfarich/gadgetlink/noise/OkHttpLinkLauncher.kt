@@ -53,7 +53,8 @@ class OkHttpLinkLauncher(
 
     override fun launch(vm: Vm, pairing: PairingRecord, events: SessionLauncher.Events): SessionLauncher.Handle {
         var registeredAtMs: Long? = null
-        val session = open(vm, pairing, registerDevice = true, listener = object : LinkListener {
+        val socketRef = java.util.concurrent.atomic.AtomicReference<WebSocket?>(null)
+        val session = open(vm, pairing, registerDevice = true, onSocket = { socketRef.set(it) }, listener = object : LinkListener {
             override fun onRegistered() {
                 registeredAtMs = clock.nowMs()
                 events.onRegistered()
@@ -78,6 +79,8 @@ class OkHttpLinkLauncher(
                 if (!session.isRegistered) null
                 else session.openRequest("POST", path, headers, body, sink)
             override fun resetChatStream(streamId: Long): Boolean = session.resetStream(streamId, "delegation")
+            override fun pongCount(): Long? =
+                (socketRef.get() as? RealWebSocket)?.let { runCatching { it.receivedPongCount().toLong() }.getOrNull() }
         }
     }
 
@@ -93,6 +96,7 @@ class OkHttpLinkLauncher(
         registerDevice: Boolean,
         listener: LinkListener,
         onUpgrade: (Int?) -> Unit = {},
+        onSocket: (WebSocket) -> Unit = {},
     ): LinkSession? {
         val host = pairing.noiseHost.ifEmpty { LinkWire.DEFAULT_NOISE_HOST }
         val vmId = vm.vmId.ifEmpty { vm.vmName }
@@ -170,6 +174,7 @@ class OkHttpLinkLauncher(
                 if (!opened && response != null) session.onUpgradeRejected(response.code) else session.onClosed(t.javaClass.simpleName)
             }
         })
+        ws?.let(onSocket)
         return session
     }
 }

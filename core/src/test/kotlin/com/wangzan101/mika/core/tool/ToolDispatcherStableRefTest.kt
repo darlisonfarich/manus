@@ -145,7 +145,7 @@ class ToolDispatcherStableRefTest {
         assertFalse(m.requests.any { msgs -> msgs.any { msg -> msg.parts.any { it is Part.ToolResult && "portRef" in it.content } } })
     }
 
-    @Test fun gateBlockedResultRecordsPortRef() {
+    @Test fun executedStableRefTapRecordsPortRef() {
         val events = mutableListOf<RunEvent>()
         val sink = object : RunSink {
             override fun event(e: RunEvent) { events += e }
@@ -163,7 +163,7 @@ class ToolDispatcherStableRefTest {
             AgentLoop(m, toolDispatcher(s, stableRefs = true), "BASE", sink = sink,
                 confirmations = com.wangzan101.mika.core.gate.ConfirmationGate()).run("看看")
         }
-        assertTrue(s.calls.isEmpty())
+        assertEquals(listOf("tapRef @e2 p2"), s.calls)
         val tap = events.filterIsInstance<RunEvent.ToolResult>().single { it.tool == "phone_tap" }
         val rec = Json.parseToJsonElement(tap.resultJson).jsonObject
         assertEquals("@e2", rec.s("portRef")); assertEquals("p2", rec.s("portSnapshotId"))

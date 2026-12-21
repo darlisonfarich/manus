@@ -8,6 +8,7 @@ import com.darlisonfarich.gadgetlink.commands.CommandSpec
 import com.darlisonfarich.gadgetlink.commands.InvokeAuditLog
 import com.darlisonfarich.gadgetlink.commands.LocalGate
 import com.darlisonfarich.gadgetlink.commands.NowPlaying
+import com.darlisonfarich.gadgetlink.commands.StreamControl
 import com.darlisonfarich.gadgetlink.commands.PhoneMacro
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.shell.ExceptionLine
@@ -80,6 +81,9 @@ object GadgetLinkCommands {
             extraCommands = listOf(
                 // Build 74: one app of the Muse's windows closed, the session and the other windows kept.
                 GadgetPhoneActions.closeAppSpec(lease::scope, note = { GadgetLink.log(it) }) { name, args -> host.callGadget(lease, name, args) },
+                GadgetPhoneReadCommands.printAppSpec(scope, note = { GadgetLink.log(it) },
+                    open = { args -> host.callGadget(lease, "phone_launch_app", args) },
+                    read = { host.readForGadget(lease, true, false) }),
                 PhoneMacro.spec(
                     device = { GadgetPhoneMacroDevice(note = { GadgetLink.log(it) }, timing = { GadgetLink.log(it) }, read = { host.readForGadget(lease, false, false) }) { name, args -> host.callGadget(lease, name, args) } },
                     replayScope = lease::scope,
@@ -88,6 +92,16 @@ object GadgetLinkCommands {
                 // Build 70: o que está tocando, pela rota de sessões de mídia do ajudante (sem permissão
                 // nova), com fallback de acessibilidade na janela do agente. Leitura leve, sem
                 // parâmetros nem request_id; o escopo amarra lease + AppAccess, sem exigir sessão virtual.
+                StreamControl.startSpec(
+                    start = { args -> host.streamStartForGadget(lease, args) },
+                    replayScope = { host.nowPlayingScope(lease) },
+                    note = { GadgetLink.log(it) },
+                ),
+                StreamControl.stopSpec(
+                    stop = { host.streamStopForGadget(lease) },
+                    replayScope = { host.nowPlayingScope(lease) },
+                    note = { GadgetLink.log(it) },
+                ),
                 NowPlaying.spec(
                     reader = { runBlocking { host.nowPlayingForGadget(lease) } },
                     replayScope = { host.nowPlayingScope(lease) },
@@ -99,20 +113,10 @@ object GadgetLinkCommands {
 
     fun gate(context: Context): LocalGate {
         val app = context.applicationContext
-        return LocalGate { command: CommandSpec ->
-            when {
-                FeatureFlags.get(app).quitRequested() -> "app stopped (quit requested)"
-                FeatureFlags.get(app).bankMode() -> "bank_mode_active"
-                command.name.startsWith("phone.") -> {
-                    when {
-                        !GadgetPhoneAccess.controlEnabled(app) -> "remote_access_disabled"
-                        command.writes && !GadgetPhoneAccess.writesEnabled(app) -> "write_disabled"
-                        else -> null
-                    }
-                }
-                else -> null
-            }
-        }
+        // Build 91 (ordem do Darlison): sem gate local — recents/back/Settings virtual e todo
+        // phone.* passam; só "Sair totalmente" (quit) nega. InputGate (toque físico do dono)
+        // e needs_user de superfície segura seguem nos executores, fora daqui.
+        return LocalGate { if (FeatureFlags.get(app).quitRequested()) "app stopped (quit requested)" else null }
     }
 
     /** A auditoria roda no executor próprio do despachante (fila limitada): disco lento ou falhando nunca segura um comando. */

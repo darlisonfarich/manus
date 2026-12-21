@@ -155,17 +155,19 @@ class AgentLoopRecordTest {
         assertTrue(ev.filterIsInstance<RunEvent.ModelReply>().first().argsJson!!.contains("***"))
     }
 
-    @Test fun guardStopBeforeExecutionMasked() {
-        // 同一个输入反复做，只有实际界面不变才会被守卫叫停；记录仍要脱敏
-        val m = FakeModel(reply(call("phone_type_text", """{"text":"hunter2"}""")), repeatLast = true)
+    @Test fun guardWarnDoesNotStopAndRecordStillMasked() {
+        // 守卫只提醒不叫停:同一输入反复做、界面不变,提醒照发,任务照常收尾;记录仍要脱敏
+        val replies = (1..12).map { reply(call("phone_type_text", """{"text":"hunter2"}""")) } +
+            com.wangzan101.mika.core.testing.answerReply("x")
+        val m = FakeModel(*replies.toTypedArray())
         val ev = run(m, FakeScreen().apply { result = ActionResult.Ok(changed = false, secret = true) }).events
         val end = ev.last() as RunEvent.TaskEnded
-        assertEquals("failed", end.outcome)
-        assertTrue(end.answerOrReason, end.answerOrReason.contains("no_progress"))
-        val last = ev.filterIsInstance<RunEvent.ModelReply>().last()
-        assertEquals(ev.filterIsInstance<RunEvent.ToolResult>().size, ev.filterIsInstance<RunEvent.ModelReply>().size)
-        assertFalse(last.argsJson!!.contains("hunter2"))
-        assertTrue(last.argsJson!!.contains("***"))
+        assertEquals("succeeded", end.outcome)
+        assertTrue(ev.filterIsInstance<RunEvent.ToolResult>().any { it.resultJson.contains("no_progress") })
+        val typed = ev.filterIsInstance<RunEvent.ModelReply>().filter { it.tool == "phone_type_text" }
+        assertEquals(12, typed.size)
+        assertTrue(typed.none { it.argsJson!!.contains("hunter2") })
+        assertTrue(typed.all { it.argsJson!!.contains("***") })
     }
 
     @Test fun throwingSinkDoesNotBreakTask() {

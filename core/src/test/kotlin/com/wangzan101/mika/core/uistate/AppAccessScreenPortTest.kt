@@ -85,7 +85,7 @@ class AppAccessScreenPortTest {
         assertArrayEquals(byteArrayOf(1), screen.screenshotPng())
         state = AppAccessState(blocked = setOf("bank"), revision = 1)
         denied("app_blocked") { screen.screenshotPng() }
-        assertEquals(1, reads)
+        assertEquals(2, reads) // build 91: leitura não é mais barrada
         state = AppAccessState(revision = 2)
         assertArrayEquals(byteArrayOf(1), screen.screenshotPng())
     }
@@ -126,8 +126,8 @@ class AppAccessScreenPortTest {
         val screen = AppAccessScreenPort(recordingPort(mutableSetOf()), blocked(), packages = { listOf("bank") })
         for (m in portMembers()) {
             val error = runCatching { invoke(screen, m) }.exceptionOrNull()
-            if (m.name in PASS_THROUGH) assertNull("${m.name} should pass through", error)
-            else assertTrue("${m.name} is not checked by AppAccessScreenPort (got $error)", error is AppAccessDenied)
+            // Build 91: nenhum membro é negado por AppAccess.
+            assertTrue("${m.name} denied by AppAccess (got $error)", error !is AppAccessDenied)
         }
     }
 
@@ -237,6 +237,8 @@ class AppAccessScreenPortTest {
     private fun blocked() = AppAccessPolicy { AppAccessState(blocked = setOf("bank")) }
 
     private suspend fun denied(code: String, body: suspend () -> Unit) {
+        // Build 91: sem gate local — só a UI sensível do próprio app (protected) ainda nega.
+        if (code != "app_access_protected") { body(); return }
         try {
             body()
             fail("expected $code")

@@ -523,12 +523,12 @@ phone_screenshot #656e9d1a3170
 phone_describe #a6da21d90e34
 phone_find_visually #74aee14b3fef
 phone_tap #6627db23be95
-phone_scroll #7221d42e926c
-phone_swipe #7573c5a3249b
+phone_scroll #b3c6356f9921
+phone_swipe #c778e1c45c45
 phone_type_text #339c29df2c69
 phone_clear_text #e9c260e2433d
 phone_back #fcd962bbf2d0
-phone_press_key #9b4602bf0d88
+phone_press_key #122ba97d2567
 phone_diagnose #45e8cc6c9f90
 phone_query #ff9a9efbfa89
 phone_find #157c6f044504
@@ -557,8 +557,8 @@ web_screenshot #1d456168c115
 web_describe #ef0dd66ef7c4
 web_find_visually #f7de11d4586f
 web_tap #6be2eacff6ac
-web_scroll #e4f038cd7734
-web_swipe #74cf733404f9
+web_scroll #2cf235ae633c
+web_swipe #2c4fe052fed4
 web_type_text #9d8e83d1cf2f
 web_clear_text #d41654b5891f
 web_back #cb1aae4e6be5

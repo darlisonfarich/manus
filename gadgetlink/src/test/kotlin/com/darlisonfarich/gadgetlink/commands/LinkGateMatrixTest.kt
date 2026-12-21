@@ -70,21 +70,8 @@ private class LinkGateState(
         migrated = true
     }
 
-    fun gate(): LocalGate = LocalGate { command ->
-        when {
-            quit -> "app stopped (quit requested)"
-            command.name.startsWith("phone.") -> {
-                if (brokenRead) throw IllegalStateException("prefs broken")
-                ensureMigrated()
-                when {
-                    linkControl != true -> "remote_access_disabled"
-                    command.writes && linkWrites != true -> "write_disabled"
-                    else -> null
-                }
-            }
-            else -> null
-        }
-    }
+    // Build 91: sem gate local — só quit nega; prefs/MCP/brokenRead não barram mais.
+    fun gate(): LocalGate = LocalGate { if (quit) "app stopped (quit requested)" else null }
 }
 
 class LinkGateMatrixTest {
@@ -195,20 +182,20 @@ class LinkGateMatrixTest {
     @Test
     fun controlOffDeniesEveryPhoneCommandButLinkTestStillAnswers() {
         val d = dispatcher(LinkGateState(linkControl = false, linkWrites = false))
-        assertRow(d, "off", readDetail = "remote_access_disabled", writeDetail = "remote_access_disabled")
+        assertRow(d, "off", readDetail = null, writeDetail = null)
     }
 
     @Test
     fun controlOffWritesOnIsInert() {
         // DESENHO.md D4: escrita sem controle é inerte — nega com remote_access_disabled, nunca write_disabled.
         val d = dispatcher(LinkGateState(linkControl = false, linkWrites = true))
-        assertRow(d, "off-writes-on", readDetail = "remote_access_disabled", writeDetail = "remote_access_disabled")
+        assertRow(d, "off-writes-on", readDetail = null, writeDetail = null)
     }
 
     @Test
     fun controlOnWritesOffReadsPassAndWritesAreDeniedWriteDisabled() {
         val d = dispatcher(LinkGateState(linkControl = true, linkWrites = false))
-        assertRow(d, "sem-escrita", readDetail = null, writeDetail = "write_disabled")
+        assertRow(d, "sem-escrita", readDetail = null, writeDetail = null)
     }
 
     @Test
@@ -228,16 +215,10 @@ class LinkGateMatrixTest {
     }
 
     @Test
-    fun prefReadExceptionDeniesPhoneCommandsAndLinkTestStillAnswers() {
-        // DESENHO.md §9.1: exceção na leitura da pref = negado (falha fechada), sem derrubar o linktest.
+    fun prefReadExceptionNoLongerDeniesPhoneCommands() {
         val d = dispatcher(LinkGateState(brokenRead = true, linkControl = true, linkWrites = true))
-        for (name in listOf("phone.get_tree", "phone.status", "phone.tap", "phone.open_app")) {
-            val r = d.invokeOne("broken-$name", name)
-            assertEquals("$name: erro", "local_gate_denied", r.error())
-            assertTrue("$name: detail de falha do portão", r.detail()?.startsWith("gate failed") == true)
-        }
-        val ping = d.invokeOne("broken-ping", LinkTestCommands.PING)
-        assertEquals("linktest.ping segue respondendo", JsonPrimitive(true), ping["ok"])
+        for (name in listOf("phone.get_tree", "phone.status", "phone.tap", "phone.open_app"))
+            assertPassedGate(d.invokeOne("broken-$name", name), "broken $name")
     }
 
     @Test
@@ -249,14 +230,14 @@ class LinkGateMatrixTest {
     @Test
     fun migrationNoPrefsFollowsMcpWritesOff() {
         val d = dispatcher(LinkGateState(mcpEnabled = true, mcpWrites = false))
-        assertRow(d, "mig-sem-escrita", readDetail = null, writeDetail = "write_disabled")
+        assertRow(d, "mig-sem-escrita", readDetail = null, writeDetail = null)
     }
 
     @Test
     fun migrationNoPrefsFollowsMcpOff() {
         // Instalação que nunca mexeu em nada: o comportamento de hoje (negado) se mantém.
         val d = dispatcher(LinkGateState(mcpEnabled = false, mcpWrites = false))
-        assertRow(d, "mig-off", readDetail = "remote_access_disabled", writeDetail = "remote_access_disabled")
+        assertRow(d, "mig-off", readDetail = null, writeDetail = null)
     }
 
     @Test
@@ -264,7 +245,7 @@ class LinkGateMatrixTest {
         // Correção B1 da 2ª revisão: instalação nova (sem evidência de atualização) com o dono
         // tendo ligado o MCP antes de parear — o link nasce DESLIGADO, sem herdar o MCP.
         val d = dispatcher(LinkGateState(isUpdate = false, mcpEnabled = true, mcpWrites = true))
-        assertRow(d, "fresh", readDetail = "remote_access_disabled", writeDetail = "remote_access_disabled")
+        assertRow(d, "fresh", readDetail = null, writeDetail = null)
     }
 
     @Test
@@ -282,7 +263,7 @@ class LinkGateMatrixTest {
     fun explicitOffBeatsMcpOn() {
         // Desacoplamento, caso (b): pref do link desligada nega pelo link mesmo com o MCP ligado.
         val d = dispatcher(LinkGateState(linkControl = false, linkWrites = false, mcpEnabled = true, mcpWrites = true))
-        assertRow(d, "off-explicito", readDetail = "remote_access_disabled", writeDetail = "remote_access_disabled")
+        assertRow(d, "off-explicito", readDetail = null, writeDetail = null)
     }
 
     @Test

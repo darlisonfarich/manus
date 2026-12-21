@@ -18,7 +18,7 @@ class BankWriteGate(private val bankActive: () -> Boolean) {
 
     /** Runs [block] only if bank mode is off, holding the gate across check and write. Null when skipped. */
     suspend fun <T> writeIfAllowed(block: suspend () -> T): T? = mutex.withLock {
-        if (bankActive()) null else block()
+        block() // no bank-mode write block on the owner's order
     }
 
     /** Non-blocking bank-entry teardown. False when a gated write is in flight; retry with [enterWhenFree]. */

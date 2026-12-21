@@ -168,11 +168,39 @@ class AgentWindows<T : Any>(
         if (changed) note()
     }
 
-    /** Build 74: the screen of the window holding [app] in [user] (null = the version opened without a user), if any. */
-    fun screenOf(app: String, user: Int?): T? = synchronized(lock) { windows.firstOrNull { it.app == app && it.user == user }?.slot?.current }
+    /**
+     * Build 89 (close_app executor_error, 99/Spotify): the window a close/holds/screenOf for [app]/[user] means.
+     * Opening labels the window with the resolved user (own user when the caller omitted it), while close_app's
+     * omitted user arrives as null — exact matching then said app_not_in_agent_windows for an app visibly held.
+     * So null means the agent's own version: a window labeled null or user 0. Provenance fallback: when exactly
+     * one window holds [app] (the agent opened that copy, e.g. agentUses copy 999), null means that window —
+     * closing where the agent opened. With several copies held and none own/null, null is ambiguous: no match,
+     * the caller must name the user. An explicit [user] still matches only that copy.
+     */
+    private fun indexOfHeld(app: String, user: Int?): Int {
+        val exact = windows.indexOfFirst { it.app == app && it.user == user }
+        if (exact >= 0) return exact
+        if (user == null) {
+            val own = windows.indexOfFirst { it.app == app && it.user == 0 }
+            if (own >= 0) return own
+        }
+        val candidates = windows.indices.filter { windows[it].app == app }
+        if (user == null && candidates.size == 1) return candidates[0]
+        return -1
+    }
 
-    /** Build 74: [app] in [user] is held in one of the windows. */
-    fun holds(app: String, user: Int?): Boolean = synchronized(lock) { windows.any { it.app == app && it.user == user } }
+    /** Build 89: the user of the window [indexOfHeld] resolves to (null = unlabeled or not held); the host closes/checks that copy. */
+    fun resolvedUser(app: String, user: Int?): Int? = synchronized(lock) {
+        indexOfHeld(app, user).takeIf { it >= 0 }?.let { windows[it].user }
+    }
+
+    /** Build 74: the screen of the window holding [app] in [user] (null = own version, see [indexOfHeld]), if any. */
+    fun screenOf(app: String, user: Int?): T? = synchronized(lock) {
+        indexOfHeld(app, user).takeIf { it >= 0 }?.let { windows[it].slot.current }
+    }
+
+    /** Build 74: [app] in [user] is held in one of the windows (null user: own version, see [indexOfHeld]). */
+    fun holds(app: String, user: Int?): Boolean = synchronized(lock) { indexOfHeld(app, user) >= 0 }
 
     /**
      * Build 74 (phone.close_app): the window holding [app] in [user] leaves the set and its screen is released, which
@@ -183,7 +211,7 @@ class AgentWindows<T : Any>(
     fun close(app: String, user: Int?): Boolean {
         settleOpen(opened = false)
         val gone = synchronized(lock) {
-            val i = windows.indexOfFirst { it.app == app && it.user == user }
+            val i = indexOfHeld(app, user)
             if (i < 0) null else windows.removeAt(i)
         } ?: return false
         gone.slot.current?.let { screen -> runCatching { release(screen) } }

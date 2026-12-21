@@ -43,11 +43,4 @@ class LinkPolicyTest {
         assertNull(ShellLinks.refuse(null, "someapp://wxpay/1", "com.example.app"))
     }
 
-    @Test fun inUseWhenAnyCandidateHasATaskOnTheMainScreen() {
-        val main = setOf("com.a", "com.b")
-        assertEquals(true, ShellLinks.inUse(listOf("com.c", "com.b"), main))
-        assertEquals(false, ShellLinks.inUse(listOf("com.c"), main))
-        // 解析不出包名时看不清,按在用处理
-        assertEquals(true, ShellLinks.inUse(emptyList(), main))
-    }
 }

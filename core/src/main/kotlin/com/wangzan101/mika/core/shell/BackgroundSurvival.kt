@@ -24,6 +24,18 @@ object BackgroundSurvival {
         else -> StartDecision.Stop
     }
 
+    /** How this start reached the service; Start/Resume/Restart all arrive via startForegroundService. */
+    enum class FgsAction { Start, Resume, Restart, Stop, System, Other }
+
+    /**
+     * A startForegroundService start must call startForeground() promptly even when the
+     * decision is Stop (e.g. RESUME racing a disconnect that turned the link off), or the
+     * system throws ForegroundServiceDidNotStartInTimeException. Stop arrives via plain
+     * startService and a system restart has no such promise, so neither owes it.
+     */
+    fun mustEnterForegroundOnStop(action: FgsAction): Boolean =
+        action == FgsAction.Start || action == FgsAction.Resume || action == FgsAction.Restart
+
     /** Window in which a failed open is attributed to a background start. */
     const val BACKGROUND_LAUNCH_WINDOW_MS = 20_000L
 
@@ -40,9 +52,16 @@ object BackgroundSurvival {
             " Started while Mika's screen was closed; Android may have blocked it ($BACKGROUND_LAUNCH_TOKEN)."
         else ""
 
-    /** Keeps the newest [max] lines of the persisted lifecycle log. */
-    fun appendEvent(lines: List<String>, line: String, max: Int = 30): List<String> = (lines + line).takeLast(max)
-
+    /** Keeps newest [max]; noise never evicts critical lines (marked with [CRITICAL_MARK]). */
+    const val CRITICAL_MARK = " !"
+    fun appendEvent(lines: List<String>, line: String, max: Int = 30): List<String> {
+        val all = lines + line
+        if (all.size <= max) return all
+        val critIdx = all.indices.filter { all[it].endsWith(CRITICAL_MARK) }.takeLast(max)
+        val noiseIdx = all.indices.filterNot { all[it].endsWith(CRITICAL_MARK) }
+            .takeLast((max - critIdx.size).coerceAtLeast(0))
+        return (critIdx + noiseIdx).sorted().map { all[it] }
+    }
     /**
      * One lifecycle line. Fixed vocabulary only: [event] is `[a-z_]{1,40}`, [detail] is a class name or short token;
      * anything else is dropped so the log never carries tokens, addresses or screen content.

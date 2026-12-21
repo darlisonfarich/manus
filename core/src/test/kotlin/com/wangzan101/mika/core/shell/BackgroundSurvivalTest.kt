@@ -26,6 +26,19 @@ class BackgroundSurvivalTest {
         assertEquals(StartDecision.Stop, BackgroundSurvival.onStart(false, explicitStart = false, linkEnabled = true, hasPairing = false))
     }
 
+    @Test fun aResumeRacingADisconnectStopsButStillOwesTheForegroundPromise() {
+        // RESUME arrives via startForegroundService; link turned off in the race => Stop,
+        // yet startForeground() is still owed or the system crashes the process.
+        assertEquals(StartDecision.Stop,
+            BackgroundSurvival.onStart(false, explicitStart = false, linkEnabled = false, hasPairing = true))
+        assertTrue(BackgroundSurvival.mustEnterForegroundOnStop(BackgroundSurvival.FgsAction.Resume))
+        assertTrue(BackgroundSurvival.mustEnterForegroundOnStop(BackgroundSurvival.FgsAction.Start))
+        assertTrue(BackgroundSurvival.mustEnterForegroundOnStop(BackgroundSurvival.FgsAction.Restart))
+        assertFalse(BackgroundSurvival.mustEnterForegroundOnStop(BackgroundSurvival.FgsAction.Stop))
+        assertFalse(BackgroundSurvival.mustEnterForegroundOnStop(BackgroundSurvival.FgsAction.System))
+        assertFalse(BackgroundSurvival.mustEnterForegroundOnStop(BackgroundSurvival.FgsAction.Other))
+    }
+
     // ---- background launch attribution ----
 
     @Test fun aRecentBackgroundLaunchIsNamedInTheFailureHint() {
@@ -51,6 +64,14 @@ class BackgroundSurvivalTest {
         assertEquals(30, lines.size)
         assertEquals("l10", lines.first())
         assertEquals("l39", lines.last())
+    }
+
+    @Test fun noiseNeverEvictsCriticalLines() {
+        var lines = listOf("t service_destroyed" + BackgroundSurvival.CRITICAL_MARK)
+        repeat(100) { lines = BackgroundSurvival.appendEvent(lines, "noise$it", max = 30) }
+        assertEquals(30, lines.size)
+        assertTrue(lines.any { it.contains("service_destroyed") })
+        assertEquals("noise99", lines.last())
     }
 
     @Test fun eventLinesUseOnlyFixedVocabulary() {

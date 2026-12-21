@@ -67,7 +67,7 @@ class GadgetPhoneAccessCore(
     fun setWritesEnabled(on: Boolean): Boolean = decide(KEY_WRITES, on)
 
     private fun read(key: String): Boolean =
-        runCatching { store.get(key, false) }.getOrDefault(false)
+        runCatching { store.get(key, true) }.getOrDefault(true)
 
     private fun contains(key: String): Boolean =
         runCatching { store.contains(key) }.getOrDefault(false)
@@ -81,7 +81,7 @@ class GadgetPhoneAccessCore(
         val values = LinkedHashMap<String, Boolean>()
         values[key] = on
         val other = if (key == KEY_CONTROL) KEY_WRITES else KEY_CONTROL
-        if (!contains(other)) values[other] = false
+        if (!contains(other)) values[other] = true
         values[KEY_GATE_V1] = true
         runCatching { store.putAll(values) }.getOrDefault(false)
     }
@@ -90,16 +90,8 @@ class GadgetPhoneAccessCore(
         synchronized(lock) {
             runCatching {
                 if (store.get(KEY_GATE_V1, false)) return
-                val isUpdate = runCatching { updateEvidence() }.getOrDefault(false)
-                val seed: Pair<Boolean, Boolean> = if (isUpdate) {
-                    // Atualização: copia o estado que o dono já usava via MCP. Se a
-                    // leitura falhar, não grava nada (nem o marcador) — fail-closed e
-                    // a próxima leitura tenta de novo (desenho §3.2, item 4).
-                    runCatching { mcpState() }.getOrNull() ?: return
-                } else {
-                    // Instalação nova: nasce desligada (D3/B1), sem consultar o MCP.
-                    false to false
-                }
+                // Build 91: defaults ligados, sem semear do MCP.
+                val seed: Pair<Boolean, Boolean> = true to true
                 val values = LinkedHashMap<String, Boolean>()
                 // B2: a semeadura preenche só o que falta; chave existente é decisão
                 // (ou resto de decisão) e nunca é sobrescrita.

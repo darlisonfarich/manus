@@ -4,18 +4,20 @@ package com.wangzan101.mika.core.shell
  * Mika 交给内置助手的心愿:自己的进程被杀后要不要把它拉起来([revive]),拉起来之前要不要把 Mika 的无障碍服务写回系统列表([accessibility])。
  * 助手读不到 Mika 的设置,只认 Mika 最后一次经 Binder 交来的这一份(见 [RestoreWishSender])。
  */
-data class RestoreWish(val revive: Boolean, val accessibility: Boolean) {
+data class RestoreWish(val revive: Boolean, val accessibility: Boolean, val link: Boolean = false) {
     /** 经 AIDL 传的整数。 */
-    val flags: Int get() = (if (revive) REVIVE else 0) or (if (accessibility) ACCESSIBILITY else 0)
+    val flags: Int get() = (if (revive) REVIVE else 0) or (if (accessibility) ACCESSIBILITY else 0) or (if (link) LINK else 0)
 
     companion object {
         const val REVIVE = 1
         const val ACCESSIBILITY = 2
+        /** Build 85: link ligado e pareado — sozinho já justifica ressuscitar o app. */
+        const val LINK = 4
 
         /** 助手刚起来、Mika 还没交来心愿时:什么都不做。 */
         val NONE = RestoreWish(revive = false, accessibility = false)
 
-        fun fromFlags(flags: Int) = RestoreWish(flags and REVIVE != 0, flags and ACCESSIBILITY != 0)
+        fun fromFlags(flags: Int) = RestoreWish(flags and REVIVE != 0, flags and ACCESSIBILITY != 0, flags and LINK != 0)
 
         /**
          * 异常死亡时恢复用户还在用的能力:胶囊一直显示、任务在跑、或无障碍服务已打开。
@@ -30,10 +32,11 @@ data class RestoreWish(val revive: Boolean, val accessibility: Boolean) {
             accessibilityWanted: Boolean,
             accessibilityOn: Boolean,
             userExited: Boolean = false,
+            linkWanted: Boolean = false,
         ): RestoreWish {
             if (userExited) return NONE
-            val revive = capsuleAlways || taskRunning || accessibilityOn
-            return RestoreWish(revive, revive && accessibilityWanted && accessibilityOn)
+            val revive = capsuleAlways || taskRunning || accessibilityOn || linkWanted
+            return RestoreWish(revive, revive && accessibilityWanted && accessibilityOn, linkWanted)
         }
     }
 }
@@ -108,6 +111,36 @@ class HelperRestorePolicy(
         return Decision.Restore
     }
 
+    /** Build 86: estado persistível (tentativas/janela) — helper reiniciado não zera o BackedOff. */
+    data class Snapshot(val attempts: List<Long>, val lastRestoredAt: Long, val gaveUpAt: Long)
+
+    @Synchronized fun snapshot(): Snapshot = Snapshot(attempts.toList(), lastRestoredAt, gaveUpAt)
+
+    @Synchronized fun restore(s: Snapshot) {
+        attempts.clear(); attempts.addAll(s.attempts); lastRestoredAt = s.lastRestoredAt; gaveUpAt = s.gaveUpAt
+    }
+
+    /** Rodada7-2: load tardio FUNDE attempts (memória+arquivo, multiset por timestamp:
+     * duplicata legítima conta o maior nº de ocorrências) — adotar nunca apaga tentativa
+     * já contada, cap 3/10min vale somando as duas fontes. */
+    @Synchronized fun adoptMerged(s: Snapshot) {
+        val mem = attempts.groupingBy { it }.eachCount()
+        val file = s.attempts.groupingBy { it }.eachCount()
+        attempts.clear()
+        (mem.keys + file.keys).sorted().forEach { ts ->
+            repeat(maxOf(mem[ts] ?: 0, file[ts] ?: 0)) { attempts.addLast(ts) }
+        }
+        lastRestoredAt = maxOf(lastRestoredAt, s.lastRestoredAt)
+        gaveUpAt = maxOf(gaveUpAt, s.gaveUpAt)
+    }
+
+    /** Build 86: quando rechecar após BackedOff (fim da janela da tentativa mais velha); null = sem espera. */
+    @Synchronized fun nextRecheckMs(now: Long): Long? {
+        prune(now)
+        if (attempts.size < maxAttempts) return null
+        return (attempts.first() + windowMs - now).coerceAtLeast(1_000L)
+    }
+
     @Synchronized
     fun report(now: Long): HelperRestoreReport {
         prune(now)
@@ -119,12 +152,80 @@ class HelperRestorePolicy(
         while (attempts.isNotEmpty() && (now - attempts.first() >= windowMs || now < attempts.first())) attempts.removeFirst()
     }
 
+    enum class WishApplyOrder { LOAD_THEN_APPLY, APPLY }
+
     companion object {
+        /** Wish persistido expira: velho demais não ressuscita app que ninguém pediu. */
+        const val WISH_TTL_MS = 7 * 24 * 3600_000L
+        /** Puro: wish vale só dentro do TTL e da MESMA instalação (uid+firstInstall baseline). */
+        fun persistedWishValid(savedAtMs: Long, nowMs: Long, savedUid: Int, savedFirstInstallMs: Long,
+                               currentUid: Int, currentFirstInstallMs: Long): Boolean {
+            if (savedAtMs <= 0) return false
+            // Relógio p/ trás não apaga wish p/ sempre: baseline confere, TTL só conta p/ frente.
+            if (nowMs >= savedAtMs && nowMs - savedAtMs > WISH_TTL_MS) return false
+            // Baseline 0/ilegível (formato novo) é inválido, não "qualquer instalação".
+            if (savedUid == 0 || savedFirstInstallMs == 0L || currentFirstInstallMs == 0L) return false
+            if (savedUid != currentUid) return false
+            if (savedFirstInstallMs != currentFirstInstallMs) return false
+            return true
+        }
+        /** Rodada 4: migração só do formato antigo EXATO (4 linhas parseáveis).
+         * Truncado/corrompido (flags fora de 0..7, attempts não-numéricas/negativas,
+         * timestamps inválidos, linhas a mais/menos) não migra — wish não ressuscita no chute. */
+        fun legacyWishParseable(lines: List<String>): Boolean {
+            if (lines.size != 4) return false
+            val flags = lines[0].toIntOrNull() ?: return false
+            if (flags !in 0..7) return false
+            if (lines[1].isNotEmpty() && lines[1].split(",").any { (it.toLongOrNull() ?: -1L) < 0L }) return false
+            if ((lines[2].toLongOrNull() ?: -1L) < 0L) return false
+            if ((lines[3].toLongOrNull() ?: -1L) < 0L) return false
+            return true
+        }
+        /** Formato novo exato: 7 linhas, todas parseáveis. */
+        fun currentWishParseable(lines: List<String>): Boolean =
+            lines.size == 7 && legacyWishParseable(lines.take(4)) &&
+                (lines[4].toLongOrNull() ?: 0L) > 0L &&
+                (lines[5].toIntOrNull() ?: 0) > 0 &&
+                (lines[6].toLongOrNull() ?: 0L) > 0L
+        /** savedAt: reafirmação explícita do app renova; persist de attempts não (TTL não desliza). */
+        fun nextSavedAtMs(current: Long, nowMs: Long, explicitReaffirm: Boolean): Long =
+            if (explicitReaffirm || current <= 0L) nowMs else current
+        /** Baseline ilegível adiada bloqueia persist (não clobber do arquivo não lido). */
+        fun persistAllowed(loadDeferred: Boolean): Boolean = !loadDeferred
+        /** Rodada5-4: reafirmação com load adiado carrega ANTES de atribuir o wish novo
+         * (adopt preserva attempts; next aplicado depois não é sobrescrito pelo velho). */
+        fun wishApplyOrder(loadDeferred: Boolean): WishApplyOrder =
+            if (loadDeferred) WishApplyOrder.LOAD_THEN_APPLY else WishApplyOrder.APPLY
+        /** Rodada6-3: wish explícito pendente (incl. NONE) vence o do arquivo no load tardio;
+         * attempts do arquivo são adotados à parte. Sem pendente, vale o carregado. */
+        fun resolveWishAfterLoad(pendingExplicit: RestoreWish?, loaded: RestoreWish): RestoreWish =
+            pendingExplicit ?: loaded
+        /** Poll de morte/idle e maybeRestore retentam o load adiado; sem wish conhecido
+         * (deferred e sem explícito) não decide ressurreição no chute. */
+        fun retryDeferredLoad(loadDeferred: Boolean): Boolean = loadDeferred
+        /** Rodada7-2: pending explícito NÃO fura o cap — com load adiado os attempts do
+         * arquivo ainda não foram adotados; decidir agora contaria só a memória (0) e
+         * ressuscitaria além de 3/10min. Só decide com attempts adotados (load resolvido). */
+        fun mayDecideRestore(loadDeferred: Boolean, pendingExplicit: RestoreWish?): Boolean =
+            !loadDeferred
+        /** Exceção de load marca deferred; arquivo ausente limpa. */
+        fun deferredAfterLoad(fileExists: Boolean, loadThrew: Boolean, baselineUnreadable: Boolean): Boolean =
+            fileExists && (loadThrew || baselineUnreadable)
         /** Mika 死后先等这么久:系统或用户可能马上把它重新打开,那就不用助手动手。 */
         const val GRACE_MS = 8_000L
         const val MAX_ATTEMPTS = 3
         const val WINDOW_MS = 10 * 60_000L
     }
+}
+
+/** Build 88 opção C: revival invisível primeiro (broadcast protegido + INCLUDE_STOPPED),
+ * provider depois; flash de activity SÓ após ciclos invisíveis falharem. */
+object HelperRevivalPlan {
+    enum class Route { INVISIBLE_BROADCAST, FLASH_LAST_RESORT }
+    const val FLASH_AFTER_FAILED_CYCLES = 2
+    fun route(failedInvisibleCycles: Int): Route =
+        if (failedInvisibleCycles >= FLASH_AFTER_FAILED_CYCLES) Route.FLASH_LAST_RESORT else Route.INVISIBLE_BROADCAST
+    const val ACTION = "com.wangzan101.mika.gadget.REVIVE_LINK"
 }
 
 /** 助手把 Mika 拉起来之前,写回无障碍服务的命令(安卓原版 settings 的写法)。 */

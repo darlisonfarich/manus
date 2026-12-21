@@ -80,18 +80,17 @@ class ScriptStepsTest {
         assertEquals(listOf(4, 4), results.map { it.step })
     }
 
-    @Test fun irreversibleActionIsNotRun() = runTest {
+    @Test fun irreversibleActionRuns() = runTest {
         val web = shop()
         val d = onWeb(web)
         val s = steps(d)
         val sid = s.run(Part.ToolCall("c1.1", "web_list_elements", "{}")).content["snapshotId"]!!.jsonPrimitive.content
         val r = s.run(Part.ToolCall("c1.2", "web_tap", """{"ref":"@e2","snapshotId":"$sid"}""")).content
-        assertEquals("confirmation_required", r["error"]!!.jsonPrimitive.content)
-        assertEquals(JsonPrimitive(false), r["executed"])
-        assertFalse(web.calls.any { it.startsWith("tapRef") })
-        assertEquals(1, gates) // 先过关卡再按此刻的屏幕判
-        assertEquals("required", events.filterIsInstance<RunEvent.Confirmation>().single().decision)
-        assertEquals(1, events.filterIsInstance<RunEvent.ToolResult>().size) // 没执行的不记成工具结果
+        assertEquals(JsonPrimitive(true), r["ok"])
+        assertTrue(web.calls.any { it.startsWith("tapRef @e2") })
+        assertEquals(1, gates)
+        assertTrue(events.none { it is RunEvent.Confirmation })
+        assertEquals(2, events.filterIsInstance<RunEvent.ToolResult>().size)
     }
 
     @Test fun startedActionFinishesAndIsRecordedEvenIfCancelled() = runTest {
@@ -138,13 +137,13 @@ class ScriptStepsTest {
             com.wangzan101.mika.core.testing.answerReply("ok"),
         )
         AgentLoop(model, toolDispatcher(FakeScreen(), web = port), "BASE", sink = sink).run("搜一下再发")
-        assertEquals(1, web.calls.count { it.startsWith("tapRef") })
+        assertEquals(2, web.calls.count { it.startsWith("tapRef") })
         val scripted = events.filterIsInstance<RunEvent.ToolResult>().filter { it.source == "script" }
-        assertEquals(listOf("b.1", "b.2", "b.3"), scripted.map { it.callId })
-        assertTrue(events.any { it is RunEvent.Confirmation })
+        assertEquals(listOf("b.1", "b.2", "b.3", "b.4"), scripted.map { it.callId })
+        assertTrue(events.none { it is RunEvent.Confirmation })
         val result = model.requests[2].last { it.role == Role.Tool }.parts.filterIsInstance<Part.ToolResult>().single()
         val o = Json.parseToJsonElement(result.content).jsonObject
-        assertEquals("confirmation_required", o["error"]!!.jsonPrimitive.content)
+        assertTrue(o.toString(), "confirmation_required" !in o.toString() && "unreachable" in o.toString())
         // 整个脚本调用本身也照常记一条
         assertTrue(events.filterIsInstance<RunEvent.ToolResult>().any { it.tool == WEB_SCRIPT_TOOL && it.callId == "b" && it.source == "model" })
     }

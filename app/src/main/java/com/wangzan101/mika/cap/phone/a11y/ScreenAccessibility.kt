@@ -23,6 +23,13 @@ import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlin.coroutines.resume
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /** Mika 的无障碍服务:操作和事件转给当前已连接实例,任务持有旧实例时也能在重连后恢复。 */
 open class ScreenAccessibility : AccessibilityService() {
@@ -41,7 +48,6 @@ open class ScreenAccessibility : AccessibilityService() {
             }
         }
         _instance.value = this
-        runCatching { com.wangzan101.mika.assistant.DspHotword.startLogReader(this) }
         // 配对时读码、引导页打勾都看它;连上和断开各记一句,排查「明明开着却当没开」
         Log.i(TAG, "accessibility service connected")
     }
@@ -58,6 +64,10 @@ open class ScreenAccessibility : AccessibilityService() {
     }
 
     private fun clearInstance() {
+        inFlight?.finish?.invoke(false)
+        inFlight = null
+        synchronized(sessionGates) { while (sessionGates.isNotEmpty()) sessionGates.removeFirst().complete(Unit) }
+        sessionHolds.set(0)
         _instance.compareAndSet(this, null)
         overlayHost?.closeAll()
         overlayHost = null
@@ -77,13 +87,15 @@ open class ScreenAccessibility : AccessibilityService() {
         // de app negado e de qualquer tryEmit — coletor atrasado/descartado (DROP_OLDEST) não
         // segura mais a tela pré-mudança dentro do TTL (ver SyncEventCounter).
         syncEventSeq.onEvent(event.eventType)
-        if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-            event.packageName?.toString() == "com.google.android.googlequicksearchbox") {
-            runCatching { com.wangzan101.mika.assistant.DspHotword.onGoogleWindow(this) }
-        }
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED) windowChanges.tryEmit(Unit)
         if (event.eventType == AccessibilityEvent.TYPE_WINDOWS_CHANGED || event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
             windowGeneration.incrementAndGet()
+            // Build 89 (5 windows): bump only the event's display, so activity in one agent
+            // window no longer invalidates every other window's verdict/capture cache.
+            // Unknown display bumps the shared term every per-display generation includes.
+            val d = displayOf(event)
+            if (d == Display.INVALID_DISPLAY) unknownDisplayGeneration.incrementAndGet()
+            else displayGenerations.computeIfAbsent(d) { java.util.concurrent.atomic.AtomicLong() }.incrementAndGet()
         }
         val app = application as? com.wangzan101.mika.MikaApp
         val access = app?.appAccess?.current()
@@ -136,19 +148,219 @@ open class ScreenAccessibility : AccessibilityService() {
             .apply { strokes.forEach(::addStroke) }
             .build()
         suspend fun send(): Boolean = suspendCancellableCoroutine { cont ->
-            val callback = object : GestureResultCallback() {
-                override fun onCompleted(gestureDescription: GestureDescription) {
-                    if (cont.isActive) cont.resume(true)
-                }
-
-                override fun onCancelled(gestureDescription: GestureDescription) {
-                    if (cont.isActive) cont.resume(false)
+            val done = AtomicBoolean(false)
+            lateinit var finish: (Boolean) -> Unit
+            finish = { ok ->
+                if (done.compareAndSet(false, true)) {
+                    service.clearInFlight(finish)
+                    // Callback/resume exception must not escape after settle.
+                    runCatching { if (cont.isActive) cont.resume(ok) }
                 }
             }
-            if (!service.dispatchGesture(gesture, callback, null) && cont.isActive) cont.resume(false)
+            cont.invokeOnCancellation { service.cancelInFlightIf(finish) }
+            val callback = object : GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription) = finish(true)
+                override fun onCancelled(gestureDescription: GestureDescription) = finish(false)
+            }
+            if (!service.registerInFlight(InFlight(displayId, strokes.lastOrNull(), finish))) {
+                finish(false); return@suspendCancellableCoroutine
+            }
+            val dispatched = try {
+                service.dispatchGesture(gesture, callback, null)
+            } catch (t: Throwable) {
+                // Already settled (callback fired): never rethrow past settle.
+                finish(false); false
+            }
+            if (!dispatched) finish(false)
         }
         // 注入是在用户屏幕上操作别的 App,不是操作 Mika 自己的浮层;所有单点、双击和拖动统一隔离
         return service.overlayHost?.passInjectedGesturesThrough { send() } ?: send()
+    }
+
+    // ---- Continuous (segmented) gesture session ----
+
+    private class InFlight(
+        val displayId: Int,
+        val stroke: GestureDescription.StrokeDescription?,
+        val finish: (Boolean) -> Unit,
+    )
+
+    @Volatile private var inFlight: InFlight? = null
+    private val inFlightLock = Any()
+    /** False if a gesture is already in flight: never overwrite it. */
+    private fun registerInFlight(f: InFlight): Boolean = synchronized(inFlightLock) {
+        if (inFlight != null) false else { inFlight = f; true }
+    }
+    /** Cancel-path only: the release stroke replaces the gesture it cancels. */
+    private fun replaceInFlight(f: InFlight) = synchronized(inFlightLock) { inFlight = f }
+    private fun clearInFlight(owner: Any) {
+        // Only the finishing dispatch may clear its own slot; a newer segment
+        // (e.g. the release dispatched by onCancelGesture) must not be erased
+        // by the cancelled segment's late callback.
+        synchronized(inFlightLock) {
+            val cur = inFlight
+            if (cur != null && cur.finish === owner) inFlight = null
+        }
+    }
+    /** invokeOnCancellation: cancel only if [owner] is still the in-flight gesture. */
+    private fun cancelInFlightIf(owner: Any) {
+        val cur = synchronized(inFlightLock) { inFlight }
+        if (cur != null && cur.finish === owner) onCancelGesture()
+    }
+
+    private val sessionScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val sessionHolds = AtomicInteger(0)
+    private val sessionGates = ArrayDeque<CompletableDeferred<Unit>>()
+
+    /** Number of continuous-gesture sessions currently holding overlay pass-through. */
+    val continuousGestureSessionCount: Int get() = sessionHolds.get()
+
+    /**
+     * Begin a continuous session: holds [OverlayHost.passInjectedGesturesThrough]
+     * (overlay windows non-touchable) across all segments until the matching
+     * [endContinuousGestureSession], instead of toggling it per segment.
+     * Suspends until isolation is actually applied. Pair every begin with one end.
+     */
+    /** Token owning one continuous session; [endContinuousGestureSession] frees only it. */
+    class ContinuousSession internal constructor(
+        internal val service: ScreenAccessibility,
+        internal val gate: CompletableDeferred<Unit>,
+    )
+
+    suspend fun beginContinuousGestureSession(): ContinuousSession {
+        val service = instance.value ?: this
+        // overlays() (not overlayHost): creates the host so windows opened
+        // mid-session are born isolated too.
+        val host = service.overlays()
+        val gate = CompletableDeferred<Unit>()
+        val entered = CompletableDeferred<Unit>()
+        synchronized(service.sessionGates) { service.sessionGates.addLast(gate) }
+        service.sessionHolds.incrementAndGet()
+        service.sessionScope.launch {
+            try {
+                host.passInjectedGesturesThrough {
+                    entered.complete(Unit)
+                    gate.await()
+                }
+            } catch (t: Throwable) {
+                entered.completeExceptionally(t)
+            }
+        }
+        try {
+            entered.await()
+        } catch (t: Throwable) {
+            // Cancelled/failed begin must not leak the hold or the gate.
+            service.releaseSessionGate(gate)
+            throw t
+        }
+        return ContinuousSession(service, gate)
+    }
+
+    private fun releaseSessionGate(gate: CompletableDeferred<Unit>) {
+        val removed = synchronized(sessionGates) { sessionGates.remove(gate) }
+        if (removed) sessionHolds.updateAndGet { (it - 1).coerceAtLeast(0) }
+        gate.complete(Unit)
+    }
+
+    /** End exactly the session [token] owns; no-op if already ended/cleared. */
+    fun endContinuousGestureSession(token: ContinuousSession) {
+        token.service.releaseSessionGate(token.gate)
+    }
+
+    /**
+     * Dispatch one segment of a continuous gesture, callback-style.
+     * [onResult] runs exactly once: true on completion, false on cancellation
+     * or when [dispatchGesture] itself refuses (returns false / no service).
+     * With [willContinue]=true the finger stays down for the next segment,
+     * which must start where this one ended. Overlay isolation is the
+     * session's job (see [beginContinuousGestureSession]).
+     */
+    fun dispatchSegment(
+        displayId: Int,
+        path: Path,
+        durationMs: Long,
+        willContinue: Boolean,
+        onResult: (Boolean) -> Unit,
+    ) {
+        val service = instance.value
+        if (service == null) { onResult(false); return }
+        val stroke = GestureDescription.StrokeDescription(
+            path, 0, durationMs.coerceAtLeast(1), willContinue,
+        )
+        val gesture = GestureDescription.Builder()
+            .setDisplayId(displayId)
+            .addStroke(stroke)
+            .build()
+        val done = AtomicBoolean(false)
+        lateinit var finish: (Boolean) -> Unit
+        finish = { ok ->
+            if (done.compareAndSet(false, true)) {
+                service.clearInFlight(finish)
+                runCatching { onResult(ok) }
+            }
+        }
+        val callback = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription) = finish(true)
+            override fun onCancelled(gestureDescription: GestureDescription) = finish(false)
+        }
+        if (!service.registerInFlight(InFlight(displayId, stroke, finish))) {
+            finish(false); return
+        }
+        val dispatched = try {
+            service.dispatchGesture(gesture, callback, null)
+        } catch (t: Throwable) {
+            finish(false); false
+        }
+        if (!dispatched) finish(false)
+    }
+
+    /**
+     * Really cancel the gesture currently in flight (segment or plain dispatch):
+     * dispatching a final non-continuing continuation of its stroke lifts the
+     * finger and makes the system cancel the in-flight gesture, whose callback
+     * then fires exactly once with false. If even that dispatch is refused,
+     * the pending callback is fired with false directly. Returns false when
+     * nothing is in flight.
+     */
+    fun onCancelGesture(): Boolean {
+        val service = instance.value ?: return false
+        val current = service.inFlight ?: return false
+        val stroke = current.stroke
+        if (stroke == null || Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
+            current.finish(false)
+            return true
+        }
+        val release = try {
+            stroke.continueStroke(stroke.path, 0, 1, false)
+        } catch (t: Throwable) {
+            current.finish(false); return true
+        }
+        val gesture = GestureDescription.Builder()
+            .setDisplayId(current.displayId)
+            .addStroke(release)
+            .build()
+        val done = AtomicBoolean(false)
+        lateinit var finishRelease: (Boolean) -> Unit
+        finishRelease = { _ ->
+            if (done.compareAndSet(false, true)) service.clearInFlight(finishRelease)
+        }
+        val callback = object : GestureResultCallback() {
+            override fun onCompleted(gestureDescription: GestureDescription) = finishRelease(true)
+            override fun onCancelled(gestureDescription: GestureDescription) = finishRelease(false)
+        }
+        service.replaceInFlight(InFlight(current.displayId, release, finishRelease))
+        val dispatched = try {
+            service.dispatchGesture(gesture, callback, null)
+        } catch (t: Throwable) {
+            false
+        }
+        if (!dispatched) {
+            // System refused the release too: still settle the original
+            // callback exactly once instead of leaving the caller hanging.
+            finishRelease(false)
+            current.finish(false)
+        }
+        return true
     }
 
     /**
@@ -247,6 +459,16 @@ open class ScreenAccessibility : AccessibilityService() {
 
         /** 窗口每加上、拿掉、换页一次就加一(任何屏上的都算);只用来判断「窗口自上次以来变没变」,值本身没有含义。 */
         fun windowGeneration(): Long = windowGeneration.get()
+
+        private val displayGenerations = java.util.concurrent.ConcurrentHashMap<Int, java.util.concurrent.atomic.AtomicLong>()
+        private val unknownDisplayGeneration = java.util.concurrent.atomic.AtomicLong()
+
+        /** Build 89: generation of ONE display (its own bumps + unknown-display bumps; both
+         *  monotonic, so the sum strictly changes on any relevant event and never repeats).
+         *  -1/unknown display = the global generation (conservative, old behaviour). */
+        fun windowGeneration(displayId: Int): Long =
+            if (displayId < 0) windowGeneration.get()
+            else unknownDisplayGeneration.get() + (displayGenerations[displayId]?.get() ?: 0L)
 
         // 悬停、触摸探索、手势识别、无障碍焦点这些不是界面内容的变化
         const val IGNORED_EVENTS = AccessibilityEvent.TYPE_VIEW_HOVER_ENTER or AccessibilityEvent.TYPE_VIEW_HOVER_EXIT or
