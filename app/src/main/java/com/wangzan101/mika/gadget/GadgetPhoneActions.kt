@@ -598,7 +598,7 @@ internal object GadgetPhoneActions {
     private const val TRACE_MAX = 360
     private val TRACE_FIELD = Regex(
         "(stage|code|route|result|exit|errored|form|why|ok|display|user|displayTrusted|directMethod|preRoute|inUse|match|owner|component|pkg|uid|pid)=" +
-            "[A-Za-z0-9_./@:+\[\]-]{1,80}")
+            "[A-Za-z0-9_./@:+\\[\\]-]{1,80}")
 
     private val PHONE_STATES = setOf(PhoneState.DEVICE_LOCKED, PhoneState.SCREEN_OFF, PhoneState.ACCESSIBILITY_OFF)
 
