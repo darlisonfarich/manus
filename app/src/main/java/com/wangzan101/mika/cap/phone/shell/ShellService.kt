@@ -746,7 +746,6 @@ class ShellService(
             Log.e(TAG, "cannot inspect tasks; warm start instead of cold", t)
             ColdStart.WARM
         }
-        }
         when (decision) {
             ColdStart.WARM -> start(displayId, packageName, userId, resolvedIntent, resolvedRoute).let { if (it == START_OK) START_OK_COLD_IGNORED else it }
             ColdStart.RESTART -> {
