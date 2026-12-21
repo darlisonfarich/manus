@@ -363,15 +363,11 @@ class ShellService(
             intent.addFlags(AGENT_TASK_FLAGS)
             val component = intent.component
             if (userId != myUser && component != null) return startCopy(displayId, packageName, userId, intent, component, options, note)
+            // Build 93 addendum: ACTION_SETTINGS only when LAUNCHER resolution is absent (above).
+            // A generic launch failure must NOT retry via ACTION_SETTINGS: risk of double opening.
             if (startDirect(displayId, packageName, userId, intent, options, note)) {
                 note.append("; route=launcher"); START_OK
-            } else {
-                val settings = settingsIntent(packageName, userId, note)
-                if (settings != null) {
-                    note.append("; route=action_settings(launcher_failed)")
-                    if (startDirect(displayId, packageName, userId, settings, options, note)) START_OK else startFailure(displayId)
-                } else startFailure(displayId)
-            }
+            } else startFailure(displayId)
         } catch (t: Throwable) {
             // Build 68 (diagnosis of 06/12): an exception here used to cross the binder as a bare type, or none at all.
             note.append("; threw ${brief(t)}")
