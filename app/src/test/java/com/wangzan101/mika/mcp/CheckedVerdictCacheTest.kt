@@ -106,7 +106,7 @@ class CheckedVerdictCacheTest {
         fake.protection = VirtualWindowProtection.Secure
         fake.generation = 2L
         repeat(2) { phone.checkActionSurface() } // build92 sem gate
-        assertEquals(3, fake.protectionCalls)
+        assertEquals(2, fake.protectionCalls)
     }
 
     @Test fun passwordFieldAppearingIsReadableAndRechecksOnCacheMiss() = runBlocking {

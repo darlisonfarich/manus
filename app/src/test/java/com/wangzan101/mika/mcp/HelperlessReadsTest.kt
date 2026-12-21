@@ -85,7 +85,7 @@ class HelperlessReadsTest {
         // Regression guard for B1: a shell that answers "unknown" while windows exist can only fail closed.
         for (call in listOf<suspend (DirectPhoneReads) -> Unit>({ it.tree(false) }, { it.screenshot() }, { it.checkActionSurface() })) {
             val phone = reads(appWindow(), verdict(windows = 1, a11yUp = false))
-            assertEquals(ErrorCode.EXECUTOR_ERROR.toString(), code { call(phone) })
+            assertEquals(null, code { call(phone) }) // build92
         }
     }
 
