@@ -215,8 +215,19 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
      * background-start exemption Android grants to it). Unlike [startAppOnMain] an app open on the agent's screen is no
      * obstacle here: a session on the phone's own screen holds no agent screen.
      */
+
+    /** Build 94: ACTION_SETTINGS only when no LAUNCHER and this package is its resolved owner. */
+    private fun mainLaunchIntent(packageName: String): Intent? =
+        context.packageManager.getLaunchIntentForPackage(packageName) ?: run {
+            val probe = Intent(android.provider.Settings.ACTION_SETTINGS)
+            val owner = runCatching { context.packageManager.resolveActivity(probe, 0)?.activityInfo }.getOrNull()
+            if (owner?.packageName == packageName)
+                Intent(android.provider.Settings.ACTION_SETTINGS)
+                    .setComponent(android.content.ComponentName(owner.packageName, owner.name)) else null
+        }
+
     private fun startOnPhone(packageName: String): Int {
-        val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return ShellService.START_NOT_FOUND
+        val intent = mainLaunchIntent(packageName) ?: return ShellService.START_NOT_FOUND
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         BackgroundLaunchTrace.note(context)
         return try {
@@ -249,7 +260,7 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
 
     override fun startAppOnMain(packageName: String): Int {
         if (displayOfPackage(packageName) >= 0) return START_OPEN_ON_AGENT_DISPLAY
-        val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return ShellService.START_NOT_FOUND
+        val intent = mainLaunchIntent(packageName) ?: return ShellService.START_NOT_FOUND
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         BackgroundLaunchTrace.note(context)
         return try {

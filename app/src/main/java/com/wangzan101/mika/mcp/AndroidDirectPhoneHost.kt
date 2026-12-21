@@ -1858,7 +1858,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // when all are taken (see [AgentWindows]).
             (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }?.let { pkg ->
                 // A package nothing can open (a wrong name) is refused before any window moves or is made.
-                if ("user" !in args && runCatching { context.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull() == null)
+                // Build 94: no LAUNCHER is still openable when pkg owns ACTION_SETTINGS (Settings/HyperOS);
+                // every other no-launcher package stays app_not_found here (no general preflight loosening).
+                if ("user" !in args && runCatching { context.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull() == null &&
+                    runCatching { context.packageManager.resolveActivity(
+                        android.content.Intent(android.provider.Settings.ACTION_SETTINGS), 0)?.activityInfo?.packageName }.getOrNull() != pkg)
                     return GerIntentAttempt.Done(fail("app_not_found"))
                 (s.display as? AgentWindows<*>)?.prepareOpen(pkg, (args["user"] as? JsonPrimitive)?.intOrNull ?: (android.os.Process.myUid() / 100_000))
             }

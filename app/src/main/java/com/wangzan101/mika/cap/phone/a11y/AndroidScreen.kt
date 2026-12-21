@@ -1581,9 +1581,15 @@ class AndroidScreen(
         // Build 68 (diagnosis of 06/12): a copy asked of the app's own route (the screen is not the helper's) gets the same
         // one retry, on the helper's trusted screen, when a helper is up; never "copy not found".
         if ((code == ShellService.START_DISPLAY_REFUSED || (user != null && code == ShellService.START_COPY_NEEDS_HELPER)) && launchRefused()) {
-            display.check()
-            id = display.get().displayId
-            code = launch()
+            // Build 94: a refused code can still arrive late on the agent window; relaunching then
+            // would double-open. Only relaunch when the app is provably not already there.
+            val alreadyThere = runCatching { shell.displayOfPackage(packageName) }.getOrDefault(-1) == id ||
+                foregroundTaskPackage() == packageName
+            if (alreadyThere) code = ShellService.START_OK else {
+                display.check()
+                id = display.get().displayId
+                code = launch()
+            }
         }
         if (code != ShellService.START_OK && code != ShellService.START_OK_COLD_IGNORED) notOpened(packageName, user)
         when (code) {

@@ -293,7 +293,7 @@ class ShellService(
      * [userId] 是 Mika 自己的用户时按原来的方式启动(USER_CURRENT、包管理器给的入口);别的用户先在那份用户里查启动入口,
      * 再以那份用户启动,接口不可用时退回 `am start --user`。
      */
-    private fun start(displayId: Int, packageName: String, userId: Int): Int = synchronized(launchLock) {
+    private fun start(displayId: Int, packageName: String, userId: Int, preResolved: Intent? = null, preRoute: LaunchRoute? = null): Int = synchronized(launchLock) {
         startNote = null
         if (!ownDisplay(displayId)) return START_ERROR
         // Build 90: never claim/move/close (or launch over) the home/launcher task.
@@ -302,6 +302,15 @@ class ShellService(
             Log.w(TAG, "refused to open home/launcher $packageName on display $displayId")
             return START_IN_USE_ON_MAIN
         }
+        // Build 94: resolve the single launch intent ONCE, before claim/move/close (TOCTOU: the
+        // route checked is the route launched). NOT_FOUND is still only enforced at launch time,
+        // so a kept/moved task can resume without a launcher entry.
+        val resolveNote = StringBuilder()
+        val resolvedIntent = preResolved ?: launchIntent(packageName, userId, resolveNote)
+            ?: settingsIntent(packageName, userId, resolveNote)
+        val resolvedRoute = preRoute ?: LaunchRoute.decide(
+            hasLauncher = resolvedIntent != null && resolvedIntent.action != android.provider.Settings.ACTION_SETTINGS,
+            isSettingsOwner = resolvedIntent?.action == android.provider.Settings.ACTION_SETTINGS)
         // Build 89: in use on the main screen never refuses. The claim says which of its tasks there are moved to
         // this window (visible / just used / playing, state intact) and which background ones are closed.
         // Unreadable main-screen state no longer fails closed either: try the opening anyway.
@@ -353,12 +362,11 @@ class ShellService(
                 }
             }
             val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
-            val intent = launchIntent(packageName, userId, note)
-            if (intent == null) {
-                // Build 93: Settings may have no LAUNCHER entry on HyperOS; specific ACTION_SETTINGS route only.
-                val settings = settingsIntent(packageName, userId, note) ?: return START_NOT_FOUND
+            note.append(resolveNote)
+            val intent = resolvedIntent ?: return START_NOT_FOUND
+            if (resolvedRoute == LaunchRoute.ACTION_SETTINGS) {
                 note.append("; route=action_settings(no_launcher)")
-                return if (startDirect(displayId, packageName, userId, settings, options, note)) START_OK else startFailure(displayId)
+                return if (startDirect(displayId, packageName, userId, intent, options, note)) START_OK else startFailure(displayId)
             }
             intent.addFlags(AGENT_TASK_FLAGS)
             val component = intent.component
@@ -568,8 +576,19 @@ class ShellService(
     private fun startDirect(
         displayId: Int, packageName: String, userId: Int, intent: Intent, options: Bundle, note: StringBuilder? = null,
     ): Boolean {
+        val start = runCatching {
+            taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
+        }.getOrNull()
+        if (start == null) {
+            // Build 94: `am start` fallback ONLY when nothing was invoked yet. After an invoke that
+            // threw, the activity may already be launching; a second start would double-open.
+            val component = intent.component?.flattenToShortString() ?: return false
+            val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
+            val (code, out) = sh("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component)
+            note?.append("; am start (no direct method) exit=$code ${out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(200)}")
+            return code == 0
+        }
         return try {
-            val start = taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
             // (caller, callingPackage, callingFeatureId, intent, resolvedType, resultTo, resultWho,
             //  requestCode, flags, profilerInfo, options, userId)
             val result = start.invoke(
@@ -580,13 +599,9 @@ class ShellService(
             note?.append("; direct start result=$result")
             startedOk(result)
         } catch (t: Throwable) {
-            Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
-            note?.append("; direct start threw ${brief(t)}")
-            val component = intent.component?.flattenToShortString() ?: return false
-            val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
-            val (code, out) = sh("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component)
-            note?.append("; am start exit=$code ${out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(200)}")
-            code == 0
+            Log.w(TAG, "startActivityAsUser threw after invoke; not retrying via am (double-open risk)", t)
+            note?.append("; direct start threw ${brief(t)}; no am retry")
+            false
         }
     }
 
@@ -698,11 +713,25 @@ class ShellService(
 
     /** [restartApp] 作用在 [userId] 那份用户里的那份:只看这一份的任务、只结束这份用户里的进程,装在别的用户里的另一份不动。 */
     private fun restart(displayId: Int, packageName: String, userId: Int): Int = synchronized(launchLock) {
+        startNote = null // Build 94: never report a stale note from a previous opening
         // 不是自己建的屏(含主屏)一律不动,更不能先结束进程
         if (!ownDisplay(displayId)) return START_ERROR
         if (isHomePackage(packageName)) { // Build 90: never force-stop/relaunch the launcher
             startNote = "$packageName user $userId display $displayId; refused: home/launcher is protected"
             return START_IN_USE_ON_MAIN
+        }
+        // Build 94: resolve ONCE before dropKept/claim/force-stop (TOCTOU) and hand that exact
+        // intent to start(). No LAUNCHER + ACTION_SETTINGS owner (Settings/HyperOS) proceeds;
+        // anything else no-launcher is NOT_FOUND before anything is dropped or stopped.
+        val resolveNote = StringBuilder()
+        val resolvedIntent = launchIntent(packageName, userId, resolveNote)
+            ?: settingsIntent(packageName, userId, resolveNote)
+        val resolvedRoute = LaunchRoute.decide(
+            hasLauncher = resolvedIntent != null && resolvedIntent.action != android.provider.Settings.ACTION_SETTINGS,
+            isSettingsOwner = resolvedIntent?.action == android.provider.Settings.ACTION_SETTINGS)
+        if (resolvedRoute == LaunchRoute.NOT_FOUND) {
+            startNote = "$packageName user $userId display $displayId; cold restart refused: no launcher activity and not the ACTION_SETTINGS owner"
+            return START_NOT_FOUND
         }
         val decision = try {
             // 别的任务正在 Mika 另一块屏上用它:绝不结束它的进程
@@ -717,23 +746,16 @@ class ShellService(
             Log.e(TAG, "cannot inspect tasks; warm start instead of cold", t)
             ColdStart.WARM
         }
-        // Build 94: cold restart must not die before start()'s route choice. No LAUNCHER is not
-        // NOT_FOUND when this package is the resolved ACTION_SETTINGS owner (Settings on HyperOS):
-        // proceed, and start() opens it exactly once via that route (never as a retry, never Display 0).
-        // Resolve here only as a gate; the intent itself is rebuilt by start() after any force-stop.
-        if (launchIntent(packageName, userId) == null) {
-            val probe = StringBuilder()
-            if (LaunchRoute.decide(hasLauncher = false, isSettingsOwner = settingsIntent(packageName, userId, probe) != null) == LaunchRoute.NOT_FOUND) {
-                startNote = "$packageName user $userId display $displayId; cold restart refused: no launcher activity and not the ACTION_SETTINGS owner"
-                return START_NOT_FOUND
-            }
         }
         when (decision) {
-            ColdStart.WARM -> start(displayId, packageName, userId).let { if (it == START_OK) START_OK_COLD_IGNORED else it }
+            ColdStart.WARM -> start(displayId, packageName, userId, resolvedIntent, resolvedRoute).let { if (it == START_OK) START_OK_COLD_IGNORED else it }
             ColdStart.RESTART -> {
                 val user = if (userId == myUser) "current" else "$userId"
-                if (exec("am", "force-stop", "--user", user, packageName) != 0) return START_ERROR
-                start(displayId, packageName, userId)
+                if (exec("am", "force-stop", "--user", user, packageName) != 0) {
+                    startNote = "$packageName user $userId display $displayId; cold restart force-stop failed"
+                    return START_ERROR
+                }
+                start(displayId, packageName, userId, resolvedIntent, resolvedRoute)
             }
         }
     }

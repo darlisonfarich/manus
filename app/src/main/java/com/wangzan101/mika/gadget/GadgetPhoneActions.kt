@@ -401,7 +401,11 @@ internal object GadgetPhoneActions {
         val error = (failedStep?.get("error") ?: raw["error"]) as? JsonPrimitive
         // A batch step carries its own host hint (including background_launch_blocked); preserve it
         // when the batch wrapper has no top-level cause.
+        // Build 94: ScreenContext buries the launch hint in message (no cause). Recover ONLY the
+        // fixed allowlisted token (display_refused/start_error), never free message text.
+        val message = ((failedStep?.get("message") ?: raw["message"]) as? JsonPrimitive)?.content.orEmpty()
         val cause = ((failedStep?.get("cause") ?: raw["cause"]) as? JsonPrimitive)?.content
+            ?: LAUNCH_HINT_TOKENS.firstOrNull { "$it:" in message }
         val reason = error?.content
         // Part of a batch already ran: whatever stopped the rest, Muse must reconcile instead of retrying.
         // Build 80: completed counts successes only. When the step results ride along they are the proof —
@@ -558,8 +562,13 @@ internal object GadgetPhoneActions {
     private val OPEN_NOT_REACHED = setOf("app_not_in_front", "launch_failed")
 
     /** `background_launch_blocked` when the host's own hint says Android blocked a start with no visible window; else the host code. */
-    internal fun openNotReachedDetail(reason: String, cause: String?): String =
-        if (cause?.contains(BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN) == true) BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN else reason
+    internal fun openNotReachedDetail(reason: String, cause: String?): String = when {
+        cause?.contains(BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN) == true -> BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN
+        cause in LAUNCH_HINT_TOKENS -> "$reason: $cause"
+        else -> reason
+    }
+
+    internal val LAUNCH_HINT_TOKENS = listOf("display_refused", "start_error")
 
     private val PHONE_STATES = setOf(PhoneState.DEVICE_LOCKED, PhoneState.SCREEN_OFF, PhoneState.ACCESSIBILITY_OFF)
 

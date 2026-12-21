@@ -369,6 +369,13 @@ class GadgetPhoneActionsTest {
         val refused = err("""{"ok":false,"error":"launch_failed","executed":false}""")
         assertEquals(ErrorCode.UNAVAILABLE, refused.code)
         assertEquals("launch_failed", refused.detail)
+        // Build 94: hint buried in message (ScreenContext, no cause) -> only the allowlisted token survives.
+        val buried = err("""{"ok":false,"error":"launch_failed","message":"Could not open. display_refused: com.android.settings user 0 secret text"}""")
+        assertEquals("launch_failed: display_refused", buried.detail)
+        val buried2 = err("""{"ok":false,"error":"launch_failed","message":"Could not open. start_error: whatever"}""")
+        assertEquals("launch_failed: start_error", buried2.detail)
+        val free = err("""{"ok":false,"error":"launch_failed","message":"Could not open. some private screen text"}""")
+        assertEquals("launch_failed", free.detail)
     }
 
     @Test fun theFirstOpeningOfAColdSessionNamesWhyTheSessionOrTheScreenWasNotThere() {
