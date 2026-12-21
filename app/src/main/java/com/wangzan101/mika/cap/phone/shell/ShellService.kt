@@ -352,17 +352,31 @@ class ShellService(
                     return START_MAIN_TASK_STUCK
                 }
             }
-            val intent = launchIntent(packageName, userId, note) ?: return START_NOT_FOUND
-            intent.addFlags(AGENT_TASK_FLAGS)
             val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
+            val intent = launchIntent(packageName, userId, note)
+            if (intent == null) {
+                // Build 93: Settings may have no LAUNCHER entry on HyperOS; specific ACTION_SETTINGS route only.
+                val settings = settingsIntent(packageName, userId, note) ?: return START_NOT_FOUND
+                note.append("; route=action_settings(no_launcher)")
+                return if (startDirect(displayId, packageName, userId, settings, options, note)) START_OK else startFailure(displayId)
+            }
+            intent.addFlags(AGENT_TASK_FLAGS)
             val component = intent.component
             if (userId != myUser && component != null) return startCopy(displayId, packageName, userId, intent, component, options, note)
-            if (startDirect(displayId, packageName, userId, intent, options, note)) START_OK else startFailure(displayId)
+            if (startDirect(displayId, packageName, userId, intent, options, note)) {
+                note.append("; route=launcher"); START_OK
+            } else {
+                val settings = settingsIntent(packageName, userId, note)
+                if (settings != null) {
+                    note.append("; route=action_settings(launcher_failed)")
+                    if (startDirect(displayId, packageName, userId, settings, options, note)) START_OK else startFailure(displayId)
+                } else startFailure(displayId)
+            }
         } catch (t: Throwable) {
             // Build 68 (diagnosis of 06/12): an exception here used to cross the binder as a bare type, or none at all.
             note.append("; threw ${brief(t)}")
             Log.e(TAG, "start of $packageName in user $userId failed", t)
-            return START_ERROR
+            return startFailure(displayId)
         } finally {
             startNote = note.toString()
         }
@@ -632,6 +646,18 @@ class ShellService(
      * (隐藏接口 queryIntentActivitiesAsUser,不行改问 `cmd package query-activities --user`)。查不到为 null。
      */
     @SuppressLint("PrivateApi")
+    /** Build 93: explicit Settings route, resolved at runtime; null for every other package/user. */
+    private fun settingsIntent(packageName: String, userId: Int, note: StringBuilder): Intent? {
+        if (userId != myUser) return null
+        val probe = Intent(android.provider.Settings.ACTION_SETTINGS)
+        val resolved = runCatching { context.packageManager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY) }.getOrNull() ?: return null
+        if (resolved.activityInfo.packageName != packageName) return null
+        note.append("; settings_component=${resolved.activityInfo.packageName}/${resolved.activityInfo.name}")
+        return Intent(android.provider.Settings.ACTION_SETTINGS)
+            .setComponent(ComponentName(resolved.activityInfo.packageName, resolved.activityInfo.name))
+            .addFlags(AGENT_TASK_FLAGS)
+    }
+
     private fun launchIntent(packageName: String, userId: Int, note: StringBuilder? = null): Intent? {
         if (userId == myUser) return context.packageManager.getLaunchIntentForPackage(packageName)
             .also { if (it == null) note?.append("; no launch activity for the package") }
@@ -822,6 +848,7 @@ class ShellService(
      * 只有一个 App 能打开时直接指定到那个页面,免得系统另选。
      */
     override fun startView(displayId: Int, action: String?, uri: String?, packageName: String?): Int = synchronized(launchLock) {
+        startNote = null
         if (!ownDisplay(displayId)) return START_ERROR
         ShellLinks.refuse(action, uri, packageName)?.let { return it }
         val intent = Intent(action ?: Intent.ACTION_VIEW).addFlags(AGENT_TASK_FLAGS)
@@ -852,6 +879,7 @@ class ShellService(
                     (if (action == null) listOf("-c", Intent.CATEGORY_BROWSABLE) else emptyList()))
             exec("am", "start", "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, *target.toTypedArray()) == 0
         }
+        startNote = "view action=$action pkg=$packageName display $displayId; ok=$ok"
         if (ok) START_OK else startFailure(displayId)
     }
 
@@ -860,6 +888,7 @@ class ShellService(
      * Build 89:用户在主屏用着它也不拒绝。只有一个收分享的页面时直接指定,有几个时由系统问用哪一个。
      */
     override fun startShare(displayId: Int, packageName: String, text: String): Int = synchronized(launchLock) {
+        startNote = null
         if (!ownDisplay(displayId)) return START_ERROR
         val intent = ShareIntent.of(packageName, text).addFlags(AGENT_TASK_FLAGS)
         val candidates = activitiesFor(intent, ShareIntent.TYPE) ?: return START_ERROR
@@ -880,6 +909,7 @@ class ShellService(
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
             exec(*ShareIntent.amArgs(displayId, packageName, text, intent.component?.flattenToShortString()).toTypedArray()) == 0
         }
+        startNote = "share pkg=$packageName display $displayId; ok=$ok"
         if (ok) START_OK else startFailure(displayId)
     }
 
@@ -889,6 +919,7 @@ class ShellService(
      * [asMika]:以 Mika 的身份启动(权限按 Mika 查),屏和后台启动按发出的这一方(shell)查,仍落在这块屏上。
      */
     override fun startSystemAction(displayId: Int, intent: Intent, asMika: android.app.PendingIntent?): Int = synchronized(launchLock) {
+        startNote = null
         if (!ownDisplay(displayId)) return START_ERROR
         // Mika 自己的兼容性自检页:以 shell 身份直接开到这块屏
         if (intent.component?.className == SystemIntents.OWN_PAGE_CLASS) return startOwnPage(displayId, intent)
@@ -913,6 +944,7 @@ class ShellService(
             Log.w(TAG, "startActivityAsUser(${intent.action}) refused as shell", t)
             false
         }
+        startNote = "system action=${intent.action} display $displayId; asShell=$asShell"
         if (asShell) return START_OK
         if (asMika == null) return START_ERROR
         // 安卓 14 起 PendingIntent 的发出方要明说允许它从后台启动页面

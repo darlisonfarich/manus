@@ -1596,7 +1596,9 @@ class AndroidScreen(
             ShellService.START_USED_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed")
             ShellService.START_MAIN_TASK_STUCK -> return@withContext ActionResult.Failed(MAIN_TASK_STUCK, HINT_MAIN_TASK_STUCK)
             ShellService.START_COPY_NOT_ARRIVED -> return@withContext ActionResult.Failed(COPY_NOT_OPENED, HINT_COPY_NOT_ARRIVED)
-            else -> return@withContext ActionResult.Failed("launch_failed")
+            ShellService.START_DISPLAY_REFUSED -> return@withContext ActionResult.Failed("launch_failed", "display_refused: ${shell.lastStartNote()?.take(300)}")
+            ShellService.START_ERROR -> return@withContext ActionResult.Failed("launch_failed", "start_error: ${shell.lastStartNote()?.take(300)}")
+            else -> return@withContext ActionResult.Failed("launch_failed", "code=$code: ${shell.lastStartNote()?.take(300)}")
         }
         // 同一个 App 只是回到已有静态页时可能不会来新帧,旧帧仍就是当前画面;冷启动、另一份用户或换 App 必须等新帧。
         val needsNewFrame = cold || user != null || before != packageName

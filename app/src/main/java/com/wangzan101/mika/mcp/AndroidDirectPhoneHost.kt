@@ -286,6 +286,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         }.getOrNull() == true
     }
 
+    /** Build 93: confirmation interval before settleOpen(false) destroys a late-arriving window. */
+    private suspend fun appOnPrincipalConfirmed(s: Session, pkg: String?): Boolean {
+        repeat(20) { if (appOnPrincipal(s, pkg)) return true; delay(100) }
+        return appOnPrincipal(s, pkg)
+    }
+
     /** [s] is the live gadget session, or the twin of it on the phone's own screen. */
     private fun isLiveGadget(s: Session): Boolean {
         val link = s.link ?: return true
@@ -1949,11 +1955,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     // happened (delivery unknown) counts as opened: never release an app, nor drop one, on a guess.
                     // An answer that says "not opened" is checked against the window itself first: an app that arrived late
                     // (after the wait gave up) is open there, and its window must stay.
-                    if (launchTarget == DirectPhoneMainLaunch.Target.Virtual) (s.display as? AgentWindows<*>)?.settleOpen(
-                        opened = actual["ok"] == JsonPrimitive(true) || actual["error"] == JsonPrimitive("delivery_unknown") ||
-                            actual["executionUnknown"] == JsonPrimitive(true) ||
-                            appOnPrincipal(s, (args["package"] as? JsonPrimitive)?.contentOrNull),
-                    )
+                    if (launchTarget == DirectPhoneMainLaunch.Target.Virtual) {
+                        val claimed = actual["ok"] == JsonPrimitive(true) || actual["error"] == JsonPrimitive("delivery_unknown") ||
+                            actual["executionUnknown"] == JsonPrimitive(true)
+                        (s.display as? AgentWindows<*>)?.settleOpen(
+                            opened = claimed || appOnPrincipalConfirmed(s, (args["package"] as? JsonPrimitive)?.contentOrNull),
+                        )
+                    }
                     actual
                 }
             } catch (e: CancellationException) { throw e }
