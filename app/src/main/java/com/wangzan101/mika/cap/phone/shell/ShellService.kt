@@ -300,45 +300,56 @@ class ShellService(
     // Bounded ring so the agent can recover the trace via lastStartNote() (hint/link log)
     // without logcat access; lines carry no extras/data/URIs/secrets (see intentDesc).
     private val startTrace = ArrayDeque<String>()
-    private fun traceStart(stage: String, displayId: Int, packageName: String, userId: Int, extra: String = "") {
-        val line = "build95 start stage=$stage uid=${Process.myUid()} pid=${Process.myPid()} " +
-            "display=$displayId pkg=$packageName user=$userId$extra"
-        Log.i(TAG, line)
-        synchronized(startTrace) { startTrace.addLast(line); while (startTrace.size > 120) startTrace.removeFirst() }
+    // Build 96: diagnostics must NEVER kill a launch. Every instrumentation helper below is
+    // runCatching-wrapped end to end, and traceStart takes its extra as a lambda so even
+    // evaluating the interpolated snapshot (agentWindowsDesc/tasksSeen/displayTrusted/...)
+    // happens inside the guard, not at the call site before it.
+    private fun traceStart(stage: String, displayId: Int, packageName: String, userId: Int, extra: () -> String = { "" }) {
+        runCatching {
+            val line = "build95 start stage=$stage uid=${Process.myUid()} pid=${Process.myPid()} " +
+                "display=$displayId pkg=$packageName user=$userId" + runCatching { extra() }.getOrDefault(" extra_unreadable")
+            runCatching { Log.i(TAG, line) }
+            synchronized(startTrace) { startTrace.addLast(line); while (startTrace.size > 120) startTrace.removeFirst() }
+        }
     }
-    private fun traceMark(): Int = synchronized(startTrace) { startTrace.size }
+    private fun traceMark(): Int = runCatching { synchronized(startTrace) { startTrace.size } }.getOrDefault(0)
     private fun appendTraceToNote(packageName: String, userId: Int, displayId: Int, mark: Int) {
-        val lines = synchronized(startTrace) { startTrace.drop(mark.coerceAtMost(startTrace.size)) }
-        if (lines.isEmpty()) return
-        val base = startNote?.takeIf { it.startsWith("$packageName ") }
-            ?: "$packageName user $userId display $displayId"
-        startNote = base.take(200) + "; build95_trace=" + lines.joinToString(" | ").takeLast(1500) + "; note=" + base.drop(200).take(400)
+        runCatching {
+            val lines = synchronized(startTrace) { startTrace.drop(mark.coerceAtMost(startTrace.size)) }
+            if (lines.isEmpty()) return@runCatching
+            val base = startNote?.takeIf { it.startsWith("$packageName ") }
+                ?: "$packageName user $userId display $displayId"
+            startNote = base.take(200) + "; build95_trace=" + lines.joinToString(" | ").takeLast(1500) + "; note=" + base.drop(200).take(400)
+        }
     }
-    private fun intentDesc(intent: Intent?): String = if (intent == null) "intent=null" else
-        "intent{action=${intent.action} component=${intent.component?.flattenToShortString()} " +
-        "pkg=${intent.`package`} categories=${intent.categories} flags=0x${intent.flags.toString(16)}}"
-    private fun agentWindowsDesc(): String =
+    private fun intentDesc(intent: Intent?): String = runCatching {
+        if (intent == null) "intent=null" else
+            "intent{action=${intent.action} component=${intent.component?.flattenToShortString()} " +
+            "pkg=${intent.`package`} categories=${intent.categories} flags=0x${intent.flags.toString(16)}}"
+    }.getOrDefault("intent=unreadable")
+    private fun agentWindowsDesc(): String = runCatching {
         actedDisplays().sorted().joinToString(",", "[", "]") { "display$it:${tasksSeen(it)}" }
+    }.getOrDefault("[unreadable]")
 
     private fun start(displayId: Int, packageName: String, userId: Int, preResolved: Intent? = null, preRoute: LaunchRoute? = null): Int {
         // Real call stack + ATM task snapshot at the open_app instant (logcat: helper uid,
         // ShellService.start, ActivityTaskManager tasks). Stack is class/method only.
         val mark = traceMark()
-        val stack = Throwable().stackTrace.take(12).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
-        traceStart("begin", displayId, packageName, userId,
+        val stack = runCatching { Throwable().stackTrace.take(12).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" } }.getOrDefault("")
+        traceStart("begin", displayId, packageName, userId) {
             " preResolved=${preResolved != null} preRoute=$preRoute agentWindowsBefore=${agentWindowsDesc()} " +
-            "mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}] displayTrusted=${displayTrusted(displayId)} stack=$stack")
+            "mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}] displayTrusted=${displayTrusted(displayId)} stack=$stack" }
         val code = try {
             synchronized(launchLock) { startInner(displayId, packageName, userId, preResolved, preRoute) }
         } catch (t: Throwable) {
             Log.e(TAG, "build95 start stage=threw uid=${Process.myUid()} display=$displayId pkg=$packageName user=$userId " +
                 "agentWindowsAfter=${agentWindowsDesc()}", t)
-            traceStart("threw", displayId, packageName, userId, " ex=${brief(t)}")
+            traceStart("threw", displayId, packageName, userId) { " ex=${brief(t)}" }
             appendTraceToNote(packageName, userId, displayId, mark)
             throw t
         }
-        traceStart("end", displayId, packageName, userId,
-            " code=$code agentWindowsAfter=${agentWindowsDesc()}")
+        traceStart("end", displayId, packageName, userId) {
+            " code=$code agentWindowsAfter=${agentWindowsDesc()}" }
         appendTraceToNote(packageName, userId, displayId, mark)
         return code
     }
@@ -346,7 +357,7 @@ class ShellService(
     private fun startInner(displayId: Int, packageName: String, userId: Int, preResolved: Intent? = null, preRoute: LaunchRoute? = null): Int = synchronized(launchLock) {
         startNote = null
         if (!ownDisplay(displayId)) {
-            traceStart("refused_not_own_display", displayId, packageName, userId, " actedDisplays=${actedDisplays()}")
+            traceStart("refused_not_own_display", displayId, packageName, userId) { " actedDisplays=${actedDisplays()}" }
             return START_ERROR
         }
         traceStart("own_display_ok", displayId, packageName, userId)
@@ -365,8 +376,8 @@ class ShellService(
         val resolvedRoute = preRoute ?: LaunchRoute.decide(
             hasLauncher = resolvedIntent != null && resolvedIntent.action != android.provider.Settings.ACTION_SETTINGS,
             isSettingsOwner = resolvedIntent?.action == android.provider.Settings.ACTION_SETTINGS)
-        traceStart("resolved", displayId, packageName, userId,
-            " route=$resolvedRoute ${intentDesc(resolvedIntent)} resolveNote=$resolveNote")
+        traceStart("resolved", displayId, packageName, userId) {
+            " route=$resolvedRoute ${intentDesc(resolvedIntent)} resolveNote=$resolveNote" }
         // Build 89: in use on the main screen never refuses. The claim says which of its tasks there are moved to
         // this window (visible / just used / playing, state intact) and which background ones are closed.
         // Unreadable main-screen state no longer fails closed either: try the opening anyway.
@@ -377,8 +388,8 @@ class ShellService(
             Log.e(TAG, "cannot inspect main-screen tasks; opening anyway", t)
             MainScreenClaim(emptyList(), emptyList(), inUse = false)
         }
-        traceStart("claim", displayId, packageName, userId,
-            " move=${claim.moveTaskIds} close=${claim.closeTaskIds} inUse=${claim.inUse}")
+        traceStart("claim", displayId, packageName, userId) {
+            " move=${claim.moveTaskIds} close=${claim.closeTaskIds} inUse=${claim.inUse}" }
         // 上次任务留下的那个任务还在主屏后面:整个挪回来,接着那一页做,不另开一个从头来
         traceStart("resume_kept_check", displayId, packageName, userId)
         if (resumeKept(displayId, packageName, userId)) {
@@ -420,12 +431,12 @@ class ShellService(
                     return START_MAIN_TASK_STUCK
                 }
             }
-            traceStart("pre_launch", displayId, packageName, userId,
-                " route=$resolvedRoute ${intentDesc(resolvedIntent)} agentWindows=${agentWindowsDesc()}")
+            traceStart("pre_launch", displayId, packageName, userId) {
+                " route=$resolvedRoute ${intentDesc(resolvedIntent)} agentWindows=${agentWindowsDesc()}" }
             val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
             note.append(resolveNote)
             val intent = resolvedIntent ?: run {
-                traceStart("not_found", displayId, packageName, userId, " route=$resolvedRoute")
+                traceStart("not_found", displayId, packageName, userId) { " route=$resolvedRoute" }
                 return START_NOT_FOUND
             }
             if (resolvedRoute == LaunchRoute.ACTION_SETTINGS) {
@@ -455,10 +466,10 @@ class ShellService(
 
     override fun lastStartNote(): String? = startNote
 
-    override fun displayTrusted(displayId: Int): Int {
-        val vd = synchronized(displays) { displays[displayId] } ?: return -1
-        return if (runCatching { vd.display.flags and DISPLAY_FLAG_TRUSTED != 0 }.getOrDefault(false)) 1 else 0
-    }
+    override fun displayTrusted(displayId: Int): Int = runCatching {
+        val vd = synchronized(displays) { displays[displayId] } ?: return@runCatching -1
+        if (runCatching { vd.display.flags and DISPLAY_FLAG_TRUSTED != 0 }.getOrDefault(false)) 1 else 0
+    }.getOrDefault(-1)
 
     /**
      * Build 74 (phone.close_app): the agent closes ONE app of its windows, like swiping it away in recents, and only on its
@@ -643,8 +654,8 @@ class ShellService(
         val start = runCatching {
             taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
         }.getOrNull()
-        traceStart("start_direct", displayId, packageName, userId,
-            " directMethod=${start != null} ${intentDesc(intent)}")
+        traceStart("start_direct", displayId, packageName, userId) {
+            " directMethod=${start != null} ${intentDesc(intent)}" }
         val isSettings = intent.action == android.provider.Settings.ACTION_SETTINGS
         if (start == null) {
             if (isSettings) return amStartSettings(displayId, packageName, userId, intent, note, "no_direct_method")
@@ -654,7 +665,7 @@ class ShellService(
             val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
             val (code, out) = sh("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component)
             note?.append("; am start (no direct method) exit=$code ${out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(200)}")
-            traceStart("am_start_result", displayId, packageName, userId, " exit=$code component=$component")
+            traceStart("am_start_result", displayId, packageName, userId) { " exit=$code component=$component" }
             return code == 0
         }
         return try {
@@ -666,7 +677,7 @@ class ShellService(
             ) as Int
             if (!startedOk(result)) Log.w(TAG, "startActivityAsUser($packageName, user $userId) -> $result")
             note?.append("; direct start result=$result")
-            traceStart("direct_result", displayId, packageName, userId, " result=$result ok=${startedOk(result)}")
+            traceStart("direct_result", displayId, packageName, userId) { " result=$result ok=${startedOk(result)}" }
             when {
                 startedOk(result) -> true
                 // Negative ActivityManager START_* = refused before launch: proved not launched,
@@ -711,13 +722,13 @@ class ShellService(
             val (code, out) = sh(*cmd)
             val clean = out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(240)
             val errored = code != 0 || "Error:" in out || "Exception" in out
-            traceStart("am_settings_$form", displayId, packageName, userId,
-                " why=$why exit=$code errored=$errored cmd=${cmd.joinToString(" ")} out=$clean")
+            traceStart("am_settings_$form", displayId, packageName, userId) {
+                " why=$why exit=$code errored=$errored cmd=${cmd.joinToString(" ")} out=$clean" }
             note?.append("; am_settings form=$form why=$why exit=$code errored=$errored $clean")
             if (!errored) return true
             if (newPkgTask(before)) {
                 note?.append("; am_settings stopped: new $packageName task appeared despite error (no double-open)")
-                traceStart("am_settings_launched_despite_error", displayId, packageName, userId, " form=$form")
+                traceStart("am_settings_launched_despite_error", displayId, packageName, userId) { " form=$form" }
                 return true // it launched; caller verification decides arrival, never re-start
             }
             // proved not launched: fall through to the next form
@@ -735,7 +746,7 @@ class ShellService(
         tasksOn(displayId).joinToString(",") { t ->
             "${packagesOf(t).firstOrNull() ?: "?"}@${userField?.let { f -> runCatching { f.getInt(t) }.getOrNull() } ?: "?"}"
         }
-    }.getOrElse { "unreadable: ${it.javaClass.simpleName}" }
+    }.getOrElse { runCatching { "unreadable: ${it.javaClass.simpleName}" }.getOrDefault("unreadable") }
 
     /**
      * 一次启动失败该报哪个码:只有目标屏是被领养的(App 自己的、非可信的)屏时,失败才算「这块屏拒绝
@@ -787,8 +798,8 @@ class ShellService(
             .getOrNull() ?: run {
                 traceStart("settings_resolve_null", -1, packageName, userId); return null
             }
-        traceStart("settings_resolved", -1, packageName, userId,
-            " owner=${resolved.activityInfo.packageName}/${resolved.activityInfo.name} match=${resolved.activityInfo.packageName == packageName}")
+        traceStart("settings_resolved", -1, packageName, userId) {
+            " owner=${resolved.activityInfo.packageName}/${resolved.activityInfo.name} match=${resolved.activityInfo.packageName == packageName}" }
         if (resolved.activityInfo.packageName != packageName) return null
         note.append("; settings_component=${resolved.activityInfo.packageName}/${resolved.activityInfo.name}")
         return Intent(android.provider.Settings.ACTION_SETTINGS)
@@ -2160,16 +2171,16 @@ class ShellService(
      */
     override fun startAppOnMainInUser(packageName: String, userId: Int): Int {
         val mark = traceMark()
-        val stack = Throwable().stackTrace.take(12).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
-        traceStart("main_begin", Display.DEFAULT_DISPLAY, packageName, userId,
-            " agentWindowsBefore=${agentWindowsDesc()} mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}] stack=$stack")
+        val stack = runCatching { Throwable().stackTrace.take(12).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" } }.getOrDefault("")
+        traceStart("main_begin", Display.DEFAULT_DISPLAY, packageName, userId) {
+            " agentWindowsBefore=${agentWindowsDesc()} mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}] stack=$stack" }
         val code = try { synchronized(launchLock) { startAppOnMainInner(packageName, userId) } } catch (t: Throwable) {
             Log.e(TAG, "build95 start stage=main_threw uid=${Process.myUid()} pkg=$packageName user=$userId", t)
-            traceStart("main_threw", Display.DEFAULT_DISPLAY, packageName, userId, " ex=${brief(t)}")
+            traceStart("main_threw", Display.DEFAULT_DISPLAY, packageName, userId) { " ex=${brief(t)}" }
             appendTraceToNote(packageName, userId, Display.DEFAULT_DISPLAY, mark); throw t
         }
-        traceStart("main_end", Display.DEFAULT_DISPLAY, packageName, userId,
-            " code=$code agentWindowsAfter=${agentWindowsDesc()} mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}]")
+        traceStart("main_end", Display.DEFAULT_DISPLAY, packageName, userId) {
+            " code=$code agentWindowsAfter=${agentWindowsDesc()} mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}]" }
         appendTraceToNote(packageName, userId, Display.DEFAULT_DISPLAY, mark)
         return code
     }
@@ -2181,7 +2192,7 @@ class ShellService(
                 users()
             } catch (t: Throwable) {
                 Log.e(TAG, "cannot read users", t)
-                traceStart("main_users_threw", Display.DEFAULT_DISPLAY, packageName, userId, " ex=${brief(t)}")
+                traceStart("main_users_threw", Display.DEFAULT_DISPLAY, packageName, userId) { " ex=${brief(t)}" }
                 startNote = "$packageName user $userId display 0; main cut=users_threw ${brief(t)}"
                 return START_ERROR
             } ?: run {
@@ -2200,25 +2211,25 @@ class ShellService(
             }
         }
         if (runCatching { onOtherOwnDisplay(listOf(packageName), Display.DEFAULT_DISPLAY, userId) }.getOrDefault(false)) {
-            traceStart("main_in_use_by_other", Display.DEFAULT_DISPLAY, packageName, userId, " agentWindows=${agentWindowsDesc()}")
+            traceStart("main_in_use_by_other", Display.DEFAULT_DISPLAY, packageName, userId) { " agentWindows=${agentWindowsDesc()}" }
             startNote = "$packageName user $userId display 0; main cut=in_use_by_other"
             return START_IN_USE_BY_OTHER
         }
         val note = StringBuilder("$packageName user $userId display 0")
         val intent = launchIntent(packageName, userId, note) ?: settingsIntent(packageName, userId, note) ?: run {
-            traceStart("main_not_found", Display.DEFAULT_DISPLAY, packageName, userId, " note=$note")
+            traceStart("main_not_found", Display.DEFAULT_DISPLAY, packageName, userId) { " note=$note" }
             startNote = "$note; main cut=not_found"
             return START_NOT_FOUND
         }
-        traceStart("main_resolved", Display.DEFAULT_DISPLAY, packageName, userId,
-            " route=${if (intent.action == android.provider.Settings.ACTION_SETTINGS) "ACTION_SETTINGS" else "launcher"} ${intentDesc(intent)} note=$note")
+        traceStart("main_resolved", Display.DEFAULT_DISPLAY, packageName, userId) {
+            " route=${if (intent.action == android.provider.Settings.ACTION_SETTINGS) "ACTION_SETTINGS" else "launcher"} ${intentDesc(intent)} note=$note" }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
         // am fallback when nothing was invoked yet (no direct method) or the invoke returned a
         // negative refusal; an invoke that threw may already be launching: explicit error.
         val start = runCatching {
             taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
-        }.onFailure { traceStart("main_direct_method_missing", Display.DEFAULT_DISPLAY, packageName, userId, " ex=${brief(it)}") }.getOrNull()
+        }.onFailure { traceStart("main_direct_method_missing", Display.DEFAULT_DISPLAY, packageName, userId) { " ex=${brief(it)}" } }.getOrNull()
         // Build 95: one am route for main, via sh() so stdout/stderr (merged) land in the
         // note instead of being discarded by exec(). Success needs exit 0 AND no Error/Exception
         // in the output (am can exit 0 on a refused start).
@@ -2230,8 +2241,8 @@ class ShellService(
             val (exit, out) = sh("am", "start", *user, "--display", "${Display.DEFAULT_DISPLAY}", *target)
             val clean = out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(300)
             val errored = exit != 0 || "Error:" in out || "Exception" in out
-            traceStart("main_am_result", Display.DEFAULT_DISPLAY, packageName, userId,
-                " why=$why exit=$exit errored=$errored target=${target.joinToString(" ")} out=$clean")
+            traceStart("main_am_result", Display.DEFAULT_DISPLAY, packageName, userId) {
+                " why=$why exit=$exit errored=$errored target=${target.joinToString(" ")} out=$clean" }
             note.append("; main am why=$why exit=$exit errored=$errored target=${target.joinToString(" ")} $clean")
             return !errored
         }
@@ -2242,7 +2253,7 @@ class ShellService(
                 taskManager, null, ShellContext.SHELL_PACKAGE, null, intent, null, null, null,
                 0, 0, null, options, if (userId == myUser) USER_CURRENT else userId,
             ) as Int
-            traceStart("main_direct_result", Display.DEFAULT_DISPLAY, packageName, userId, " result=$result ok=${startedOk(result)}")
+            traceStart("main_direct_result", Display.DEFAULT_DISPLAY, packageName, userId) { " result=$result ok=${startedOk(result)}" }
             note.append("; main direct result=$result")
             when {
                 startedOk(result) -> true
@@ -2255,7 +2266,7 @@ class ShellService(
             }
         } catch (t: Throwable) {
             Log.e(TAG, "startActivityAsUser main threw after invoke; no am retry (double-open risk)", t)
-            traceStart("main_direct_threw", Display.DEFAULT_DISPLAY, packageName, userId, " ex=${brief(t)}")
+            traceStart("main_direct_threw", Display.DEFAULT_DISPLAY, packageName, userId) { " ex=${brief(t)}" }
             note.append("; main direct threw ${brief(t)}; no am retry")
             false
         }

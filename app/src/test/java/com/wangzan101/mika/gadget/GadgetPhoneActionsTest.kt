@@ -378,6 +378,28 @@ class GadgetPhoneActionsTest {
         assertEquals("launch_failed", free.detail)
     }
 
+    /** Build 96: the sanitized build95_trace excerpt rides the detail; free text never does. */
+    @Test fun launchFailureDetailCarriesSanitizedBuild95Trace() {
+        fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
+        val trace = "build95_trace=build95 start stage=begin display=7 pkg=com.android.settings user=0 displayTrusted=1 | " +
+            "build95 start stage=am_settings_action why=direct_result_-92 exit=255 errored=true out=Error: Private Label Text | " +
+            "build95 start stage=end code=-92 agentWindowsAfter=[display7:com.secret.bank@0]; note=Some Private Screen Text"
+        val e = err("""{"ok":false,"error":"app_not_in_front","executed":false,"cause":"app_not_in_front: In the foreground now: com.other.app.; lastStartNote=com.android.settings user 0 display 7; $trace"}""")
+        assertEquals(ErrorCode.UNAVAILABLE, e.code)
+        assertTrue(e.detail, e.detail!!.startsWith("app_not_in_front; build95_trace="))
+        assertTrue(e.detail, "stage=begin" in e.detail!! && "stage=end" in e.detail!! && "code=-92" in e.detail!!)
+        assertTrue(e.detail, "exit=255" in e.detail!! && "errored=true" in e.detail!!)
+        assertFalse(e.detail, "Private" in e.detail!!)
+        assertFalse(e.detail, "secret" in e.detail!!)
+        assertFalse(e.detail, "out=" in e.detail!!)
+        // No trace in the raw hint: detail is exactly as before.
+        val plain = err("""{"ok":false,"error":"app_not_in_front","executed":false,"cause":"In the foreground now: some.other.app."}""")
+        assertEquals("app_not_in_front", plain.detail)
+        // Truncation bound.
+        val long = GadgetPhoneActions.traceSuffix("build95_trace=" + (1..200).joinToString(" ") { "stage=s$it" })
+        assertTrue(long, long.length <= "; build95_trace=".length + 360)
+    }
+
     @Test fun theFirstOpeningOfAColdSessionNamesWhyTheSessionOrTheScreenWasNotThere() {
         fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
         // No session yet: the maintenance loop had not built it within the wait.

@@ -461,7 +461,8 @@ internal object GadgetPhoneActions {
             // An opening that did not reach the virtual screen (cold start: no display, no owner, cold service). The
             // phone did not run anything, so this is a missing precondition, never a bare executor error. When Mika had
             // no visible window Android blocks the start without throwing, and the host's hint carries that token.
-            reason in OPEN_NOT_REACHED -> CommandResult.Err(ErrorCode.UNAVAILABLE, openNotReachedDetail(reason!!, cause))
+            reason in OPEN_NOT_REACHED -> CommandResult.Err(ErrorCode.UNAVAILABLE,
+                openNotReachedDetail(reason!!, cause) + traceSuffix(cause, message))
             // The host names why it is unavailable (accessibility_off, gadget_link_down, ...) when it knows.
             reason in setOf("phone_unavailable", "launch_in_flight", "cancelled", "intent_queue_full", "session_not_found") ->
                 CommandResult.Err(ErrorCode.UNAVAILABLE, cause?.takeIf { SAFE_CODE.matches(it) })
@@ -471,7 +472,7 @@ internal object GadgetPhoneActions {
             // Build 95: main-screen launch outcomes are named states with a fixed explanation
             // (+ the host's safe structured cause when present), never a bare executor_error.
             reason in MAIN_LAUNCH_REFUSALS -> CommandResult.Err(ErrorCode.UNAVAILABLE,
-                explained(reason!!) + (cause?.takeIf { SAFE_CODE.matches(it) }?.let { "; cause=$it" } ?: ""))
+                explained(reason!!) + (cause?.takeIf { SAFE_CODE.matches(it) }?.let { "; cause=$it" } ?: "") + traceSuffix(cause, message))
             // Build 68 (owner, 06/12): the owner set which version of this app the agent uses; say which one to open.
             reason in VERSION_REFUSALS -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR, versionDetail(reason!!, (raw["useUser"] as? JsonPrimitive)?.intOrNull))
             // Build 80: the executor's own exception, named by type only (ToolDispatcher allowlists the class);
@@ -578,6 +579,26 @@ internal object GadgetPhoneActions {
     }
 
     internal val LAUNCH_HINT_TOKENS = listOf("display_refused", "start_error")
+
+    /**
+     * Build 96: sanitized excerpt of the host's `build95_trace=` (ShellService start trace,
+     * carried in the raw hint/cause/message) appended to the launch-failure detail, so the
+     * caller sees which stage stopped without logcat. Allowlist only: fixed key=value fields
+     * (stage/code/route/result/exit/...), package/component names and numbers — never the
+     * free-text parts of the trace (`out=`, `note=`, resolve notes), which may carry an app
+     * label or screen text. Truncated; absent trace = empty suffix, detail unchanged.
+     */
+    internal fun traceSuffix(vararg rawHints: String?): String {
+        val hint = rawHints.firstOrNull { it != null && "build95_trace=" in it } ?: return ""
+        val trace = hint.substringAfter("build95_trace=").substringBefore("; note=")
+        val fields = TRACE_FIELD.findAll(trace).map { it.value }.distinct().toList()
+        if (fields.isEmpty()) return ""
+        return "; build95_trace=" + fields.joinToString(" ").take(TRACE_MAX)
+    }
+    private const val TRACE_MAX = 360
+    private val TRACE_FIELD = Regex(
+        "(stage|code|route|result|exit|errored|form|why|ok|display|user|displayTrusted|directMethod|preRoute|inUse|match|owner|component|pkg|uid|pid)=" +
+            "[A-Za-z0-9_./@:+\[\]-]{1,80}")
 
     private val PHONE_STATES = setOf(PhoneState.DEVICE_LOCKED, PhoneState.SCREEN_OFF, PhoneState.ACCESSIBILITY_OFF)
 
