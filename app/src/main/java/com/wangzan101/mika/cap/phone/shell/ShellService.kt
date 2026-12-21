@@ -717,7 +717,17 @@ class ShellService(
             Log.e(TAG, "cannot inspect tasks; warm start instead of cold", t)
             ColdStart.WARM
         }
-        if (launchIntent(packageName, userId) == null) return START_NOT_FOUND
+        // Build 94: cold restart must not die before start()'s route choice. No LAUNCHER is not
+        // NOT_FOUND when this package is the resolved ACTION_SETTINGS owner (Settings on HyperOS):
+        // proceed, and start() opens it exactly once via that route (never as a retry, never Display 0).
+        // Resolve here only as a gate; the intent itself is rebuilt by start() after any force-stop.
+        if (launchIntent(packageName, userId) == null) {
+            val probe = StringBuilder()
+            if (LaunchRoute.decide(hasLauncher = false, isSettingsOwner = settingsIntent(packageName, userId, probe) != null) == LaunchRoute.NOT_FOUND) {
+                startNote = "$packageName user $userId display $displayId; cold restart refused: no launcher activity and not the ACTION_SETTINGS owner"
+                return START_NOT_FOUND
+            }
+        }
         when (decision) {
             ColdStart.WARM -> start(displayId, packageName, userId).let { if (it == START_OK) START_OK_COLD_IGNORED else it }
             ColdStart.RESTART -> {

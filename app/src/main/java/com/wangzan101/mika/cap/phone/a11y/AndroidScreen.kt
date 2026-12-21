@@ -1588,12 +1588,12 @@ class AndroidScreen(
         if (code != ShellService.START_OK && code != ShellService.START_OK_COLD_IGNORED) notOpened(packageName, user)
         when (code) {
             ShellService.START_OK, ShellService.START_OK_COLD_IGNORED -> Unit
-            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed")
+            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", shell.lastStartNote()?.take(300))
             ShellService.START_IN_USE_BY_OTHER -> return@withContext IN_USE_BY_OTHER
-            ShellService.START_NOT_FOUND -> return@withContext ActionResult.Failed("app_not_found")
+            ShellService.START_NOT_FOUND -> return@withContext ActionResult.Failed("app_not_found", shell.lastStartNote()?.take(300))
             ShellService.START_USER_NOT_ALLOWED -> return@withContext ActionResult.Failed(COPY_NOT_FOUND)
             ShellService.START_COPY_NEEDS_HELPER -> return@withContext ActionResult.Failed(COPY_NEEDS_HELPER)
-            ShellService.START_USED_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed")
+            ShellService.START_USED_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", shell.lastStartNote()?.take(300))
             ShellService.START_MAIN_TASK_STUCK -> return@withContext ActionResult.Failed(MAIN_TASK_STUCK, HINT_MAIN_TASK_STUCK)
             ShellService.START_COPY_NOT_ARRIVED -> return@withContext ActionResult.Failed(COPY_NOT_OPENED, HINT_COPY_NOT_ARRIVED)
             ShellService.START_DISPLAY_REFUSED -> return@withContext ActionResult.Failed("launch_failed", "display_refused: ${shell.lastStartNote()?.take(300)}")
@@ -1647,7 +1647,7 @@ class AndroidScreen(
         if (code != ShellService.START_OK) notOpened(packageName, null)
         when (code) {
             ShellService.START_OK -> Unit
-            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed")
+            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", shell.lastStartNote()?.take(300))
             ShellService.START_IN_USE_BY_OTHER -> return@withContext IN_USE_BY_OTHER
             ShellService.START_UNRESOLVED -> return@withContext ActionResult.Failed("cannot_share")
             else -> return@withContext ActionResult.Failed("launch_failed")
@@ -1831,7 +1831,7 @@ class AndroidScreen(
         if (code != ShellService.START_OK) early?.let { notOpened(it, null) }
         when (code) {
             ShellService.START_OK -> Unit
-            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed")
+            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", shell.lastStartNote()?.take(300))
             ShellService.START_IN_USE_BY_OTHER -> return@withContext IN_USE_BY_OTHER
             ShellService.START_UNRESOLVED -> return@withContext ActionResult.Failed("link_unresolved")
             ShellService.START_INVALID_LINK -> return@withContext ActionResult.Failed("invalid_link")
