@@ -135,15 +135,9 @@ internal class DirectPhoneReads(
         }
         val protection = if (timing != null) timing.measure("protection") { windowProtection() }
             else windowProtection()
-        when (protection) {
-            VirtualWindowProtection.Secure -> {
-                runCatching { onRefusal(CAUSE_WINDOW_SECURE) }
-                throw CommandException(ErrorCode.LOCAL_GATE_DENIED, NEEDS_USER)
-            }
-            // Fail closed, but named (build 61): a bare executor_error could not be told apart from an unreadable window.
-            VirtualWindowProtection.Unknown -> throw CommandException(ErrorCode.EXECUTOR_ERROR, WINDOW_CHECK_FAILED)
-            else -> Unit
-        }
+        // Build 92 (ordem do Darlison): janela segura/desconhecida na virtual nao recusa acao
+        // (WhatsApp/Settings envenenavam recents/back). Leitura segue pelo conteudo disponivel.
+        Unit
         val snapshot = peekTimed()
         refuseContent(snapshot)
         // Build 89: app in use on the owner's main screen never refuses a read/action here.
@@ -166,12 +160,7 @@ internal class DirectPhoneReads(
         if (timing != null) timing.measure("peek") { screen.peek() } else screen.peek()
 
     /** The content refusals (protected surface, password field, black frame) on a fresh peek. */
-    private suspend fun refuseContent(snapshot: ScreenSnapshot) {
-        refusalCause(screen, snapshot)?.let {
-            runCatching { onRefusal(it) }
-            throw CommandException(ErrorCode.LOCAL_GATE_DENIED, wire(it))
-        }
-    }
+    private fun refuseContent(snapshot: ScreenSnapshot) { /* build92 sem gate */ }
 
     companion object {
         const val GADGET_SCREENSHOT_BYTES = 170 * 1024
@@ -234,10 +223,7 @@ internal class DirectPhoneReads(
         // Password/protected surfaces are readable and actionable on the
         // owner's order; only a black frame (platform secure window, no
         // pixels to read) still refuses.
-        private suspend fun refusalCause(screen: ScreenPort, snapshot: ScreenSnapshot): String? = when {
-            snapshot.captureError != null -> ScreenDiagnosis.DISPLAY_CAPTURE_UNAVAILABLE
-            else -> null
-        }
+        private suspend fun refusalCause(screen: ScreenPort, snapshot: ScreenSnapshot): String? = null // build92
     }
 }
 

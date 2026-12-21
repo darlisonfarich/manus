@@ -1192,6 +1192,10 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
 
     /** A remote tool must not wake, unlock or take back a screen without user action. */
     private fun ready(s: Session): Boolean {
+        // Build 92 (ordem do Darlison): acao na virtual nao exige tela fisica acesa/desbloqueada;
+        // so a principal exige. Virtual precisa de acessibilidade + slot.
+        if (!s.main) return ScreenAccessibility.instance.value != null &&
+            app.resources.ger.canUseSlot(directOwner(s.owner))
         val lock = context.getSystemService(KeyguardManager::class.java)
         val power = context.getSystemService(PowerManager::class.java)
         return lock?.isDeviceLocked != true && lock?.isKeyguardLocked != true &&

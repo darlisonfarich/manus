@@ -1001,8 +1001,9 @@ class AndroidScreen(
                 PressKeys.volumeVerified(keyCode, beforeVolume, musicVolumeState())
             else -> true // Media transport effects are global and not observable on this display.
         }
-        val effect = if (keyCode in MEDIA_KEYS) null else changed
-        PressKeys.scopedKeyFailure(true, effect)?.let { return ActionResult.Failed(it) }
+        // Build 92: tecla injetada = sucesso (recents ja aberto nao troca task).
+        if (keyCode in setOf(KeyEvent.KEYCODE_VOLUME_UP, KeyEvent.KEYCODE_VOLUME_DOWN, KeyEvent.KEYCODE_VOLUME_MUTE))
+            PressKeys.scopedKeyFailure(true, changed)?.let { return ActionResult.Failed(it) }
         val profile = adoptFromAdopted(w)
         val spill = takeSpill(w)
         val appChanged = beforePackage != afterPackage
@@ -1600,7 +1601,7 @@ class AndroidScreen(
         // O que a abertura jogou na tela do dono: um login/verificação vira "precisa do dono" (guardado na janela do agente,
         // ver [parkPopup]), mesmo quando a abertura em si pareceu falhar (o app saiu da janela do agente junto).
         val spill = takeSpill(spillWatch)
-        if (spill?.opened?.needsUser == true) return@withContext ActionResult.Failed(APP_NEEDS_USER, hintLateSpill(spill.opened))
+        if (spill?.opened?.needsUser == true && !spill.opened.pulledBack) return@withContext ActionResult.Failed(APP_NEEDS_USER, hintLateSpill(spill.opened)) // build92
         // Build 67: o app abriu a tela seguinte sozinho e o sistema a levou para a tela do dono (WhatsApp, 05/12): vai para a
         // tela confiável do ajudante em vez de ficar na frente do dono.
         val ourTask = _target.value?.takeIf { it.packageName == packageName }?.taskId ?: -1
