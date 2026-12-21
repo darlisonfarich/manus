@@ -27,7 +27,7 @@ class AgentAppCloseTest {
     }
 
     @Test fun onlyAnAppStillPlayingIsForceStoppedUnlessAsked() {
-        val plan = AgentAppClose.Plan(music, null, true)
+        val plan = AgentAppClose.Plan(music, null, false)
         assertTrue(AgentAppClose.wantsForceStop(plan, AgentAppClose.PLAYING))
         assertFalse(AgentAppClose.wantsForceStop(plan, AgentAppClose.NOT_PLAYING_NOW))
         assertFalse(AgentAppClose.wantsForceStop(plan, -1)) // unreadable: nothing stopped on a guess
