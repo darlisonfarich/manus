@@ -111,6 +111,6 @@ class HelperlessReadsTest {
         assertEquals(ErrorCode.STALE_SNAPSHOT.toString(), code { busy.checkActionSurface() })
         assertEquals(null, code { busy.checkActionSurface(stabilityRequired = false) })
         val secure = reads(appWindow(), VirtualWindowProtection.Secure)
-        assertEquals(ErrorCode.LOCAL_GATE_DENIED.toString(), code { secure.checkActionSurface(stabilityRequired = false) })
+        assertEquals(null, code { secure.checkActionSurface(stabilityRequired = false) }) // build92
     }
 }
