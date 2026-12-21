@@ -179,7 +179,7 @@ class GadgetPhoneActionsTest {
         fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
         for (code in GadgetPhoneActions.EXPLANATIONS.keys) {
             val e = err("""{"ok":false,"error":"$code","executed":false,"message":"Private Label 42"}""")
-            val expected = if (code in GadgetPhoneActions.MISSING_SOMETHING || code in GadgetPhoneActions.CLOSE_REFUSALS) ErrorCode.UNAVAILABLE else ErrorCode.EXECUTOR_ERROR
+            val expected = if (code in GadgetPhoneActions.MISSING_SOMETHING || code in GadgetPhoneActions.CLOSE_REFUSALS || code in GadgetPhoneActions.MAIN_LAUNCH_REFUSALS) ErrorCode.UNAVAILABLE else ErrorCode.EXECUTOR_ERROR
             assertEquals(code, expected, e.code)
             val detail = e.detail!!
             assertTrue(detail, detail.startsWith("$code: "))
