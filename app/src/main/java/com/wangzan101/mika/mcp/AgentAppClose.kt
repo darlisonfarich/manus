@@ -51,7 +51,7 @@ internal object AgentAppClose {
         val userEl = args["user"]
         val user = if (userEl == null) null else (userEl as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull?.takeIf { it in 0..USER_MAX } ?: return null
         val force = when (val f = args["force_stop"]) {
-            null -> false
+            null -> true // build92 fechar=no aparelho (force-stop padrao)
             is JsonPrimitive -> if (f.isString) return null else f.contentOrNull?.toBooleanStrictOrNull() ?: return null
             else -> return null
         }
