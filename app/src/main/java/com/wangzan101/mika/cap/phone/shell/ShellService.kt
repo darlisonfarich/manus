@@ -659,15 +659,17 @@ class ShellService(
         val isSettings = intent.action == android.provider.Settings.ACTION_SETTINGS
         if (start == null) {
             if (isSettings) return amStartSettings(displayId, packageName, userId, intent, note, "no_direct_method")
-            // Build 94: `am start` fallback ONLY when nothing was invoked yet. After an invoke that
-            // threw, the activity may already be launching; a second start would double-open.
-            val component = intent.component?.flattenToShortString() ?: return false
-            val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
-            val (code, out) = sh("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component)
-            note?.append("; am start (no direct method) exit=$code ${out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(200)}")
-            traceStart("am_start_result", displayId, packageName, userId) { " exit=$code component=$component" }
-            return code == 0
+            return amStartGeneric(displayId, packageName, userId, intent, note, "no_direct_method")
         }
+        // Snapshot before invoke: a throw/refusal that still launched must not double-open,
+        // but one that provably launched nothing falls back to `am start` (build92 behaviour
+        // for generic apps like Calculator; build94 removed it and regressed virtual open).
+        val tasksBefore = runCatching { taskIdsOn(displayId) + taskIdsOn(Display.DEFAULT_DISPLAY) }.getOrNull()
+        fun launchedDespite(): Boolean = tasksBefore != null && runCatching {
+            (tasksOn(displayId) + tasksOn(Display.DEFAULT_DISPLAY)).any { t ->
+                TASK_INFO.getField("taskId").getInt(t) !in tasksBefore && packageName in packagesOf(t)
+            }
+        }.getOrDefault(true)
         return try {
             // (caller, callingPackage, callingFeatureId, intent, resolvedType, resultTo, resultWho,
             //  requestCode, flags, profilerInfo, options, userId)
@@ -684,13 +686,32 @@ class ShellService(
                 // so the shell am-start test route cannot double-open. Positive non-ok codes
                 // (delivered-to-top etc.) may have launched: never retry those.
                 isSettings && result < 0 -> amStartSettings(displayId, packageName, userId, intent, note, "direct_result_$result")
+                result < 0 && !launchedDespite() ->
+                    amStartGeneric(displayId, packageName, userId, intent, note, "direct_result_$result")
+                result < 0 -> true // refused code but task appeared: launched, never re-start
                 else -> false
             }
         } catch (t: Throwable) {
-            Log.w(TAG, "startActivityAsUser threw after invoke; not retrying via am (double-open risk)", t)
-            note?.append("; direct start threw ${brief(t)}; no am retry")
-            false
+            Log.w(TAG, "startActivityAsUser threw after invoke", t)
+            note?.append("; direct start threw ${brief(t)}")
+            when {
+                isSettings -> false
+                launchedDespite() -> true
+                else -> amStartGeneric(displayId, packageName, userId, intent, note, "direct_threw")
+            }
         }
+    }
+
+    /** Generic (non-Settings) `am start` fallback on the agent display; explicit component only. */
+    private fun amStartGeneric(displayId: Int, packageName: String, userId: Int, intent: Intent, note: StringBuilder?, why: String): Boolean {
+        val component = intent.component?.flattenToShortString() ?: return false
+        val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
+        val (code, out) = sh("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component)
+        val clean = out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(200)
+        val errored = code != 0 || "Error:" in out || "Exception" in out
+        note?.append("; am start why=$why exit=$code errored=$errored $clean")
+        traceStart("am_start_result", displayId, packageName, userId) { " why=$why exit=$code errored=$errored component=$component" }
+        return !errored
     }
 
     /**

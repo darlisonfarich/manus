@@ -1593,20 +1593,20 @@ class AndroidScreen(
         }
         if (code != ShellService.START_OK && code != ShellService.START_OK_COLD_IGNORED) notOpened(packageName, user)
         // Build 95: name this cut; hint text itself stays out of the log.
-        Log.w(TAG, "hint_cut stage=android_screen code=$code note=${if (shell.lastStartNote().isNullOrBlank()) 0 else 1}")
+        Log.w(TAG, "hint_cut stage=android_screen code=$code note=${if (runCatching { shell.lastStartNote() }.getOrNull().isNullOrBlank()) 0 else 1}")
         when (code) {
             ShellService.START_OK, ShellService.START_OK_COLD_IGNORED -> Unit
-            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", "in_use_on_main: ${shell.lastStartNote()?.take(1800)}")
-            ShellService.START_IN_USE_BY_OTHER -> return@withContext ActionResult.Failed(IN_USE_BY_OTHER.reason, "in_use_by_other: ${shell.lastStartNote()?.take(1800) ?: IN_USE_BY_OTHER.hint}")
-            ShellService.START_NOT_FOUND -> return@withContext ActionResult.Failed("app_not_found", "app_not_found: ${shell.lastStartNote()?.take(1800)}")
-            ShellService.START_USER_NOT_ALLOWED -> return@withContext ActionResult.Failed(COPY_NOT_FOUND, "copy_not_found: ${shell.lastStartNote()?.take(1800)}")
-            ShellService.START_COPY_NEEDS_HELPER -> return@withContext ActionResult.Failed(COPY_NEEDS_HELPER, "copy_needs_helper: ${shell.lastStartNote()?.take(1800)}")
-            ShellService.START_USED_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", "used_on_main: ${shell.lastStartNote()?.take(1800)}")
+            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", "in_use_on_main: ${runCatching { shell.lastStartNote() }.getOrNull()?.take(1800)}")
+            ShellService.START_IN_USE_BY_OTHER -> return@withContext ActionResult.Failed(IN_USE_BY_OTHER.reason, "in_use_by_other: ${runCatching { shell.lastStartNote() }.getOrNull()?.take(1800) ?: IN_USE_BY_OTHER.hint}")
+            ShellService.START_NOT_FOUND -> return@withContext ActionResult.Failed("app_not_found", "app_not_found: ${runCatching { shell.lastStartNote() }.getOrNull()?.take(1800)}")
+            ShellService.START_USER_NOT_ALLOWED -> return@withContext ActionResult.Failed(COPY_NOT_FOUND, "copy_not_found: ${runCatching { shell.lastStartNote() }.getOrNull()?.take(1800)}")
+            ShellService.START_COPY_NEEDS_HELPER -> return@withContext ActionResult.Failed(COPY_NEEDS_HELPER, "copy_needs_helper: ${runCatching { shell.lastStartNote() }.getOrNull()?.take(1800)}")
+            ShellService.START_USED_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", "used_on_main: ${runCatching { shell.lastStartNote() }.getOrNull()?.take(1800)}")
             ShellService.START_MAIN_TASK_STUCK -> return@withContext ActionResult.Failed(MAIN_TASK_STUCK, HINT_MAIN_TASK_STUCK)
             ShellService.START_COPY_NOT_ARRIVED -> return@withContext ActionResult.Failed(COPY_NOT_OPENED, HINT_COPY_NOT_ARRIVED)
-            ShellService.START_DISPLAY_REFUSED -> return@withContext ActionResult.Failed("launch_failed", "display_refused: ${shell.lastStartNote()?.take(1800)}")
-            ShellService.START_ERROR -> return@withContext ActionResult.Failed("launch_failed", "start_error: ${shell.lastStartNote()?.take(1800)}")
-            else -> return@withContext ActionResult.Failed("launch_failed", "code=$code: ${shell.lastStartNote()?.take(1800)}")
+            ShellService.START_DISPLAY_REFUSED -> return@withContext ActionResult.Failed("launch_failed", "display_refused: ${runCatching { shell.lastStartNote() }.getOrNull()?.take(1800)}")
+            ShellService.START_ERROR -> return@withContext ActionResult.Failed("launch_failed", "start_error: ${runCatching { shell.lastStartNote() }.getOrNull()?.take(1800)}")
+            else -> return@withContext ActionResult.Failed("launch_failed", "code=$code: ${runCatching { shell.lastStartNote() }.getOrNull()?.take(1800)}")
         }
         // 同一个 App 只是回到已有静态页时可能不会来新帧,旧帧仍就是当前画面;冷启动、另一份用户或换 App 必须等新帧。
         val needsNewFrame = cold || user != null || before != packageName
@@ -1655,7 +1655,7 @@ class AndroidScreen(
         if (code != ShellService.START_OK) notOpened(packageName, null)
         when (code) {
             ShellService.START_OK -> Unit
-            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", shell.lastStartNote()?.take(300))
+            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", runCatching { shell.lastStartNote() }.getOrNull()?.take(300))
             ShellService.START_IN_USE_BY_OTHER -> return@withContext IN_USE_BY_OTHER
             ShellService.START_UNRESOLVED -> return@withContext ActionResult.Failed("cannot_share")
             else -> return@withContext ActionResult.Failed("launch_failed")
@@ -1844,7 +1844,7 @@ class AndroidScreen(
         if (code != ShellService.START_OK) early?.let { notOpened(it, null) }
         when (code) {
             ShellService.START_OK -> Unit
-            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", shell.lastStartNote()?.take(300))
+            ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("launch_failed", runCatching { shell.lastStartNote() }.getOrNull()?.take(300))
             ShellService.START_IN_USE_BY_OTHER -> return@withContext IN_USE_BY_OTHER
             ShellService.START_UNRESOLVED -> return@withContext ActionResult.Failed("link_unresolved")
             ShellService.START_INVALID_LINK -> return@withContext ActionResult.Failed("invalid_link")
