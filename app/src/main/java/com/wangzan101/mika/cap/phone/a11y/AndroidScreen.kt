@@ -641,8 +641,13 @@ class AndroidScreen(
             if (areas != previous) return@withContext VirtualScreenshot.Stale
             val safe = SecretBitmap.redact(raw, areas) ?: return@withContext VirtualScreenshot.Failed
             try {
-                // Build 75: encoder PNG nativo (C++/zlib rápido); fallback Bitmap.compress dentro do FastPngEncoder.
-                val pngBytes = FastPngEncoder.encode(safe) ?: return@withContext VirtualScreenshot.Failed
+                // Build 92 print rapido: reduz p/ 900px antes do PNG (host re-encoda p/ <=170KB;
+                // full-res so gastava encode+base64). Legivel p/ leitura de tela.
+                val scaled = if (safe.width > 900) android.graphics.Bitmap.createScaledBitmap(
+                    safe, 900, (safe.height * 900f / safe.width).toInt().coerceAtLeast(1), true) else safe
+                val pngBytes = try { FastPngEncoder.encode(scaled) } finally {
+                    if (scaled !== safe) scaled.recycle()
+                } ?: return@withContext VirtualScreenshot.Failed
                 VirtualScreenshot.Png(pngBytes)
             } finally {
                 if (safe !== raw) safe.recycle()
