@@ -128,7 +128,9 @@ class ShellService(
 
     private fun createVirtualDisplay(surface: Surface, width: Int, height: Int, dpi: Int, trusted: Boolean): Int {
         val flags = displayFlags(Build.VERSION.SDK_INT, trusted)
+        Log.i(TAG, "build95 createVirtualDisplay uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT} trustedAttempt=$trusted flags=0x${flags.toString(16)}")
         val vd = displayManager.createVirtualDisplay("mika-agent", width, height, dpi, surface, flags)
+        Log.i(TAG, "build95 createVirtualDisplay ok display=${vd.display.displayId} displayFlags=0x${vd.display.flags.toString(16)} trusted=${vd.display.flags and DISPLAY_FLAG_TRUSTED != 0}")
         val id = vd.display.displayId
         synchronized(displays) { displays[id] = vd }
         setFullscreenWindowingMode(id)
@@ -293,9 +295,61 @@ class ShellService(
      * [userId] 是 Mika 自己的用户时按原来的方式启动(USER_CURRENT、包管理器给的入口);别的用户先在那份用户里查启动入口,
      * 再以那份用户启动,接口不可用时退回 `am start --user`。
      */
-    private fun start(displayId: Int, packageName: String, userId: Int, preResolved: Intent? = null, preRoute: LaunchRoute? = null): Int = synchronized(launchLock) {
+    // Build 95 instrumentation only: one trace line per stage, no behaviour change.
+    // Never log intent extras/data/URIs (may carry secrets); action/component/flags only.
+    // Bounded ring so the agent can recover the trace via lastStartNote() (hint/link log)
+    // without logcat access; lines carry no extras/data/URIs/secrets (see intentDesc).
+    private val startTrace = ArrayDeque<String>()
+    private fun traceStart(stage: String, displayId: Int, packageName: String, userId: Int, extra: String = "") {
+        val line = "build95 start stage=$stage uid=${Process.myUid()} pid=${Process.myPid()} " +
+            "display=$displayId pkg=$packageName user=$userId$extra"
+        Log.i(TAG, line)
+        synchronized(startTrace) { startTrace.addLast(line); while (startTrace.size > 120) startTrace.removeFirst() }
+    }
+    private fun traceMark(): Int = synchronized(startTrace) { startTrace.size }
+    private fun appendTraceToNote(packageName: String, userId: Int, displayId: Int, mark: Int) {
+        val lines = synchronized(startTrace) { startTrace.drop(mark.coerceAtMost(startTrace.size)) }
+        if (lines.isEmpty()) return
+        val base = startNote?.takeIf { it.startsWith("$packageName ") }
+            ?: "$packageName user $userId display $displayId"
+        startNote = base.take(200) + "; build95_trace=" + lines.joinToString(" | ").takeLast(1500) + "; note=" + base.drop(200).take(400)
+    }
+    private fun intentDesc(intent: Intent?): String = if (intent == null) "intent=null" else
+        "intent{action=${intent.action} component=${intent.component?.flattenToShortString()} " +
+        "pkg=${intent.`package`} categories=${intent.categories} flags=0x${intent.flags.toString(16)}}"
+    private fun agentWindowsDesc(): String =
+        actedDisplays().sorted().joinToString(",", "[", "]") { "display$it:${tasksSeen(it)}" }
+
+    private fun start(displayId: Int, packageName: String, userId: Int, preResolved: Intent? = null, preRoute: LaunchRoute? = null): Int {
+        // Real call stack + ATM task snapshot at the open_app instant (logcat: helper uid,
+        // ShellService.start, ActivityTaskManager tasks). Stack is class/method only.
+        val mark = traceMark()
+        val stack = Throwable().stackTrace.take(12).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+        traceStart("begin", displayId, packageName, userId,
+            " preResolved=${preResolved != null} preRoute=$preRoute agentWindowsBefore=${agentWindowsDesc()} " +
+            "mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}] displayTrusted=${displayTrusted(displayId)} stack=$stack")
+        val code = try {
+            synchronized(launchLock) { startInner(displayId, packageName, userId, preResolved, preRoute) }
+        } catch (t: Throwable) {
+            Log.e(TAG, "build95 start stage=threw uid=${Process.myUid()} display=$displayId pkg=$packageName user=$userId " +
+                "agentWindowsAfter=${agentWindowsDesc()}", t)
+            traceStart("threw", displayId, packageName, userId, " ex=${brief(t)}")
+            appendTraceToNote(packageName, userId, displayId, mark)
+            throw t
+        }
+        traceStart("end", displayId, packageName, userId,
+            " code=$code agentWindowsAfter=${agentWindowsDesc()}")
+        appendTraceToNote(packageName, userId, displayId, mark)
+        return code
+    }
+
+    private fun startInner(displayId: Int, packageName: String, userId: Int, preResolved: Intent? = null, preRoute: LaunchRoute? = null): Int = synchronized(launchLock) {
         startNote = null
-        if (!ownDisplay(displayId)) return START_ERROR
+        if (!ownDisplay(displayId)) {
+            traceStart("refused_not_own_display", displayId, packageName, userId, " actedDisplays=${actedDisplays()}")
+            return START_ERROR
+        }
+        traceStart("own_display_ok", displayId, packageName, userId)
         // Build 90: never claim/move/close (or launch over) the home/launcher task.
         if (isHomePackage(packageName)) {
             startNote = "$packageName user $userId display $displayId; refused: home/launcher is protected"
@@ -311,17 +365,22 @@ class ShellService(
         val resolvedRoute = preRoute ?: LaunchRoute.decide(
             hasLauncher = resolvedIntent != null && resolvedIntent.action != android.provider.Settings.ACTION_SETTINGS,
             isSettingsOwner = resolvedIntent?.action == android.provider.Settings.ACTION_SETTINGS)
+        traceStart("resolved", displayId, packageName, userId,
+            " route=$resolvedRoute ${intentDesc(resolvedIntent)} resolveNote=$resolveNote")
         // Build 89: in use on the main screen never refuses. The claim says which of its tasks there are moved to
         // this window (visible / just used / playing, state intact) and which background ones are closed.
         // Unreadable main-screen state no longer fails closed either: try the opening anyway.
         val claim = try {
-            if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) return START_IN_USE_BY_OTHER
+            if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) { startNote = "$packageName user $userId display $displayId; start refused: in_use_by_other"; Log.w(TAG, "hint_cut stage=restart code=$START_IN_USE_BY_OTHER token=in_use_by_other note=1"); return START_IN_USE_BY_OTHER }
             mainScreenClaim(packageName, userId)
         } catch (t: Throwable) {
             Log.e(TAG, "cannot inspect main-screen tasks; opening anyway", t)
             MainScreenClaim(emptyList(), emptyList(), inUse = false)
         }
+        traceStart("claim", displayId, packageName, userId,
+            " move=${claim.moveTaskIds} close=${claim.closeTaskIds} inUse=${claim.inUse}")
         // 上次任务留下的那个任务还在主屏后面:整个挪回来,接着那一页做,不另开一个从头来
+        traceStart("resume_kept_check", displayId, packageName, userId)
         if (resumeKept(displayId, packageName, userId)) {
             startNote = "$packageName user $userId display $displayId; resumed the task kept from the last run"
             return START_OK
@@ -361,9 +420,14 @@ class ShellService(
                     return START_MAIN_TASK_STUCK
                 }
             }
+            traceStart("pre_launch", displayId, packageName, userId,
+                " route=$resolvedRoute ${intentDesc(resolvedIntent)} agentWindows=${agentWindowsDesc()}")
             val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
             note.append(resolveNote)
-            val intent = resolvedIntent ?: return START_NOT_FOUND
+            val intent = resolvedIntent ?: run {
+                traceStart("not_found", displayId, packageName, userId, " route=$resolvedRoute")
+                return START_NOT_FOUND
+            }
             if (resolvedRoute == LaunchRoute.ACTION_SETTINGS) {
                 note.append("; route=action_settings(no_launcher)")
                 return if (startDirect(displayId, packageName, userId, intent, options, note)) START_OK else startFailure(displayId)
@@ -579,13 +643,18 @@ class ShellService(
         val start = runCatching {
             taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
         }.getOrNull()
+        traceStart("start_direct", displayId, packageName, userId,
+            " directMethod=${start != null} ${intentDesc(intent)}")
+        val isSettings = intent.action == android.provider.Settings.ACTION_SETTINGS
         if (start == null) {
+            if (isSettings) return amStartSettings(displayId, packageName, userId, intent, note, "no_direct_method")
             // Build 94: `am start` fallback ONLY when nothing was invoked yet. After an invoke that
             // threw, the activity may already be launching; a second start would double-open.
             val component = intent.component?.flattenToShortString() ?: return false
             val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
             val (code, out) = sh("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component)
             note?.append("; am start (no direct method) exit=$code ${out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(200)}")
+            traceStart("am_start_result", displayId, packageName, userId, " exit=$code component=$component")
             return code == 0
         }
         return try {
@@ -597,12 +666,64 @@ class ShellService(
             ) as Int
             if (!startedOk(result)) Log.w(TAG, "startActivityAsUser($packageName, user $userId) -> $result")
             note?.append("; direct start result=$result")
-            startedOk(result)
+            traceStart("direct_result", displayId, packageName, userId, " result=$result ok=${startedOk(result)}")
+            when {
+                startedOk(result) -> true
+                // Negative ActivityManager START_* = refused before launch: proved not launched,
+                // so the shell am-start test route cannot double-open. Positive non-ok codes
+                // (delivered-to-top etc.) may have launched: never retry those.
+                isSettings && result < 0 -> amStartSettings(displayId, packageName, userId, intent, note, "direct_result_$result")
+                else -> false
+            }
         } catch (t: Throwable) {
             Log.w(TAG, "startActivityAsUser threw after invoke; not retrying via am (double-open risk)", t)
             note?.append("; direct start threw ${brief(t)}; no am retry")
             false
         }
+    }
+
+    /**
+     * Build 95 test route (Settings only), inside the shell helper, before any Gadget retry.
+     * Callers invoke it ONLY when the primary route provably did not launch (no direct method,
+     * or a negative START_* result). Tries the action form, then the explicit resolved
+     * component, each exactly as specified; the second form runs only if the first failed
+     * AND no new task of the package appeared on the agent display or the main screen
+     * (otherwise it may have launched despite the error: stop, no double-open).
+     * No Display-0 fallback here: failure stays an explicit launch failure.
+     */
+    private fun amStartSettings(displayId: Int, packageName: String, userId: Int, intent: Intent, note: StringBuilder?, why: String): Boolean {
+        fun taskIds(): Set<Int> = taskIdsOn(displayId) + taskIdsOn(Display.DEFAULT_DISPLAY)
+        fun newPkgTask(before: Set<Int>): Boolean = runCatching {
+            (tasksOn(displayId) + tasksOn(Display.DEFAULT_DISPLAY)).any { t ->
+                TASK_INFO.getField("taskId").getInt(t) !in before && packageName in packagesOf(t)
+            }
+        }.getOrDefault(true) // unreadable = assume launched, never double-open
+        val forms = buildList {
+            add("action" to arrayOf("am", "start", "-a", "android.settings.SETTINGS",
+                "--display", "$displayId", "-f", "0x10000000", "--user", "$userId"))
+            intent.component?.let { c ->
+                add("explicit" to arrayOf("am", "start", "-n", c.flattenToShortString(),
+                    "--display", "$displayId", "-f", "0x10000000", "--user", "$userId"))
+            }
+        }
+        for ((form, cmd) in forms) {
+            val before = taskIds()
+            val (code, out) = sh(*cmd)
+            val clean = out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(240)
+            val errored = code != 0 || "Error:" in out || "Exception" in out
+            traceStart("am_settings_$form", displayId, packageName, userId,
+                " why=$why exit=$code errored=$errored cmd=${cmd.joinToString(" ")} out=$clean")
+            note?.append("; am_settings form=$form why=$why exit=$code errored=$errored $clean")
+            if (!errored) return true
+            if (newPkgTask(before)) {
+                note?.append("; am_settings stopped: new $packageName task appeared despite error (no double-open)")
+                traceStart("am_settings_launched_despite_error", displayId, packageName, userId, " form=$form")
+                return true // it launched; caller verification decides arrival, never re-start
+            }
+            // proved not launched: fall through to the next form
+        }
+        note?.append("; am_settings all forms failed, proved not launched; no display0 fallback")
+        return false
     }
 
     /** Build 68 (diagnosis of 06/12): see [ExceptionLine]. */
@@ -661,7 +782,13 @@ class ShellService(
     private fun settingsIntent(packageName: String, userId: Int, note: StringBuilder): Intent? {
         if (userId != myUser) return null
         val probe = Intent(android.provider.Settings.ACTION_SETTINGS)
-        val resolved = runCatching { context.packageManager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY) }.getOrNull() ?: return null
+        val resolved = runCatching { context.packageManager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY) }
+            .onFailure { Log.e(TAG, "build95 start stage=settings_resolve_threw uid=${Process.myUid()} pkg=$packageName user=$userId", it) }
+            .getOrNull() ?: run {
+                traceStart("settings_resolve_null", -1, packageName, userId); return null
+            }
+        traceStart("settings_resolved", -1, packageName, userId,
+            " owner=${resolved.activityInfo.packageName}/${resolved.activityInfo.name} match=${resolved.activityInfo.packageName == packageName}")
         if (resolved.activityInfo.packageName != packageName) return null
         note.append("; settings_component=${resolved.activityInfo.packageName}/${resolved.activityInfo.name}")
         return Intent(android.provider.Settings.ACTION_SETTINGS)
@@ -715,7 +842,7 @@ class ShellService(
     private fun restart(displayId: Int, packageName: String, userId: Int): Int = synchronized(launchLock) {
         startNote = null // Build 94: never report a stale note from a previous opening
         // 不是自己建的屏(含主屏)一律不动,更不能先结束进程
-        if (!ownDisplay(displayId)) return START_ERROR
+        if (!ownDisplay(displayId)) { startNote = "$packageName user $userId display $displayId; cold restart refused: not_own_display"; Log.w(TAG, "hint_cut stage=restart code=$START_ERROR token=not_own_display note=1"); return START_ERROR }
         if (isHomePackage(packageName)) { // Build 90: never force-stop/relaunch the launcher
             startNote = "$packageName user $userId display $displayId; refused: home/launcher is protected"
             return START_IN_USE_ON_MAIN
@@ -735,7 +862,7 @@ class ShellService(
         }
         val decision = try {
             // 别的任务正在 Mika 另一块屏上用它:绝不结束它的进程
-            if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) return START_IN_USE_BY_OTHER
+            if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) { startNote = "$packageName user $userId display $displayId; cold restart refused: in_use_by_other"; Log.w(TAG, "hint_cut stage=restart code=$START_IN_USE_BY_OTHER note=1"); return START_IN_USE_BY_OTHER }
             // 要从头开:上次任务留在主屏后面的那份是 Mika 自己留下的,先关掉,不算用户的状态
             dropKept(packageName, userId)
             val displayField = TASK_INFO.getField("displayId")
@@ -746,7 +873,7 @@ class ShellService(
             Log.e(TAG, "cannot inspect tasks; warm start instead of cold", t)
             ColdStart.WARM
         }
-        when (decision) {
+        val outcome = when (decision) {
             ColdStart.WARM -> start(displayId, packageName, userId, resolvedIntent, resolvedRoute).let { if (it == START_OK) START_OK_COLD_IGNORED else it }
             ColdStart.RESTART -> {
                 val user = if (userId == myUser) "current" else "$userId"
@@ -757,6 +884,9 @@ class ShellService(
                 start(displayId, packageName, userId, resolvedIntent, resolvedRoute)
             }
         }
+        // Build 95: every restart exit is named in logcat (token/presence only, no note text/secret).
+        Log.w(TAG, "hint_cut stage=restart code=$outcome note=${if (startNote.isNullOrBlank()) 0 else 1}")
+        return outcome
     }
 
     /** 在另一份用户里打开:只认 [appCopyUsers] 判为能用的那几份(私密空间、别人的用户一律不碰),规则见 [AppCopies]。 */
@@ -2028,14 +2158,37 @@ class ShellService(
      * same [AppCopies] rules as [startAppInUser] (usable, or startable and started first; private/paused/other
      * people's users are never touched).
      */
-    override fun startAppOnMainInUser(packageName: String, userId: Int): Int = synchronized(launchLock) {
+    override fun startAppOnMainInUser(packageName: String, userId: Int): Int {
+        val mark = traceMark()
+        val stack = Throwable().stackTrace.take(12).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" }
+        traceStart("main_begin", Display.DEFAULT_DISPLAY, packageName, userId,
+            " agentWindowsBefore=${agentWindowsDesc()} mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}] stack=$stack")
+        val code = try { synchronized(launchLock) { startAppOnMainInner(packageName, userId) } } catch (t: Throwable) {
+            Log.e(TAG, "build95 start stage=main_threw uid=${Process.myUid()} pkg=$packageName user=$userId", t)
+            traceStart("main_threw", Display.DEFAULT_DISPLAY, packageName, userId, " ex=${brief(t)}")
+            appendTraceToNote(packageName, userId, Display.DEFAULT_DISPLAY, mark); throw t
+        }
+        traceStart("main_end", Display.DEFAULT_DISPLAY, packageName, userId,
+            " code=$code agentWindowsAfter=${agentWindowsDesc()} mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}]")
+        appendTraceToNote(packageName, userId, Display.DEFAULT_DISPLAY, mark)
+        return code
+    }
+
+    private fun startAppOnMainInner(packageName: String, userId: Int): Int = synchronized(launchLock) {
+        startNote = null
         if (userId != myUser) {
             var list = try {
                 users()
             } catch (t: Throwable) {
                 Log.e(TAG, "cannot read users", t)
+                traceStart("main_users_threw", Display.DEFAULT_DISPLAY, packageName, userId, " ex=${brief(t)}")
+                startNote = "$packageName user $userId display 0; main cut=users_threw ${brief(t)}"
                 return START_ERROR
-            } ?: return START_ERROR
+            } ?: run {
+                traceStart("main_users_null", Display.DEFAULT_DISPLAY, packageName, userId)
+                startNote = "$packageName user $userId display 0; main cut=users_null"
+                return START_ERROR
+            }
             if (userId !in AppCopies.usable(myUser, list) && userId in AppCopies.startable(myUser, list)) {
                 startUser(userId)
                 list = runCatching { users() }.getOrNull() ?: list
@@ -2047,25 +2200,66 @@ class ShellService(
             }
         }
         if (runCatching { onOtherOwnDisplay(listOf(packageName), Display.DEFAULT_DISPLAY, userId) }.getOrDefault(false)) {
+            traceStart("main_in_use_by_other", Display.DEFAULT_DISPLAY, packageName, userId, " agentWindows=${agentWindowsDesc()}")
+            startNote = "$packageName user $userId display 0; main cut=in_use_by_other"
             return START_IN_USE_BY_OTHER
         }
-        val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
+        val note = StringBuilder("$packageName user $userId display 0")
+        val intent = launchIntent(packageName, userId, note) ?: settingsIntent(packageName, userId, note) ?: run {
+            traceStart("main_not_found", Display.DEFAULT_DISPLAY, packageName, userId, " note=$note")
+            startNote = "$note; main cut=not_found"
+            return START_NOT_FOUND
+        }
+        traceStart("main_resolved", Display.DEFAULT_DISPLAY, packageName, userId,
+            " route=${if (intent.action == android.provider.Settings.ACTION_SETTINGS) "ACTION_SETTINGS" else "launcher"} ${intentDesc(intent)} note=$note")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
-        val ok = try {
-            val start = taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
+        // am fallback when nothing was invoked yet (no direct method) or the invoke returned a
+        // negative refusal; an invoke that threw may already be launching: explicit error.
+        val start = runCatching {
+            taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
+        }.onFailure { traceStart("main_direct_method_missing", Display.DEFAULT_DISPLAY, packageName, userId, " ex=${brief(it)}") }.getOrNull()
+        // Build 95: one am route for main, via sh() so stdout/stderr (merged) land in the
+        // note instead of being discarded by exec(). Success needs exit 0 AND no Error/Exception
+        // in the output (am can exit 0 on a refused start).
+        fun amMain(why: String): Boolean {
+            val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
+            val target = intent.component?.let { arrayOf("-n", it.flattenToShortString()) }
+                ?: intent.action?.let { arrayOf("-a", it) }
+                ?: run { note.append("; main am why=$why cut=no_component_no_action"); return false }
+            val (exit, out) = sh("am", "start", *user, "--display", "${Display.DEFAULT_DISPLAY}", *target)
+            val clean = out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(300)
+            val errored = exit != 0 || "Error:" in out || "Exception" in out
+            traceStart("main_am_result", Display.DEFAULT_DISPLAY, packageName, userId,
+                " why=$why exit=$exit errored=$errored target=${target.joinToString(" ")} out=$clean")
+            note.append("; main am why=$why exit=$exit errored=$errored target=${target.joinToString(" ")} $clean")
+            return !errored
+        }
+        val ok = if (start == null) {
+            amMain("no_direct_method")
+        } else try {
             val result = start.invoke(
                 taskManager, null, ShellContext.SHELL_PACKAGE, null, intent, null, null, null,
                 0, 0, null, options, if (userId == myUser) USER_CURRENT else userId,
             ) as Int
-            if (!startedOk(result)) Log.w(TAG, "startActivityAsUser($packageName@u$userId, main screen) -> $result")
-            startedOk(result)
+            traceStart("main_direct_result", Display.DEFAULT_DISPLAY, packageName, userId, " result=$result ok=${startedOk(result)}")
+            note.append("; main direct result=$result")
+            when {
+                startedOk(result) -> true
+                // Build 95: startedOk==false without an exception still gets the am fallback,
+                // but only a negative START_* proves refusal before launch (same rule as
+                // startDirect/amStartSettings). A positive non-ok code may already have
+                // launched/delivered, so retrying it could double-open: no am there.
+                result < 0 -> amMain("direct_result_$result")
+                else -> { note.append("; main no am retry: positive non-ok result may have launched"); false }
+            }
         } catch (t: Throwable) {
-            Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
-            val component = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
-            val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
-            exec("am", "start", *user, "--display", "${Display.DEFAULT_DISPLAY}", "-n", component) == 0
+            Log.e(TAG, "startActivityAsUser main threw after invoke; no am retry (double-open risk)", t)
+            traceStart("main_direct_threw", Display.DEFAULT_DISPLAY, packageName, userId, " ex=${brief(t)}")
+            note.append("; main direct threw ${brief(t)}; no am retry")
+            false
         }
+        startNote = note.toString()
         if (ok) START_OK else START_ERROR
     }
 
@@ -2526,6 +2720,7 @@ class ShellService(
         private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
         private const val FLAG_OWN_FOCUS = 1 shl 14
         private const val FLAG_STEAL_TOP_FOCUS_DISABLED = 1 shl 16
+        private const val FLAG_ALLOWS_CONTENT_MODE_SWITCH = 1 shl 17 // Android 17+, requires PUBLIC+TRUSTED, excludes OWN_CONTENT_ONLY
 
         /**
          * 建虚拟屏用的标志。[trusted] 为 false 时去掉依赖可信屏的那几项:有的系统里 shell 没有
@@ -2543,6 +2738,13 @@ class ShellService(
             // 主屏的焦点窗口随之清空;STEAL_TOP_FOCUS_DISABLED(需同时有 OWN_FOCUS、TRUSTED)让它不抢主屏的焦点
             if (sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && trusted) {
                 flags = flags or FLAG_OWN_FOCUS or FLAG_STEAL_TOP_FOCUS_DISABLED
+            }
+            // Android 17 (API 37): ALLOWS_CONTENT_MODE_SWITCH requires PUBLIC+TRUSTED and
+            // must not combine with OWN_CONTENT_ONLY, so swap it in only on the trusted
+            // attempt; the untrusted retry keeps OWN_CONTENT_ONLY and never sets it.
+            // (Literal 37: compileSdk 36 has no constant for it yet.)
+            if (sdk >= 37 && trusted) {
+                flags = (flags and FLAG_OWN_CONTENT_ONLY.inv()) or FLAG_ALLOWS_CONTENT_MODE_SWITCH
             }
             return flags
         }

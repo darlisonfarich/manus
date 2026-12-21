@@ -1144,7 +1144,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * screen, which way a copy opened), in the link's log, where the owner can read it without a computer.
      */
     private fun noteStart(s: Session, name: String, args: JsonObject, outcome: GerIntentAttempt<JsonObject>? = null) {
-        if (name != "phone_launch_app" || s.main || s.link == null) return
+        if (name != "phone_launch_app" || s.link == null) return // build95: main openings traced too
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull ?: return
         val note = runCatching { s.shell.lastStartNote() }.getOrNull()?.takeIf { it.startsWith("$pkg ") }
         // Build 68 (diagnosis of 06/12): the note now carries every stage and exception of a copy's opening, so it is longer.
@@ -2484,7 +2484,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
          */
         const val ALWAYS_TRUSTED_SCREEN = true
         /** Build 68: the helper's note of one opening, in the link's log (stages and exceptions of a copy's start). */
-        const val NOTE_LOG_MAX = 1_200
+        const val NOTE_LOG_MAX = 2_000
         private const val MOVE_APPS_MAX = 8
         /** Review B, item 5: the app closed because the agent's window died with its helper; open it again. */
         const val APP_CLOSED_HELPER_LOST = "app_closed_helper_lost"

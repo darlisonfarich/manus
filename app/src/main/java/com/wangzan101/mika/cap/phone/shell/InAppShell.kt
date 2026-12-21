@@ -227,14 +227,23 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
         }
 
     private fun startOnPhone(packageName: String): Int {
-        val intent = mainLaunchIntent(packageName) ?: return ShellService.START_NOT_FOUND
+        // Build 95: in-app main route traced stage by stage (app uid, not helper 2000);
+        // action/component only, never extras/data.
+        Log.i(TAG, "build95 start stage=main_inapp_begin uid=${android.os.Process.myUid()} display=0 pkg=$packageName")
+        val intent = mainLaunchIntent(packageName) ?: run {
+            Log.w(TAG, "build95 start stage=main_inapp_not_found uid=${android.os.Process.myUid()} display=0 pkg=$packageName")
+            return ShellService.START_NOT_FOUND
+        }
+        Log.i(TAG, "build95 start stage=main_inapp_resolved uid=${android.os.Process.myUid()} display=0 pkg=$packageName " +
+            "action=${intent.action} component=${intent.component?.flattenToShortString()} flags=0x${intent.flags.toString(16)}")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         BackgroundLaunchTrace.note(context)
         return try {
             context.startActivity(intent)
+            Log.i(TAG, "build95 start stage=main_inapp_ok uid=${android.os.Process.myUid()} display=0 pkg=$packageName")
             ShellService.START_OK
         } catch (t: Throwable) {
-            Log.w(TAG, "startActivity on the phone's screen failed: ${t.javaClass.simpleName}")
+            Log.e(TAG, "build95 start stage=main_inapp_threw uid=${android.os.Process.myUid()} display=0 pkg=$packageName", t)
             ShellService.START_ERROR
         }
     }

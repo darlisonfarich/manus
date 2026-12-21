@@ -405,7 +405,7 @@ internal object GadgetPhoneActions {
         // fixed allowlisted token (display_refused/start_error), never free message text.
         val message = ((failedStep?.get("message") ?: raw["message"]) as? JsonPrimitive)?.content.orEmpty()
         val cause = ((failedStep?.get("cause") ?: raw["cause"]) as? JsonPrimitive)?.content
-            ?: LAUNCH_HINT_TOKENS.firstOrNull { "$it:" in message }
+            ?: LAUNCH_HINT_TOKENS.firstOrNull { "$it:" in message } // legacy fallback; structured cause above wins
         val reason = error?.content
         // Part of a batch already ran: whatever stopped the rest, Muse must reconcile instead of retrying.
         // Build 80: completed counts successes only. When the step results ride along they are the proof —
@@ -468,6 +468,10 @@ internal object GadgetPhoneActions {
             // Build 89: close_app refusals are named states, not executor failures: not-in-windows is a
             // precondition the caller fixes from status; not-closed/close-failed say read status first.
             reason in CLOSE_REFUSALS -> CommandResult.Err(ErrorCode.UNAVAILABLE, explained(reason!!))
+            // Build 95: main-screen launch outcomes are named states with a fixed explanation
+            // (+ the host's safe structured cause when present), never a bare executor_error.
+            reason in MAIN_LAUNCH_REFUSALS -> CommandResult.Err(ErrorCode.UNAVAILABLE,
+                explained(reason!!) + (cause?.takeIf { SAFE_CODE.matches(it) }?.let { "; cause=$it" } ?: ""))
             // Build 68 (owner, 06/12): the owner set which version of this app the agent uses; say which one to open.
             reason in VERSION_REFUSALS -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR, versionDetail(reason!!, (raw["useUser"] as? JsonPrimitive)?.intOrNull))
             // Build 80: the executor's own exception, named by type only (ToolDispatcher allowlists the class);
@@ -522,6 +526,8 @@ internal object GadgetPhoneActions {
     private const val USER_MAX = 100_000
 
     internal val CLOSE_REFUSALS = setOf("app_not_in_agent_windows", "app_not_closed", "close_failed")
+    internal val MAIN_LAUNCH_REFUSALS = setOf(
+        "app_open_on_virtual_display", "main_launch_failed", "main_launch_not_visible", "main_launch_unsupported")
     internal val MISSING_SOMETHING = setOf("copy_needs_helper", "copy_list_unreadable", "copy_unavailable", "app_closed_helper_lost")
 
     /** Fixed, ASCII, short: detail is cut at 200 characters by the dispatcher. */
@@ -542,6 +548,9 @@ internal object GadgetPhoneActions {
         "copy_user_not_allowed" to "that copy's user is not one the agent may open (private, paused or another person's); check phone.list_apps",
         "copy_on_main_unsupported" to "this build cannot open a copy on the owner's screen yet; open the copy in your window or ask the owner",
         "app_open_on_virtual_display" to "that app (or its copy) is already open in your window; it was not moved to the owner's screen",
+        "main_launch_failed" to "the phone refused to open that app on the owner's screen; read phone.status before retrying",
+        "main_launch_not_visible" to "that app was asked to open on the owner's screen but never became visible there",
+        "main_launch_unsupported" to "the helper could not run the main-screen opening; update/restart the helper and retry",
         // Build 74 (phone.close_app and keys).
         "app_not_in_agent_windows" to "that app (and user) is not open in any of your windows, so nothing was closed; see phone.status device.agentWindows",
         "app_not_closed" to "its window was released but the app still has a task in one of your windows; read phone.status before saying it closed",
@@ -564,7 +573,7 @@ internal object GadgetPhoneActions {
     /** `background_launch_blocked` when the host's own hint says Android blocked a start with no visible window; else the host code. */
     internal fun openNotReachedDetail(reason: String, cause: String?): String = when {
         cause?.contains(BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN) == true -> BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN
-        cause in LAUNCH_HINT_TOKENS -> "$reason: $cause"
+        cause != null && SAFE_CODE.matches(cause) -> "$reason: $cause" // Build 95: structured cause, not only 2 tokens
         else -> reason
     }
 

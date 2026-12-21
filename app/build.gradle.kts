@@ -19,8 +19,8 @@ android {
         minSdk = 30
         targetSdk = 35
         // versionName acompanha o número da build (91 = 0.1.91; instala por cima da 90); não deixar defasar.
-        versionCode = providers.gradleProperty("museManusVersionCode").orNull?.toInt() ?: 94
-        versionName = "0.1.94"
+        versionCode = providers.gradleProperty("museManusVersionCode").orNull?.toInt() ?: 95
+        versionName = "0.1.95"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "GIT_HASH", "\"$gitHash\"")
         // 关于页版本号后的 Beta 标记;出正式版时改成 false
