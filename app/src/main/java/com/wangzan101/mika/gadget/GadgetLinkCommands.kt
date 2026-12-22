@@ -12,6 +12,9 @@ import com.darlisonfarich.gadgetlink.commands.NowPlaying
 import com.darlisonfarich.gadgetlink.commands.ParamSpec
 import com.darlisonfarich.gadgetlink.commands.ParamType
 import com.darlisonfarich.gadgetlink.commands.PhoneMacro
+import com.darlisonfarich.gadgetlink.commands.Reconcile
+import com.darlisonfarich.gadgetlink.commands.RunBatch
+import com.darlisonfarich.gadgetlink.commands.StreamControl
 import java.io.File
 import kotlinx.coroutines.runBlocking
 
@@ -22,7 +25,9 @@ import kotlinx.coroutines.runBlocking
  *  - linktest.* (ping/echo_verify/response_size_probe, sem efeito no aparelho);
  *  - phone.status, phone.get_tree, phone.get_screenshot (virtual/main);
  *  - phone.open_app (virtual/main), phone.tap, phone.volume (nível com read-back);
- *  - phone.now_playing e phone.macro (motor do módulo gadgetlink sobre o host fino).
+ *  - phone.now_playing e phone.macro (motor do módulo gadgetlink sobre o host fino);
+ *  - grupo B: phone.media, phone.wake, phone.unlock (só credencial local), phone.touch_overlays,
+ *    phone.reconcile (leitura da auditoria), phone.run_batch (allowlist atômica), phone.stream_start/stop.
  * Nada de SMS, contatos, saúde ou chamadas: não há spec, não há handler, não há rota.
  * As specs phone.* reusam os metadados do PhoneCatalog (ver GadgetPhoneReadCommands).
  *
@@ -87,6 +92,36 @@ object GadgetLinkCommands {
             },
             NowPlaying.spec(reader = { host.nowPlaying() }, note = note),
             PhoneMacro.spec(device = { host.macroDevice() }, note = note),
+            // Grupo B (mídia/tela/sistema): motores existentes, gate fail-closed do despachante+host.
+            GadgetPhoneReadCommands.specFromStub("phone.media", immediate = true) { params ->
+                CommandResult.Ok(host.media(GadgetPhoneReadCommands.str(params, "action").orEmpty()))
+            },
+            GadgetPhoneReadCommands.specFromStub("phone.wake") {
+                CommandResult.Ok(runBlocking { host.wake() })
+            },
+            // Sem parâmetros: unlock só pela credencial local configurada (DeviceAccess).
+            GadgetPhoneReadCommands.specFromStub("phone.unlock") {
+                CommandResult.Ok(runBlocking { host.unlock() })
+            },
+            GadgetPhoneReadCommands.specFromStub("phone.touch_overlays", immediate = true) { params ->
+                CommandResult.Ok(host.touchOverlays(
+                    GadgetPhoneReadCommands.bool(params, "show_touches"),
+                    GadgetPhoneReadCommands.bool(params, "pointer_location"),
+                ))
+            },
+            GadgetPhoneReadCommands.specFromStub("phone.reconcile", immediate = true) { params ->
+                host.checkAccess(writes = false)
+                val audit = auditFile(context)
+                val lines = listOf(File(audit.path + ".1"), audit)
+                    .filter { it.isFile }.flatMap { runCatching { it.readLines() }.getOrDefault(emptyList()) }
+                CommandResult.Ok(Reconcile.lookup(params, lines))
+            },
+            GadgetPhoneReadCommands.specFromStub("phone.run_batch") { params ->
+                val device = host.macroDevice()
+                CommandResult.Ok(RunBatch.execute(params) { name, args -> device.act(name, args) })
+            },
+            StreamControl.startSpec(start = { args -> GadgetStream.start(host, args) }, note = note),
+            StreamControl.stopSpec(stop = { GadgetStream.stop() }, note = note),
         )
         return CommandCatalog(LinkTestCommands.all() + phone)
     }

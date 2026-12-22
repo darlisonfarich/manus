@@ -413,6 +413,96 @@ class GadgetPhoneHost private constructor(private val app: Context) {
         pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
     }.getOrNull()?.takeIf { it.isNotBlank() }
 
+    // ------------------------------------------------- grupo B: sistema/mídia
+
+    /** phone.wake: só acorda a tela principal pelo motor DeviceAccess; não desbloqueia. */
+    suspend fun wake(): JsonObject {
+        checkAccess(writes = true)
+        val r = (app as MikaApp).deviceAccess.access.wake()
+        return deviceResult(r)
+    }
+
+    /**
+     * phone.unlock: SOMENTE credencial configurada localmente no aparelho (DeviceAccess:
+     * interruptor remoto local + credencial do cofre local + trava de tentativa). Nenhum
+     * parâmetro é aceito — senha digitada/remota não existe nesta rota. [authorized]
+     * reconfere o portão do link durante todo o fluxo (fail-closed).
+     */
+    suspend fun unlock(): JsonObject {
+        checkAccess(writes = true)
+        val r = (app as MikaApp).deviceAccess.access.unlock(authorized = {
+            runCatching { checkAccess(writes = true) }.isSuccess
+        })
+        return deviceResult(r)
+    }
+
+    private fun deviceResult(r: com.wangzan101.mika.core.device.DeviceAccessResult): JsonObject = buildJsonObject {
+        put("ok", r.status in setOf("awake", "unlocked", "state"))
+        put("status", r.status)
+        put("enabled", r.enabled)
+        put("credentialConfigured", r.credentialConfigured)
+        put("attemptBlocked", r.attemptBlocked)
+        put("performedUnlock", r.performedUnlock)
+        r.state?.let { st ->
+            put("screenOn", st.interactive); put("locked", st.keyguardShowing || st.deviceLocked)
+            put("secure", st.secure); put("helper", st.helperAvailable)
+        }
+    }
+
+    /**
+     * phone.touch_overlays: só show_touches/pointer_location (settings system), via ajudante,
+     * com read-back. Nenhuma outra setting é alcançável — nomes são constantes, nunca entrada.
+     */
+    fun touchOverlays(showTouches: Boolean?, pointerLocation: Boolean?): JsonObject {
+        checkAccess(writes = showTouches != null || pointerLocation != null)
+        val shell = PhoneServices.of(app).hub.shell.value ?: unavailable("helper_required")
+        fun setting(name: String, value: Boolean?): Boolean {
+            if (value != null) {
+                val r = runCatching { shell.runCommand("settings put system $name ${if (value) 1 else 0}") }
+                    .getOrElse { unavailable("touch_overlays_failed") }
+                if (r.getInt("exitCode", -1) != 0) unavailable("touch_overlays_failed")
+            }
+            val r = runCatching { shell.runCommand("settings get system $name") }
+                .getOrElse { unavailable("touch_overlays_failed") }
+            if (r.getInt("exitCode", -1) != 0) unavailable("touch_overlays_failed")
+            return r.getString("output")?.trim() == "1"
+        }
+        return buildJsonObject {
+            put("ok", true)
+            put("show_touches", setting("show_touches", showTouches))
+            put("pointer_location", setting("pointer_location", pointerLocation))
+        }
+    }
+
+    /**
+     * Um frame JPEG da tela virtual p/ o stream (lado curto <=540). Null = pular frame
+     * (sem display, tela protegida ou mutex ocupado por comando — stream nunca bloqueia toque).
+     * Reconfere o portão a cada frame: gate fechou, lança e o stream para.
+     */
+    suspend fun streamFrameJpeg(quality: Int): ByteArray? {
+        checkAccess(writes = true)
+        if (!screenMutex.tryLock()) return null
+        try {
+            val screen = virtual?.takeIf { it.hasDisplay } ?: return null
+            if (screen.peek().protected) return null
+            val png = screen.screenshotPng() ?: return null
+            val bmp = BitmapFactory.decodeByteArray(png, 0, png.size) ?: return null
+            try {
+                val short = minOf(bmp.width, bmp.height)
+                val scaled = if (short > 540) {
+                    val f = 540f / short
+                    Bitmap.createScaledBitmap(bmp, (bmp.width * f).toInt().coerceAtLeast(1),
+                        (bmp.height * f).toInt().coerceAtLeast(1), true)
+                } else bmp
+                try {
+                    val out = ByteArrayOutputStream()
+                    scaled.compress(Bitmap.CompressFormat.JPEG, quality.coerceIn(1, 85), out)
+                    return out.toByteArray()
+                } finally { if (scaled !== bmp) scaled.recycle() }
+            } finally { bmp.recycle() }
+        } finally { screenMutex.unlock() }
+    }
+
     // ------------------------------------------------------------------ macro
 
     /**

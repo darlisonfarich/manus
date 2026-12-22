@@ -41,12 +41,43 @@ object StreamControl {
                 quality = ((params["quality"] as? JsonPrimitive)?.longOrNull ?: 70).toInt().coerceIn(1, 85),
                 leaseMs = ((params["lease_ms"] as? JsonPrimitive)?.longOrNull ?: 120_000).coerceIn(5_000, 3_600_000),
             )
+            validate(args)
             val out = start(args)
             runCatching { note("phone: $START ok fps=${args.fps} lease_ms=${args.leaseMs}") }
             CommandResult.Ok(out)
         } catch (e: CommandException) { CommandResult.Err(e.code, e.detail) }
         catch (e: Exception) { CommandResult.Err(ErrorCode.EXECUTOR_ERROR, "stream_start_failed") }
     }
+
+    /** Gate fail-closed do destino: wss sempre; ws só loopback/LAN privada. Segredo HMAC >=16B
+     *  obrigatório fora de loopback. Nunca inclui url/segredo em erro ou log. */
+    fun validate(args: StartArgs) {
+        val uri = runCatching { java.net.URI(args.url) }.getOrNull()
+            ?: throw CommandException(ErrorCode.EXECUTOR_ERROR, "stream_url_invalid")
+        val host = uri.host?.lowercase() ?: throw CommandException(ErrorCode.EXECUTOR_ERROR, "stream_url_invalid")
+        if (uri.userInfo != null) throw CommandException(ErrorCode.EXECUTOR_ERROR, "stream_url_invalid")
+        val loopback = host == "localhost" || host == "::1" || host.startsWith("127.")
+        val privateLan = loopback || host.startsWith("10.") || host.startsWith("192.168.") ||
+            Regex("172\\.(1[6-9]|2\\d|3[01])\\..*").matches(host) || host.endsWith(".local")
+        when (uri.scheme?.lowercase()) {
+            "wss" -> Unit
+            "ws" -> if (!privateLan) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "stream_ws_public_denied")
+            else -> throw CommandException(ErrorCode.EXECUTOR_ERROR, "stream_url_invalid")
+        }
+        val secret = args.secretB64
+        if (secret == null) {
+            if (!loopback) throw CommandException(ErrorCode.LOCAL_GATE_DENIED, "stream_secret_required")
+        } else {
+            val bytes = runCatching { java.util.Base64.getUrlDecoder().decode(secret) }.getOrNull()
+                ?: throw CommandException(ErrorCode.EXECUTOR_ERROR, "stream_secret_invalid")
+            if (bytes.size < 16) throw CommandException(ErrorCode.EXECUTOR_ERROR, "stream_secret_invalid")
+            bytes.fill(0)
+        }
+    }
+
+    /** Host seguro p/ resposta/log (sem path/query/segredo). */
+    fun safeHost(url: String): String =
+        runCatching { java.net.URI(url).host }.getOrNull()?.take(128) ?: "unknown"
 
     fun stopSpec(
         stop: () -> JsonObject,
