@@ -12,6 +12,7 @@ import com.darlisonfarich.gadgetlink.commands.NowPlaying
 import com.darlisonfarich.gadgetlink.commands.ParamSpec
 import com.darlisonfarich.gadgetlink.commands.ParamType
 import com.darlisonfarich.gadgetlink.commands.PhoneMacro
+import com.darlisonfarich.gadgetlink.commands.PhoneTaskCommands
 import java.io.File
 import kotlinx.coroutines.runBlocking
 
@@ -87,7 +88,7 @@ object GadgetLinkCommands {
             },
             NowPlaying.spec(reader = { host.nowPlaying() }, note = note),
             PhoneMacro.spec(device = { host.macroDevice() }, note = note),
-        )
+        ) + PhoneTaskCommands.specs(GadgetTaskEngine(context))
         return CommandCatalog(LinkTestCommands.all() + phone)
     }
 
