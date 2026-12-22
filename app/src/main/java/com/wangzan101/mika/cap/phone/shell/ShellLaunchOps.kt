@@ -214,28 +214,33 @@ internal fun ShellService.verifyOnVirtual(
 /** Pos-lancamento p/ link/share/system: algum handler visivel na virtual, nenhum na principal. */
 internal fun ShellService.verifyHandlersOnVirtual(
     displayId: Int, handlers: Collection<String>, mainVisibleBefore: Set<Int>,
-    virtualVisibleBefore: Set<Int> = emptySet(), allowNoVirtual: Boolean = false,
+    virtualVisibleBefore: Set<Int> = emptySet(),
 ): Int {
     var stableOk = 0
     val deadline = System.currentTimeMillis() + 10_000
     while (System.currentTimeMillis() < deadline) {
         val newOnMain = runCatching { mainVisibleTaskIds() - mainVisibleBefore }.getOrElse { return START_LAUNCH_UNKNOWN }
-        var anyMain = false; var anyVirtualVisible = false
+        var anyMain = false
         for (h in handlers) {
             val rows = runCatching { targetRowsAnyUser(h) }.getOrElse { return START_LAUNCH_UNKNOWN }
             if (rows.any { it.displayId == Display.DEFAULT_DISPLAY }) anyMain = true
-            if (rows.any { it.displayId == displayId && it.visible }) anyVirtualVisible = true
         }
         if (anyMain || newOnMain.isNotEmpty()) {
             MikaLog.e(TAG, "virtual launch LEAK: handlers=$handlers anyMain=$anyMain newVisibleOnMain=$newOnMain; do-not-retry")
             return START_LEAKED_TO_MAIN
         }
-        // Chooser/resolver na virtual (pacote fora dos handlers) tambem e pouso.
-        val chooserOnVirtual = runCatching { visibleTaskIds(displayId) - virtualVisibleBefore }
-            .getOrElse { return START_LAUNCH_UNKNOWN }.isNotEmpty()
-        if (anyVirtualVisible || chooserOnVirtual || allowNoVirtual) {
-            if (++stableOk >= 80) return START_OK
-        } else stableOk = 0
+        // Identidade: sucesso so com task NOVA visivel na virtual (handler ou
+        // chooser, id fora do snapshot anterior). Handler velho ja visivel,
+        // acao silenciosa sem pouso nao aprovam: fail-closed
+        // ate timeout -> START_LAUNCH_UNKNOWN (nao-retry).
+        val virtualVisibleNow = runCatching { visibleTaskIds(displayId) }
+            .getOrElse { return START_LAUNCH_UNKNOWN }
+        val handlerRows = handlers.flatMap { h -> runCatching { targetRowsAnyUser(h) }.getOrElse { return START_LAUNCH_UNKNOWN } }
+        when (VirtualLaunchGuard.handlerPostLaunch(handlerRows, Display.DEFAULT_DISPLAY, displayId, virtualVisibleBefore, virtualVisibleNow)) {
+            VirtualLaunchGuard.PostLaunch.OK -> if (++stableOk >= 80) return START_OK
+            VirtualLaunchGuard.PostLaunch.LEAKED_TO_MAIN -> return START_LEAKED_TO_MAIN
+            VirtualLaunchGuard.PostLaunch.NO_TASK_YET -> stableOk = 0
+        }
         Thread.sleep(25)
     }
     return START_LAUNCH_UNKNOWN
@@ -510,7 +515,7 @@ internal fun ShellService.launchSystemAction(displayId: Int, intent: Intent, asM
         MikaLog.w(TAG, "startActivityAsUser(${intent.action}) refused as shell", t)
         false
     }
-    if (asShell) return verifyHandlersOnVirtual(displayId, handlers, mainVisibleBefore, virtualVisibleBefore, allowNoVirtual = true)
+    if (asShell) return verifyHandlersOnVirtual(displayId, handlers, mainVisibleBefore, virtualVisibleBefore)
     if (asMika == null) return START_ERROR
     // 安卓 14 起 PendingIntent 的发出方要明说允许它从后台启动页面
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -518,7 +523,7 @@ internal fun ShellService.launchSystemAction(displayId: Int, intent: Intent, asM
     }
     return try {
         asMika.send(context, 0, null, null, null, null, options.toBundle())
-        verifyHandlersOnVirtual(displayId, handlers, mainVisibleBefore, virtualVisibleBefore, allowNoVirtual = true)
+        verifyHandlersOnVirtual(displayId, handlers, mainVisibleBefore, virtualVisibleBefore)
     } catch (t: Throwable) {
         MikaLog.w(TAG, "sending ${intent.action} as Mika failed", t)
         START_ERROR

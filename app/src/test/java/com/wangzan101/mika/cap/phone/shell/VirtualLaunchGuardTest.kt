@@ -27,7 +27,7 @@ class VirtualLaunchGuardTest {
     }
 
     @Test fun postLaunchOkOnlyOnVirtual() {
-        assertEquals(VirtualLaunchGuard.PostLaunch.OK, VirtualLaunchGuard.postLaunch(listOf(row(virtual, true)), main, virtual))
+        assertEquals(VirtualLaunchGuard.PostLaunch.OK, VirtualLaunchGuard.postLaunch(listOf(row(virtual, true, 1)), main, virtual))
         assertEquals(VirtualLaunchGuard.PostLaunch.NO_TASK_YET, VirtualLaunchGuard.postLaunch(emptyList(), main, virtual))
         // Task velha atrás na virtual não aprova sucesso.
         assertEquals(VirtualLaunchGuard.PostLaunch.NO_TASK_YET, VirtualLaunchGuard.postLaunch(listOf(row(virtual)), main, virtual))
@@ -45,7 +45,7 @@ class VirtualLaunchGuardTest {
         // Visível na virtual mas outra task atrás na principal: ainda vazamento.
         assertEquals(
             VirtualLaunchGuard.PostLaunch.LEAKED_TO_MAIN,
-            VirtualLaunchGuard.postLaunch(listOf(row(virtual, true), row(main)), main, virtual),
+            VirtualLaunchGuard.postLaunch(listOf(row(virtual, true, 1), row(main)), main, virtual),
         )
         // Só restou atrás na principal: também não é sucesso virtual.
         assertEquals(
@@ -66,5 +66,25 @@ class VirtualLaunchGuardTest {
         // Clone 999 na principal = vazamento/recusa igual.
         assertEquals(VirtualLaunchGuard.PreLaunch.IN_USE_ON_MAIN,
             VirtualLaunchGuard.preLaunch(listOf(row(main, false, 9, 999)), main))
+    }
+
+    @Test fun postLaunchUnreadableIdentityNeverApproves() {
+        assertEquals(VirtualLaunchGuard.PostLaunch.NO_TASK_YET,
+            VirtualLaunchGuard.postLaunch(listOf(row(virtual, true, -1)), main, virtual))
+        assertEquals(VirtualLaunchGuard.PostLaunch.NO_TASK_YET,
+            VirtualLaunchGuard.postLaunch(listOf(row(virtual, true, 0)), main, virtual, emptySet(), setOf(0)))
+    }
+
+    @Test fun handlerRequiresNewVisibleTaskOnVirtual() {
+        // Sem pouso (system silencioso) nao aprova; handler velho visivel nao aprova.
+        assertEquals(VirtualLaunchGuard.PostLaunch.NO_TASK_YET,
+            VirtualLaunchGuard.handlerPostLaunch(emptyList(), main, virtual, setOf(7), setOf(7)))
+        assertEquals(VirtualLaunchGuard.PostLaunch.NO_TASK_YET,
+            VirtualLaunchGuard.handlerPostLaunch(listOf(row(virtual, true, 7)), main, virtual, setOf(7), setOf(7)))
+        // Task nova visivel na virtual aprova; handler na principal vaza.
+        assertEquals(VirtualLaunchGuard.PostLaunch.OK,
+            VirtualLaunchGuard.handlerPostLaunch(listOf(row(virtual, true, 8)), main, virtual, setOf(7), setOf(7, 8)))
+        assertEquals(VirtualLaunchGuard.PostLaunch.LEAKED_TO_MAIN,
+            VirtualLaunchGuard.handlerPostLaunch(listOf(row(main, false, 8, 999)), main, virtual, setOf(7), setOf(7, 8)))
     }
 }

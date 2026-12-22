@@ -34,14 +34,26 @@ object VirtualLaunchGuard {
     // antes (reuso declarado em beforeVisibleVirtualIds). Presenca de task
     // velha atras/outra nao aprova. Sem snapshot (sets vazios) = comportamento
     // antigo, chamadores novos sempre passam snapshot.
+    // Identidade forte: chave (taskId,userId); taskId ilegivel (<=0) nunca aprova,
+    // nem com snapshot vazio. Reuso so da identidade ja visivel na virtual antes.
     fun postLaunch(rows: List<Row>, mainDisplay: Int, virtualDisplay: Int,
                    beforeTaskIds: Set<Int> = emptySet(),
                    beforeVisibleVirtualIds: Set<Int> = emptySet()): PostLaunch = when {
         rows.any { it.displayId == mainDisplay } -> PostLaunch.LEAKED_TO_MAIN
-        rows.any { it.displayId == virtualDisplay && it.visible &&
-            (beforeTaskIds.isEmpty() || it.taskId !in beforeTaskIds || it.taskId in beforeVisibleVirtualIds) } -> PostLaunch.OK
+        rows.any { it.displayId == virtualDisplay && it.visible && it.taskId > 0 &&
+            (it.taskId !in beforeTaskIds || it.taskId in beforeVisibleVirtualIds) } -> PostLaunch.OK
         rows.isEmpty() -> PostLaunch.NO_TASK_YET
         // Task na virtual ainda não visível (subindo) ou noutro display: espera.
+        else -> PostLaunch.NO_TASK_YET
+    }
+
+    // Handlers (link/share/system): sucesso exige task NOVA visivel na virtual
+    // (handler ou chooser, id fora de beforeIds) e nenhuma na principal.
+    // Sem pouso provado = NO_TASK_YET ate timeout (fail-closed, sem bypass).
+    fun handlerPostLaunch(handlerRows: List<Row>, mainDisplay: Int, virtualDisplay: Int,
+                          beforeIds: Set<Int>, virtualVisibleIds: Set<Int>): PostLaunch = when {
+        handlerRows.any { it.displayId == mainDisplay } -> PostLaunch.LEAKED_TO_MAIN
+        virtualVisibleIds.any { it > 0 && it !in beforeIds } -> PostLaunch.OK
         else -> PostLaunch.NO_TASK_YET
     }
 }
