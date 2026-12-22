@@ -56,6 +56,17 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <!-- 语音通话:通话期间后台持麦走麦克风型前台服务；安卓 12 以下免提切换要改音频路由(普通权限,安装即授)。 -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <!-- gadget-link:配对窗口打开时前台服务保持 BLE 广播和 GATT 连接(用户在另一台手机上操作 Muse App) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- gadget-link:BLE 配对广播和 GATT server。安卓 12 起是运行时权限「附近设备」,只在用户点「Abrir pareamento」时请求;11 及以前装上即有 -->
+    <uses-permission
+        android:name="android.permission.BLUETOOTH"
+        android:maxSdkVersion="30" />
+    <uses-permission
+        android:name="android.permission.BLUETOOTH_ADMIN"
+        android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.POST_PROMOTED_NOTIFICATIONS" />
@@ -112,6 +123,14 @@
         android:name="android.hardware.location.gps"
         android:required="false" />
 
+    <!-- 蓝牙只用于 gadget-link 配对,不是必需:没有蓝牙的设备照常安装 -->
+    <uses-feature
+        android:name="android.hardware.bluetooth"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.bluetooth_le"
+        android:required="false" />
+
     <!-- list_apps 列出可启动的 App;解析系统权限框所在的包,用于判断「被切走」 -->
     <queries>
         <intent><action android:name="android.telecom.InCallService" /></intent>
@@ -161,9 +180,13 @@
         <package android:name="moe.shizuku.privileged.api" />
     </queries>
 
+    <!-- hasFragileUserData: o desinstalador do sistema oferece "manter os dados do app"; marcado, a reinstalação
+         com a mesma assinatura volta com tudo, inclusive o pareamento do gadget-link. allowBackup continua false:
+         tokens do aparelho não vão para backup na nuvem. -->
     <application
         android:name=".MikaApp"
         android:allowBackup="false"
+        android:hasFragileUserData="true"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
@@ -634,6 +657,31 @@
         <receiver android:name=".task.TriggerAlarmReceiver" android:exported="false" />
 
         <receiver android:name=".teach.TeachReceiver" android:exported="false" />
+
+        <!-- gadget-link: Muse Gadget 的 BLE 配对窗口,配完或超时自己关 -->
+        <service
+            android:name=".gadget.GadgetLinkService"
+            android:exported="false"
+            android:foregroundServiceType="connectedDevice" />
+
+        <!-- gadget-link:配对后保持手机在 Muse 注册(Noise 隧道),用户在 Diagnostics 里开关 -->
+        <!-- Tipo specialUse (não connectedDevice): o link é só internet; no Android 14+ connectedDevice recusa subir sem uma
+             permissão de Bluetooth/Wi-Fi/NFC concedida na hora, e a retomada no boot não consegue pedir. specialUse pode subir
+             do BOOT_COMPLETED. START_STICKY + stopWithTask=false: sobrevive a fechar a tela e a sair dos recentes. -->
+        <service
+            android:name=".gadget.GadgetConnectService"
+            android:exported="false"
+            android:stopWithTask="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keeps this phone registered with the user's own Muse over a private outbound connection, so the user's assistant can run phone commands while the app screen is closed" />
+        </service>
+
+        <!-- LinkKeepAlive: alarme exato que acorda o celular mesmo no Doze e roda a reconexão parada pelo sono -->
+        <receiver android:name=".gadget.LinkWatchdogReceiver" android:exported="false" />
+        <!-- LinkKeepAlive: JobScheduler persistido, acorda e religa o link se devia estar de pé -->
+        <service android:name=".gadget.LinkRescueJobService" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 
 </manifest>

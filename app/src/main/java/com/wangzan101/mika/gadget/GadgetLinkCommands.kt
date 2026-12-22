@@ -1,0 +1,122 @@
+package com.wangzan101.mika.gadget
+
+import android.content.Context
+import com.darlisonfarich.gadgetlink.commands.CommandCatalog
+import com.darlisonfarich.gadgetlink.commands.CommandDispatcher
+import com.darlisonfarich.gadgetlink.commands.CommandResult
+import com.darlisonfarich.gadgetlink.commands.CommandSpec
+import com.darlisonfarich.gadgetlink.commands.InvokeAuditLog
+import com.darlisonfarich.gadgetlink.commands.LinkTestCommands
+import com.darlisonfarich.gadgetlink.commands.LocalGate
+import com.darlisonfarich.gadgetlink.commands.NowPlaying
+import com.darlisonfarich.gadgetlink.commands.ParamSpec
+import com.darlisonfarich.gadgetlink.commands.ParamType
+import com.darlisonfarich.gadgetlink.commands.PhoneMacro
+import java.io.File
+import kotlinx.coroutines.runBlocking
+
+/**
+ * Catálogo e despachante do Gadget Link (adaptador fino, migração 2026-12-22).
+ *
+ * Catálogo FECHADO — só isto é anunciado/despachável:
+ *  - linktest.* (ping/echo_verify/response_size_probe, sem efeito no aparelho);
+ *  - phone.status, phone.get_tree, phone.get_screenshot (virtual/main);
+ *  - phone.open_app (virtual/main), phone.tap, phone.volume (nível com read-back);
+ *  - phone.now_playing e phone.macro (motor do módulo gadgetlink sobre o host fino).
+ * Nada de SMS, contatos, saúde ou chamadas: não há spec, não há handler, não há rota.
+ * As specs phone.* reusam os metadados do PhoneCatalog (ver GadgetPhoneReadCommands).
+ *
+ * Portão fail-closed ([gate], explícito no despachante): quitRequested ou link
+ * desligado nega TUDO; phone.* exige ainda controle ligado e, para escrever, escrita
+ * liberada. O host reconfere o mesmo portão a cada operação/passo de macro.
+ */
+object GadgetLinkCommands {
+    private const val WAIT_SHOWN_MS = 20L
+    private const val PREFS = "gadget_link"
+    private const val KEY_STUBS = "link_measure_stubs"
+
+    /**
+     * Flag histórica da medição de stubs. O catálogo fino não anuncia stub nenhum
+     * (só comandos implementados), então ela não muda o anunciado; mantida para a UI.
+     */
+    fun measureStubs(context: Context): Boolean =
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean(KEY_STUBS, false)
+
+    fun setMeasureStubs(context: Context, on: Boolean) {
+        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean(KEY_STUBS, on).commit()
+    }
+
+    fun auditFile(context: Context) = File(context.applicationContext.filesDir, "gadgetlink/link-invoke-audit.log")
+
+    /** Catálogo fechado do link. [lease] é aceito por compatibilidade e não é usado. */
+    internal fun catalog(context: Context, lease: Any? = null): CommandCatalog {
+        val host = GadgetPhoneHost.of(context)
+        val note: (String) -> Unit = { GadgetLink.log(it) }
+        val phone = GadgetPhoneReadCommands.specs(host, note) + listOf(
+            GadgetPhoneReadCommands.specFromStub(
+                "phone.open_app",
+                optional = mapOf(
+                    "cold" to ParamSpec(ParamType.BOOLEAN, "Restart the app first (default false, virtual only)."),
+                    "target" to ParamSpec(ParamType.STRING, "virtual (default, the agent window) or main (the owner's screen)"),
+                ),
+            ) { params ->
+                CommandResult.Ok(runBlocking {
+                    host.openApp(
+                        GadgetPhoneReadCommands.str(params, "package").orEmpty(),
+                        GadgetPhoneReadCommands.bool(params, "cold") ?: false,
+                        GadgetPhoneReadCommands.str(params, "target") ?: "virtual",
+                    )
+                })
+            },
+            GadgetPhoneReadCommands.specFromStub(
+                "phone.tap",
+                optional = mapOf(
+                    "ref" to ParamSpec(ParamType.STRING, "Element identifier from phone.get_tree (virtual only)"),
+                    "snapshotId" to ParamSpec(ParamType.STRING, "Snapshot identifier corresponding to ref"),
+                    "x" to ParamSpec(ParamType.INTEGER, "Normalized X [0-999]"),
+                    "y" to ParamSpec(ParamType.INTEGER, "Normalized Y [0-999]"),
+                    "clicks" to ParamSpec(ParamType.INTEGER, "Tap count [1-2]"),
+                    "screen" to GadgetPhoneReadCommands.screenParam,
+                ),
+            ) { params -> CommandResult.Ok(runBlocking { host.tap(params) }) },
+            GadgetPhoneReadCommands.specFromStub("phone.volume", immediate = true) { params ->
+                CommandResult.Ok(host.volume(
+                    GadgetPhoneReadCommands.int(params, "level"),
+                    GadgetPhoneReadCommands.str(params, "direction"),
+                ))
+            },
+            NowPlaying.spec(reader = { host.nowPlaying() }, note = note),
+            PhoneMacro.spec(device = { host.macroDevice() }, note = note),
+        )
+        return CommandCatalog(LinkTestCommands.all() + phone)
+    }
+
+    /** Portão local explícito, fail-closed. Motivo curto vai no detail do local_gate_denied. */
+    fun gate(context: Context): LocalGate {
+        val app = context.applicationContext
+        return LocalGate { command ->
+            when {
+                GadgetPhoneAccess.quitRequested(app) -> "app stopped (quit requested)"
+                !GadgetLink.linkEnabled(app) -> "link disabled"
+                command.name.startsWith("phone.") && !GadgetPhoneAccess.controlEnabled(app) ->
+                    "phone control disabled"
+                command.name.startsWith("phone.") && command.writes && !GadgetPhoneAccess.writesEnabled(app) ->
+                    "phone writes disabled"
+                else -> null
+            }
+        }
+    }
+
+    /** Despachante com o portão acima e auditoria local fora do caminho do comando. */
+    fun dispatcher(context: Context, catalog: CommandCatalog): CommandDispatcher {
+        val audit = InvokeAuditLog(auditFile(context))
+        return CommandDispatcher(catalog, gate(context), audit = { entry ->
+            audit.append(entry)
+            GadgetLink.log("link: invoke ${entry.command} ${entry.outcome} ${entry.durationMs}ms" +
+                (if (entry.waitMs >= WAIT_SHOWN_MS) " wait=${entry.waitMs}ms" else "") +
+                if (entry.deduplicated) " (dedup)" else "")
+        }, onHandlerException = { command, e ->
+            GadgetLink.log("link: invoke $command threw ${e.javaClass.simpleName}")
+        })
+    }
+}

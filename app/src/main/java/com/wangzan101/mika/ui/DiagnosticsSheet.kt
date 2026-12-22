@@ -23,6 +23,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -50,14 +53,16 @@ import com.wangzan101.mika.about.ui.AboutCopy
 fun DiagnosticsSheet(load: () -> String, onDismiss: () -> Unit) {
     val c = MikaTheme.colors
     val context = LocalContext.current
-    // 打开那一刻收一次;之后状态再变也不换,用户看到的就是要复制的
-    val text by produceState<String?>(null) {
+    // 打开那一刻收一次;之后状态再变也不换,用户看到的就是要复制的。
+    // Exceção: os controles do gadget-link pedem recoleta (reload) para o estado do pareamento aparecer no texto.
+    var generation by remember { mutableIntStateOf(0) }
+    val text by produceState<String?>(null, generation) {
         value = withContext(Dispatchers.IO) {
             runCatching(load).getOrElse { Diagnostics.sanitize("${Diagnostics.HEADER}\n(failed to collect: ${it.javaClass.simpleName})\n") }
         }
     }
     MikaSheet(onDismissRequest = onDismiss) {
-        Column(Modifier.fillMaxWidth().navigationBarsPadding().padding(start = 16.dp, end = 16.dp, bottom = 16.dp).testTag("diagnostics-sheet")) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).navigationBarsPadding().padding(start = 16.dp, end = 16.dp, bottom = 16.dp).testTag("diagnostics-sheet")) {
             Text(AboutCopy.DIAGNOSTICS_TITLE, style = MikaType.Title, color = c.ink)
             Text(AboutCopy.DIAGNOSTICS_NOTE, Modifier.padding(top = 2.dp), style = MikaType.Caption, color = c.ink3)
             Box(
@@ -81,6 +86,7 @@ fun DiagnosticsSheet(load: () -> String, onDismiss: () -> Unit) {
                     Modifier.weight(1f).testTag("diagnostics-share"), kind = ButtonKind.Tonal, enabled = ready,
                 )
             }
+            GadgetLinkControls(reload = { generation++ })
         }
     }
 }

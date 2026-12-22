@@ -24,6 +24,11 @@ class BootRestoreReceiver : BootRestoreHandler() {
         if (restart && !com.wangzan101.mika.diag.CrashGuard.crashLoop) (context.applicationContext as com.wangzan101.mika.MikaApp).mcp.ensureRunning()
         // AI 电话之前设置过:把通话运行时拉起来,内置助手恢复连接后它会自动重做开机后丢掉的那一步。
         // 更新不换开机编号:本次开机已设置好的也要拉起来
+        // gadget-link:开机或本应用更新后,把用户留着开启的 Muse 链接自动连回(没配对或已手动断开就不动;失败只记日志,不挡开机流程)
+        if (restart) {
+            val reason = if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) "update" else "boot"
+            runCatching { com.wangzan101.mika.gadget.GadgetLink.resumeLinkAfterBoot(context, reason) }
+        }
         if (restart) {
             val access = com.wangzan101.mika.calls.CallTelecomAccess(context.applicationContext)
             if (access.preparedOnEarlierBoot() || access.ready()) (context.applicationContext as com.wangzan101.mika.MikaApp).calls
