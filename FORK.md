@@ -16,8 +16,8 @@ Mudar qualquer um quebra atualização por cima, pareamento ou dados salvos:
 | Block Store (pareamento Gadget Link) | `muse_manus_gadget_link_v1` |
 | Helper no aparelho | `/data/local/tmp/muse-manus` |
 | Secrets de assinatura (CI) | `MUSE_MANUS_KEYSTORE_B64`, `MUSE_MANUS_KEYSTORE_PASSWORD`, `MUSE_MANUS_KEY_ALIAS`, `MUSE_MANUS_KEY_PASSWORD` (env de build: `MUSE_MANUS_KEYSTORE_FILE` + as três acima) |
-| Artefatos de CI | `muse-manus-debug-apk`, `muse-manus-unsigned-universal`, `muse-manus-project-signed-release-apk` |
-| Releases / update check | `darlisonfarich/manus` (GitHub Releases) |
+| Artefatos de CI | `muse-manus-debug-apk`, `muse-manus-unsigned-universal` (PR); APK assinado **não** sobe como artefato — só check de cert/applicationId + sha256 no log |
+| Releases / update check | `darlisonfarich/manus` (GitHub Releases); tag `build-<n>-<sha>`, asset único `muse-manus-<n>-<sha>.apk` (`<n>`=versionCode, `<sha>`=commit curto) — `pickAsset` só aceita esse padrão, sem inventar URL |
 | Nome exibido | `Manus` (debug lado a lado: `Manus Dev`) |
 
 ## Regras do fork
@@ -25,6 +25,8 @@ Mudar qualquer um quebra atualização por cima, pareamento ou dados salvos:
 - **Assinatura:** release só é assinado com a chave do projeto quando os secrets
   `MUSE_MANUS_*` estão presentes (CI fora de PR). Sem secrets, o release sai
   `*-unsigned.apk` e o fluxo debug continua — PR de fork nunca recebe a chave.
+- **minSdk = 30** (piso do fork/POCO, Android 11+; herdado 29 do upstream foi elevado na F0 — aparelho abaixo disso não é alvo).
+- **CI não entrega assinado:** build assinado existe só para o check de compatibilidade (cert pinado + applicationId + sha256 no log) e é apagado no job; nenhum artefato assinado é publicado. Unsigned universal em PR continua.
 - **versionCode:** padrão 97 no `app/build.gradle.kts`, sobrescrevível com
   `-PmuseManusVersionCode=<n>` apenas para `>= 97` (build recusa menor; a única
   exceção é o 96 sintético do check de update do CI, com
@@ -34,7 +36,7 @@ Mudar qualquer um quebra atualização por cima, pareamento ou dados salvos:
   `2606cffcbb001a8d63b0f64eaad713cc4f537ec6389de8cdd0a921838822f855` e
   `applicationId com.darlisonfarich.musemanus` nos dois APKs — chave errada nos
   secrets reprova no CI, não na instalação.
-- **Backup:** `allowBackup=false` (como o fork era; decisão de privacidade do dono).
+- **Backup:** `allowBackup=false` — padrão seguro adotado na fundação (recomendação dos revisores), **não** decisão nova do dono; fica até ele decidir o contrário.
   Conversa/memória/pareamento não vão para backup/migração em claro.
 - **Assinatura upstream desativada:** `signReleaseApks`/`mikaRelease*` removidos;
   se as propriedades aparecerem, o build falha alto. Só assina a chave do projeto

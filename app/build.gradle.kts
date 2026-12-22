@@ -34,7 +34,7 @@ android {
 
     defaultConfig {
         applicationId = "com.darlisonfarich.musemanus"
-        minSdk = 29
+        minSdk = 30 // fork floor: POCO/Android 11+ (FORK.md)
         targetSdk = 35
         versionCode = museManusVersionCode
         versionName = "0.1.$museManusVersionCode"

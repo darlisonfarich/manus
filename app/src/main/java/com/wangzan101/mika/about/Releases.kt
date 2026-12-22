@@ -37,11 +37,9 @@ data class ReleaseInfo(
 object Releases {
     private val json = Json { ignoreUnknownKeys = true }
 
-    /**
-     * 发布里除了全架构的 `Mika-v<版本>.apk`,还可能有只带某个架构原生库的包,名字以 `-<后缀>.apk` 结尾。
-     * 键是 Android 的 ABI 名,值是附件名后缀。
-     */
-    private val ABI_APK_SUFFIX = mapOf("arm64-v8a" to "arm64")
+    // Fork convention (FORK.md): tag build-<versionCode>-<sha>, sole asset
+    // muse-manus-<versionCode>-<sha>.apk. Anything else is not a Manus update.
+    internal val FORK_ASSET = Regex("""^muse-manus-(\d+)-([0-9a-f]{7,40})\.apk$""")
 
     /** 发布里的一个附件。检查更新走发布页兜底时,附件信息从网页里读出来,字段和 API 的一致。 */
     internal data class ReleaseAsset(val name: String, val url: String, val size: Long? = null, val digest: String? = null)
@@ -67,11 +65,7 @@ object Releases {
         )
     }
 
-    /**
-     * 从发布页兜底查到的版本:只有 tag,更新说明为空(说明只在 API 里)。
-     * [assets] 为 null 表示附件页无法读取，此时按 Mika 的固定命名推测全架构包地址。
-     * 已读取附件页时，只提供列表里与设备兼容的包。
-     */
+    /** Page fallback: only a listed fork asset is offered; never invent a URL. */
     internal fun fromPage(tag: String, assets: List<ReleaseAsset>?, deviceAbis: List<String>, releasesUrl: String): ReleaseInfo {
         val base = releasesUrl.trimEnd('/')
         val apk = assets?.let { pickAsset(it, deviceAbis) }
@@ -82,33 +76,21 @@ object Releases {
             notes = "",
             date = null,
             pageUrl = "$base/tag/$tag",
-            apkUrl = apk?.url ?: if (assets == null) "$base/download/$tag/Mika-$tag.apk" else null,
+            apkUrl = apk?.url,
             apkSize = apk?.size,
             apkDigest = apk?.digest,
             apkListKnown = assets != null,
         )
     }
 
-    /**
-     * 本机支持某个架构、发布里又有这个架构的专用包时取专用包(更小);否则取全架构包。
-     * 只有别的架构的专用包时不取(装不上),这时打开发布页。
-     */
-    internal fun pickAsset(assets: List<ReleaseAsset>, deviceAbis: List<String>): ReleaseAsset? {
-        val apks = assets.filter { it.name.endsWith(".apk", ignoreCase = true) }
-        fun named(suffix: String) = apks.firstOrNull { it.name.endsWith("-$suffix.apk", ignoreCase = true) }
-        val forDevice = deviceAbis.firstNotNullOfOrNull { abi -> ABI_APK_SUFFIX[abi]?.let(::named) }
-        val universal = apks.firstOrNull { a -> ABI_APK_SUFFIX.values.none { a.name.endsWith("-$it.apk", ignoreCase = true) } }
-        return forDevice ?: universal
-    }
+    /** Only the fork asset convention is installable; deviceAbis kept for call-site compat. */
+    internal fun pickAsset(assets: List<ReleaseAsset>, deviceAbis: List<String>): ReleaseAsset? =
+        assets.firstOrNull { FORK_ASSET.matches(it.name) }
 
-    /** 比较已选 APK 对本机的适配程度，与附件选择使用相同的 ABI 优先顺序。 */
     internal fun apkPreference(url: String?, deviceAbis: List<String>): Int {
         if (url == null) return 0
         val name = url.substringBefore('?').substringBefore('#').substringAfterLast('/')
-        val suffix = ABI_APK_SUFFIX.values.firstOrNull { name.endsWith("-$it.apk", ignoreCase = true) }
-            ?: return 1
-        val index = deviceAbis.indexOfFirst { ABI_APK_SUFFIX[it] == suffix }
-        return if (index < 0) 0 else deviceAbis.size - index + 1
+        return if (FORK_ASSET.matches(name)) 1 else 0
     }
 
     private fun JsonObject.toAsset(): ReleaseAsset? {

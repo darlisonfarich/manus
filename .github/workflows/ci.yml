@@ -84,6 +84,10 @@ jobs:
       MUSE_MANUS_SIGNING_CONFIGURED: ${{ github.event_name != 'pull_request' && github.repository == 'darlisonfarich/manus' && secrets.MUSE_MANUS_KEYSTORE_B64 != '' && secrets.MUSE_MANUS_KEYSTORE_PASSWORD != '' && secrets.MUSE_MANUS_KEY_ALIAS != '' && secrets.MUSE_MANUS_KEY_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v7
+      - name: Fork identity lock + compat-check negative tests
+        run: |
+          bash tools/ci/check-fork-identity.sh
+          bash tools/ci/test-check-compat.sh
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -171,15 +175,10 @@ jobs:
             "$RUNNER_TEMP/apk-update-check/older.apk" \
             "$RUNNER_TEMP/apk-update-check/newer.apk" \
             "$debug_apk"
+          echo "signed newer.apk sha256 (log only, not uploaded/deliverable):"
+          sha256sum "$RUNNER_TEMP/apk-update-check/newer.apk"
           rm -f "$RUNNER_TEMP/apk-update-check/older.apk" "$RUNNER_TEMP/apk-update-check/newer.apk"
-      - name: Upload project-signed release APK
-        if: ${{ env.MUSE_MANUS_SIGNING_CONFIGURED == 'true' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: muse-manus-project-signed-release-apk
-          path: app/build/outputs/apk/release/*-universal-release.apk
-          retention-days: 7
-          if-no-files-found: ignore
+          rm -f app/build/outputs/apk/release/*-universal-release.apk
 
   relay:
     name: relay (Go)
