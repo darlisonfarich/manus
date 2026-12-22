@@ -78,6 +78,8 @@ jobs:
     name: app (Android)
     runs-on: ubuntu-latest
     timeout-minutes: 55
+    env:
+      MUSE_MANUS_SIGNING_CONFIGURED: ${{ github.event_name != 'pull_request' && secrets.MUSE_MANUS_KEYSTORE_B64 != '' && secrets.MUSE_MANUS_KEYSTORE_PASSWORD != '' && secrets.MUSE_MANUS_KEY_ALIAS != '' && secrets.MUSE_MANUS_KEY_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -109,6 +111,62 @@ jobs:
             app/build/test-results/testDebugUnitTest
             app/build/reports/tests/testDebugUnitTest
             app/build/reports/lint-results-debug.html
+          retention-days: 7
+          if-no-files-found: ignore
+
+      # Fork Manus: publica o APK debug como artefato após build bem-sucedido.
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: muse-manus-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          retention-days: 7
+          if-no-files-found: ignore
+      - name: Build unsigned release for device validation
+        if: github.event_name == 'pull_request'
+        run: ./gradlew :app:assembleRelease --stacktrace
+      - name: Upload unsigned universal APK for Ship
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: muse-manus-unsigned-universal
+          path: app/build/outputs/apk/release/*universal*unsigned*.apk
+          if-no-files-found: error
+          retention-days: 7
+      # The project key is optional so fork PRs and repositories without secrets retain the debug flow.
+      # Signing env vars are read by the fork signingConfig in app/build.gradle.kts; upstream
+      # signReleaseApks stays inert here (its mikaRelease* properties are never set in this CI).
+      - name: Build and check project-signed update APKs
+        if: ${{ env.MUSE_MANUS_SIGNING_CONFIGURED == 'true' }}
+        env:
+          MUSE_MANUS_KEYSTORE_B64: ${{ secrets.MUSE_MANUS_KEYSTORE_B64 }}
+          MUSE_MANUS_KEYSTORE_PASSWORD: ${{ secrets.MUSE_MANUS_KEYSTORE_PASSWORD }}
+          MUSE_MANUS_KEY_ALIAS: ${{ secrets.MUSE_MANUS_KEY_ALIAS }}
+          MUSE_MANUS_KEY_PASSWORD: ${{ secrets.MUSE_MANUS_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          keystore="$RUNNER_TEMP/muse-manus-project.jks"
+          cleanup() { rm -f "$keystore"; }
+          trap cleanup EXIT
+          printf '%s' "$MUSE_MANUS_KEYSTORE_B64" | base64 --decode > "$keystore"
+          chmod 600 "$keystore"
+          export MUSE_MANUS_KEYSTORE_FILE="$keystore"
+          ./gradlew :app:assembleRelease -PmuseManusVersionCode=96 --stacktrace
+          mkdir -p "$RUNNER_TEMP/apk-update-check"
+          cp app/build/outputs/apk/release/*-universal-release.apk "$RUNNER_TEMP/apk-update-check/older.apk"
+          ./gradlew :app:assembleRelease -PmuseManusVersionCode=97 --stacktrace
+          cp app/build/outputs/apk/release/*-universal-release.apk "$RUNNER_TEMP/apk-update-check/newer.apk"
+          bash tools/ci/check-apk-update-compatibility.sh \
+            "$RUNNER_TEMP/apk-update-check/older.apk" \
+            "$RUNNER_TEMP/apk-update-check/newer.apk" \
+            app/build/outputs/apk/debug/*universal*debug*.apk
+          rm -f "$RUNNER_TEMP/apk-update-check/older.apk" "$RUNNER_TEMP/apk-update-check/newer.apk"
+      - name: Upload project-signed release APK
+        if: ${{ env.MUSE_MANUS_SIGNING_CONFIGURED == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: muse-manus-project-signed-release-apk
+          path: app/build/outputs/apk/release/*-universal-release.apk
           retention-days: 7
           if-no-files-found: ignore
 
