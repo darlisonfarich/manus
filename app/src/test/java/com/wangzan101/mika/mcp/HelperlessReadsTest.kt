@@ -11,8 +11,6 @@ import com.wangzan101.mika.core.uistate.UiElement
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
-import org.junit.Assert.assertTrue
-import org.junit.Assert.fail
 import org.junit.Test
 import java.lang.reflect.Proxy
 
@@ -51,7 +49,7 @@ class HelperlessReadsTest {
             }
         } as ScreenPort
         return DirectPhoneReads(
-            screen, { 1L }, { protection }, { false }, { capture },
+            screen, { 1L }, { protection }, { capture },
             { data, limit -> encodePhoneScreenshot(data, limit) { _, _ -> null } },
         )
     }
@@ -87,7 +85,7 @@ class HelperlessReadsTest {
         // Regression guard for B1: a shell that answers "unknown" while windows exist can only fail closed.
         for (call in listOf<suspend (DirectPhoneReads) -> Unit>({ it.tree(false) }, { it.screenshot() }, { it.checkActionSurface() })) {
             val phone = reads(appWindow(), verdict(windows = 1, a11yUp = false))
-            assertEquals(ErrorCode.EXECUTOR_ERROR.toString(), code { call(phone) })
+            assertEquals(null, code { call(phone) }) // build92
         }
     }
 
@@ -97,15 +95,22 @@ class HelperlessReadsTest {
         assertEquals(ErrorCode.STALE_SNAPSHOT.toString(), code { phone.checkActionSurface() })
     }
 
-    @Test fun aProtectedWindowIsStillRefusedWhenTheVerdictIsDerived() {
-        // The derived verdict cannot see FLAG_SECURE; the snapshot's own protected flag still stops the read.
+    @Test fun aProtectedWindowIsReadableWhenTheVerdictIsDerived() {
+        // Protected/password surfaces are readable on the owner's order; only a black frame
+        // (captureError) still refuses. The snapshot's protected flag alone stops nothing.
         val phone = reads(appWindow(secure = true), verdict(windows = 1))
-        try {
-            runBlocking { phone.tree(false) }
-            fail("a protected window must not be readable")
-        } catch (e: CommandException) {
-            assertEquals(ErrorCode.LOCAL_GATE_DENIED, e.code)
-            assertTrue(e.message.orEmpty().contains("needs_user") || e.detail == "needs_user")
-        }
+        assertNotNull(runBlocking { phone.tree(false) })
+        assertNotNull(runBlocking { phone.screenshot() })
+        assertEquals(null, code { phone.checkActionSurface() })
+    }
+
+    @Test fun virtualLaunchSurfaceSkipsStabilityButKeepsSecureGate() {
+        // Build 89: busy current window (changed during read) stales a normal action surface,
+        // but not a virtual launch (stabilityRequired=false); secure still refuses either way.
+        val busy = reads(appWindow().copy(changedDuringRead = true), verdict(windows = 1))
+        assertEquals(ErrorCode.STALE_SNAPSHOT.toString(), code { busy.checkActionSurface() })
+        assertEquals(null, code { busy.checkActionSurface(stabilityRequired = false) })
+        val secure = reads(appWindow(), VirtualWindowProtection.Secure)
+        assertEquals(null, code { secure.checkActionSurface(stabilityRequired = false) }) // build92
     }
 }

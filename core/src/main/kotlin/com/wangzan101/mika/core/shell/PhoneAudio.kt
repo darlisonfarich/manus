@@ -30,7 +30,7 @@ object PhoneAudio {
     }
 
     /** KeyEvent.KEYCODE_MEDIA_*: o mesmo número no Android. */
-    private val MEDIA = mapOf("play_pause" to 85, "stop" to 86, "next" to 87, "previous" to 88)
+    private val MEDIA = mapOf("play_pause" to 85, "stop" to 86, "next" to 87, "previous" to 88, "play" to 126, "pause" to 127)
 
     /** Exatamente um de `level` (inteiro 0–100) e `direction` (up, down, mute). */
     fun volume(args: JsonObject): Plan {
@@ -79,6 +79,22 @@ object PhoneAudio {
     /** O percentual que o índice [index] representa na faixa [min]..[max]. */
     fun percent(index: Int, min: Int, max: Int): Int =
         if (max <= min) 0 else ((index - min) * 100.0 / (max - min)).roundToInt().coerceIn(0, 100)
+
+    /** Build 88: fallback shell quando AudioManager recusa (SecurityException: DND sem
+     * notification-policy / HyperOS) — antes funcionava, com DND ligado passou a executor_error.
+     * `cmd media volume` roda como shell (helper), fora dessa trava. Stream 3 = MUSIC. */
+    fun shellFallback(plan: Plan, min: Int, max: Int): String? = when (plan) {
+        is Plan.SetLevel -> "cmd media volume --stream 3 --set ${index(plan.percent, min, max)}"
+        is Plan.Step -> when (plan.direction) {
+            Direction.UP -> "cmd media volume --stream 3 --adj raise"
+            Direction.DOWN -> "cmd media volume --stream 3 --adj lower"
+            Direction.MUTE -> "cmd media volume --stream 3 --adj mute"
+        }
+        else -> null
+    }
+    /** Recusa do AudioManager que merece fallback (não erro de argumento). */
+    fun needsShellFallback(errorClass: String): Boolean =
+        errorClass in setOf("SecurityException", "IllegalStateException")
 
     /** O que vai para o diário: só o pedido, em vocabulário fixo. */
     fun audited(plan: Plan): String = when (plan) {

@@ -97,7 +97,7 @@ class ToolDispatcherAccuracyTest {
         val s = FakeScreen().apply { result = ActionResult.Failed("app_in_use_by_user") }
         val r = toolDispatcher(s).execute(call("phone_launch_app", """{"package":"com.x"}"""))
         assertEquals("app_in_use_by_user", r.content.s("error"))
-        assertTrue("hand_to_user" in r.content.s("message"))
+        assertTrue("no longer blocks" in r.content.s("message"))
     }
 
     private class TypingScreen(val v: Verification?) : ScreenPort by FakeScreen() {

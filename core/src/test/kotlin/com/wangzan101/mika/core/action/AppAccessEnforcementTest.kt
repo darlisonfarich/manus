@@ -77,8 +77,8 @@ class AppAccessEnforcementTest {
         val executor = ActionExecutor(toolDispatcher(screen), OperationGuards(), null, gate = {},
             recorder = ActionRecorder(com.wangzan101.mika.core.record.RunSink.NONE), autonomous = true)
         val outcome = executor.run(Part.ToolCall("tap", "phone_tap", """{"x":100,"y":100}"""), Origin.Model(1))
-        assertTrue("$outcome", outcome is ActionOutcome.Refused)
-        assertEquals("app_blocked", (outcome as ActionOutcome.Refused).code)
+        // Build 91: sem gate local — entrar em app "bloqueado" não recusa mais.
+        assertTrue("$outcome", outcome is ActionOutcome.Ran)
     }
 
     /** 单步被应用权限挡住时,结果要交给模型继续判断,不能把整次任务当成异常结束。 */

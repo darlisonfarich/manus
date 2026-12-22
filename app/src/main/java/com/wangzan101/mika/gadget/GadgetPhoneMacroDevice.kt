@@ -36,7 +36,7 @@ internal class GadgetPhoneMacroDevice(
     }
 
     override fun act(command: String, args: JsonObject): CommandResult {
-        val internal = PhoneCatalog.MIKA[command] ?: error("macro step outside the phone catalog")
+        val internal = PhoneCatalog.MIKA[command] ?: if (command == GadgetPhoneActions.CLOSE_APP) GadgetPhoneActions.CLOSE_APP_HOST else error("macro step outside the phone catalog")
         val readMs = lastReadMs.also { lastReadMs = -1L }
         val start = clockMs()
         val raw = runBlocking { call(internal, args) }

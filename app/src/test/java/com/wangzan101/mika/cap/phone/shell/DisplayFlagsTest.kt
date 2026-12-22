@@ -22,6 +22,7 @@ class DisplayFlagsTest {
     private val touchFeedbackDisabled = 1 shl 13
     private val ownFocus = 1 shl 14
     private val stealTopFocusDisabled = 1 shl 16
+    private val allowsContentModeSwitch = 1 shl 17
 
     private val base = public or ownContentOnly or supportsTouch or rotatesWithContent or destroyContentOnRemoval
 
@@ -56,6 +57,19 @@ class DisplayFlagsTest {
     @Test fun olderSystemsKeepTheBaseFlagsEitherWay() {
         assertEquals(base, ShellService.displayFlags(sdk = 32, trusted = true))
         assertEquals(base, ShellService.displayFlags(sdk = 32, trusted = false))
+    }
+
+    @Test fun android17TrustedSwapsOwnContentOnlyForContentModeSwitch() {
+        val flags = ShellService.displayFlags(sdk = 37, trusted = true)
+        assertEquals(allowsContentModeSwitch, flags and allowsContentModeSwitch)
+        assertEquals(0, flags and ownContentOnly)
+        assertEquals(trusted, flags and trusted)
+        // Untrusted retry on 17: no content-mode-switch (needs TRUSTED), OWN_CONTENT_ONLY stays.
+        val untrusted = ShellService.displayFlags(sdk = 37, trusted = false)
+        assertEquals(0, untrusted and allowsContentModeSwitch)
+        assertEquals(ownContentOnly, untrusted and ownContentOnly)
+        // Android 16 trusted: unchanged, no content-mode-switch bit.
+        assertEquals(0, ShellService.displayFlags(sdk = 36, trusted = true) and allowsContentModeSwitch)
     }
 
     @Test fun onlySecurityExceptionGetsTheFallback() {

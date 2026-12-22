@@ -128,7 +128,9 @@ class ShellService(
 
     private fun createVirtualDisplay(surface: Surface, width: Int, height: Int, dpi: Int, trusted: Boolean): Int {
         val flags = displayFlags(Build.VERSION.SDK_INT, trusted)
+        Log.i(TAG, "build95 createVirtualDisplay uid=${Process.myUid()} sdk=${Build.VERSION.SDK_INT} trustedAttempt=$trusted flags=0x${flags.toString(16)}")
         val vd = displayManager.createVirtualDisplay("mika-agent", width, height, dpi, surface, flags)
+        Log.i(TAG, "build95 createVirtualDisplay ok display=${vd.display.displayId} displayFlags=0x${vd.display.flags.toString(16)} trusted=${vd.display.flags and DISPLAY_FLAG_TRUSTED != 0}")
         val id = vd.display.displayId
         synchronized(displays) { displays[id] = vd }
         setFullscreenWindowingMode(id)
@@ -280,8 +282,8 @@ class ShellService(
     }
 
     /**
-     * 先确认用户没在主屏用这个 App:若它在主屏有可见的任务就不启动(返回 [START_IN_USE_ON_MAIN]),
-     * 否则系统会把用户正在看的界面挪走或打断。Build 68:主屏上只在后台的任务先关掉(和最近任务里划掉一样),见 [MainScreenClaim]。
+     * Build 89:用户在主屏用着这个 App 也不拒绝——可见/刚用过/在播的任务整个挪到 Mika 的屏(状态保留),
+     * 主屏上只在后台的任务先关掉(和最近任务里划掉一样),见 [MainScreenClaim]。
      * 再解析启动入口(包里有些 Activity 是跳板,直接启动会立刻跳走、只在虚拟屏留下空任务),
      * 以 shell 包名调用 IActivityTaskManager.startActivityAsUser,带 ActivityOptions.setLaunchDisplayId。
      * 占用只看本来那份(Mika 所在用户里的):用户在主屏用着装在别的用户里的那份时,不挡这一份。
@@ -293,36 +295,134 @@ class ShellService(
      * [userId] 是 Mika 自己的用户时按原来的方式启动(USER_CURRENT、包管理器给的入口);别的用户先在那份用户里查启动入口,
      * 再以那份用户启动,接口不可用时退回 `am start --user`。
      */
-    private fun start(displayId: Int, packageName: String, userId: Int): Int = synchronized(launchLock) {
-        startNote = null
-        if (!ownDisplay(displayId)) return START_ERROR
-        val claim = try {
-            val claim = mainScreenClaim(packageName, userId)
-            if (claim is MainScreenClaim.InUse) {
-                startNote = "$packageName user $userId: main screen in use (${claim.why})"
-                return if (claim.why == MainScreenClaim.IN_USE_VISIBLE) START_IN_USE_ON_MAIN else START_USED_ON_MAIN
-            }
-            if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) return START_IN_USE_BY_OTHER
-            claim as MainScreenClaim.Free
+    // Build 95 instrumentation only: one trace line per stage, no behaviour change.
+    // Never log intent extras/data/URIs (may carry secrets); action/component/flags only.
+    // Bounded ring so the agent can recover the trace via lastStartNote() (hint/link log)
+    // without logcat access; lines carry no extras/data/URIs/secrets (see intentDesc).
+    private val startTrace = ArrayDeque<String>()
+    // Build 96: diagnostics must NEVER kill a launch. Every instrumentation helper below is
+    // runCatching-wrapped end to end, and traceStart takes its extra as a lambda so even
+    // evaluating the interpolated snapshot (agentWindowsDesc/tasksSeen/displayTrusted/...)
+    // happens inside the guard, not at the call site before it.
+    private fun traceStart(stage: String, displayId: Int, packageName: String, userId: Int, extra: () -> String = { "" }) {
+        runCatching {
+            val line = "build95 start stage=$stage uid=${Process.myUid()} pid=${Process.myPid()} " +
+                "display=$displayId pkg=$packageName user=$userId" + runCatching { extra() }.getOrDefault(" extra_unreadable")
+            runCatching { Log.i(TAG, line) }
+            synchronized(startTrace) { startTrace.addLast(line); while (startTrace.size > 120) startTrace.removeFirst() }
+        }
+    }
+    private fun traceMark(): Int = runCatching { synchronized(startTrace) { startTrace.size } }.getOrDefault(0)
+    private fun appendTraceToNote(packageName: String, userId: Int, displayId: Int, mark: Int) {
+        runCatching {
+            val lines = synchronized(startTrace) { startTrace.drop(mark.coerceAtMost(startTrace.size)) }
+            if (lines.isEmpty()) return@runCatching
+            val base = startNote?.takeIf { it.startsWith("$packageName ") }
+                ?: "$packageName user $userId display $displayId"
+            startNote = base.take(200) + "; build95_trace=" + lines.joinToString(" | ").takeLast(1500) + "; note=" + base.drop(200).take(400)
+        }
+    }
+    private fun intentDesc(intent: Intent?): String = runCatching {
+        if (intent == null) "intent=null" else
+            "intent{action=${intent.action} component=${intent.component?.flattenToShortString()} " +
+            "pkg=${intent.`package`} categories=${intent.categories} flags=0x${intent.flags.toString(16)}}"
+    }.getOrDefault("intent=unreadable")
+    private fun agentWindowsDesc(): String = runCatching {
+        actedDisplays().sorted().joinToString(",", "[", "]") { "display$it:${tasksSeen(it)}" }
+    }.getOrDefault("[unreadable]")
+
+    private fun start(displayId: Int, packageName: String, userId: Int, preResolved: Intent? = null, preRoute: LaunchRoute? = null): Int {
+        // Real call stack + ATM task snapshot at the open_app instant (logcat: helper uid,
+        // ShellService.start, ActivityTaskManager tasks). Stack is class/method only.
+        val mark = traceMark()
+        val stack = runCatching { Throwable().stackTrace.take(12).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" } }.getOrDefault("")
+        traceStart("begin", displayId, packageName, userId) {
+            " preResolved=${preResolved != null} preRoute=$preRoute agentWindowsBefore=${agentWindowsDesc()} " +
+            "mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}] displayTrusted=${displayTrusted(displayId)} stack=$stack" }
+        val code = try {
+            synchronized(launchLock) { startInner(displayId, packageName, userId, preResolved, preRoute) }
         } catch (t: Throwable) {
-            // 看不清主屏状态时宁可不启动,也不冒险打扰用户
-            Log.e(TAG, "cannot inspect main-screen tasks", t)
-            startNote = "$packageName user $userId: cannot inspect main-screen tasks: ${brief(t)}"
+            Log.e(TAG, "build95 start stage=threw uid=${Process.myUid()} display=$displayId pkg=$packageName user=$userId " +
+                "agentWindowsAfter=${agentWindowsDesc()}", t)
+            traceStart("threw", displayId, packageName, userId) { " ex=${brief(t)}" }
+            appendTraceToNote(packageName, userId, displayId, mark)
+            throw t
+        }
+        traceStart("end", displayId, packageName, userId) {
+            " code=$code agentWindowsAfter=${agentWindowsDesc()}" }
+        appendTraceToNote(packageName, userId, displayId, mark)
+        return code
+    }
+
+    private fun startInner(displayId: Int, packageName: String, userId: Int, preResolved: Intent? = null, preRoute: LaunchRoute? = null): Int = synchronized(launchLock) {
+        startNote = null
+        if (!ownDisplay(displayId)) {
+            traceStart("refused_not_own_display", displayId, packageName, userId) { " actedDisplays=${actedDisplays()}" }
             return START_ERROR
         }
+        traceStart("own_display_ok", displayId, packageName, userId)
+        // Build 90: never claim/move/close (or launch over) the home/launcher task.
+        if (isHomePackage(packageName)) {
+            startNote = "$packageName user $userId display $displayId; refused: home/launcher is protected"
+            Log.w(TAG, "refused to open home/launcher $packageName on display $displayId")
+            return START_IN_USE_ON_MAIN
+        }
+        // Build 94: resolve the single launch intent ONCE, before claim/move/close (TOCTOU: the
+        // route checked is the route launched). NOT_FOUND is still only enforced at launch time,
+        // so a kept/moved task can resume without a launcher entry.
+        val resolveNote = StringBuilder()
+        val resolvedIntent = preResolved ?: launchIntent(packageName, userId, resolveNote)
+            ?: settingsIntent(packageName, userId, resolveNote)
+        val resolvedRoute = preRoute ?: LaunchRoute.decide(
+            hasLauncher = resolvedIntent != null && resolvedIntent.action != android.provider.Settings.ACTION_SETTINGS,
+            isSettingsOwner = resolvedIntent?.action == android.provider.Settings.ACTION_SETTINGS)
+        traceStart("resolved", displayId, packageName, userId) {
+            " route=$resolvedRoute ${intentDesc(resolvedIntent)} resolveNote=$resolveNote" }
+        // Build 89: in use on the main screen never refuses. The claim says which of its tasks there are moved to
+        // this window (visible / just used / playing, state intact) and which background ones are closed.
+        // Unreadable main-screen state no longer fails closed either: try the opening anyway.
+        val claim = try {
+            if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) { startNote = "$packageName user $userId display $displayId; start refused: in_use_by_other"; Log.w(TAG, "hint_cut stage=restart code=$START_IN_USE_BY_OTHER token=in_use_by_other note=1"); return START_IN_USE_BY_OTHER }
+            mainScreenClaim(packageName, userId)
+        } catch (t: Throwable) {
+            Log.e(TAG, "cannot inspect main-screen tasks; opening anyway", t)
+            MainScreenClaim(emptyList(), emptyList(), inUse = false)
+        }
+        traceStart("claim", displayId, packageName, userId) {
+            " move=${claim.moveTaskIds} close=${claim.closeTaskIds} inUse=${claim.inUse}" }
         // 上次任务留下的那个任务还在主屏后面:整个挪回来,接着那一页做,不另开一个从头来
+        traceStart("resume_kept_check", displayId, packageName, userId)
         if (resumeKept(displayId, packageName, userId)) {
             startNote = "$packageName user $userId display $displayId; resumed the task kept from the last run"
             return START_OK
         }
-        // Build 68: the owner is not using it, so its tasks on the owner's screen are only in the background. Close them
-        // (as a swipe in recents would) so the app opens fresh on the agent's window and nothing of it is left on, or
-        // pulled from, the owner's screen. See [MainScreenClaim].
         val note = StringBuilder("$packageName user $userId display $displayId")
         try {
-            // Build 68 (review A, item 2): a background task that will not close would be brought to the front where it is,
-            // on the owner's screen (setLaunchDisplayId only places a new task). Move it to the agent's window instead, or
-            // do not open at all.
+            // Move the in-use tasks over, close the background ones (a background task that will not close is
+            // moved instead). An in-use task that will not move is NEVER closed as a fallback — that would kill
+            // what the owner is looking at / just used / is playing: answer START_MAIN_TASK_STUCK and do not open
+            // (opening would pull it to the front where it is; setLaunchDisplayId only places a new task).
+            for (id in claim.moveTaskIds) {
+                var moved = runCatching { moveTask(id, displayId) }.getOrDefault(false)
+                if (moved) {
+                    // moveRootTaskToDisplay reports no result: verify the task really left display 0.
+                    var leftMain = false
+                    repeat(10) {
+                        if (leftMain) return@repeat
+                        if (runCatching { displayOfTask(id) }.getOrDefault(Display.DEFAULT_DISPLAY) != Display.DEFAULT_DISPLAY) {
+                            leftMain = true; return@repeat
+                        }
+                        Thread.sleep(100)
+                    }
+                    moved = leftMain
+                }
+                if (moved) synchronized(kept) { kept.remove(id) }
+                note.append("; main screen: moved in-use task $id ok=$moved")
+                if (!moved) {
+                    Log.w(TAG, "main screen: in-use task $id of $packageName would not move; not closing it, not opening")
+                    return START_MAIN_TASK_STUCK
+                }
+            }
             for (id in closeBackground(claim, packageName, displayId, note)) {
                 val moved = runCatching { moveTask(id, displayId) }.getOrDefault(false)
                 note.append("; moved stuck task $id ok=$moved")
@@ -331,17 +431,31 @@ class ShellService(
                     return START_MAIN_TASK_STUCK
                 }
             }
-            val intent = launchIntent(packageName, userId, note) ?: return START_NOT_FOUND
-            intent.addFlags(AGENT_TASK_FLAGS)
+            traceStart("pre_launch", displayId, packageName, userId) {
+                " route=$resolvedRoute ${intentDesc(resolvedIntent)} agentWindows=${agentWindowsDesc()}" }
             val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
+            note.append(resolveNote)
+            val intent = resolvedIntent ?: run {
+                traceStart("not_found", displayId, packageName, userId) { " route=$resolvedRoute" }
+                return START_NOT_FOUND
+            }
+            if (resolvedRoute == LaunchRoute.ACTION_SETTINGS) {
+                note.append("; route=action_settings(no_launcher)")
+                return if (startDirect(displayId, packageName, userId, intent, options, note)) START_OK else startFailure(displayId)
+            }
+            intent.addFlags(AGENT_TASK_FLAGS)
             val component = intent.component
             if (userId != myUser && component != null) return startCopy(displayId, packageName, userId, intent, component, options, note)
-            if (startDirect(displayId, packageName, userId, intent, options, note)) START_OK else startFailure(displayId)
+            // Build 93 addendum: ACTION_SETTINGS only when LAUNCHER resolution is absent (above).
+            // A generic launch failure must NOT retry via ACTION_SETTINGS: risk of double opening.
+            if (startDirect(displayId, packageName, userId, intent, options, note)) {
+                note.append("; route=launcher"); START_OK
+            } else startFailure(displayId)
         } catch (t: Throwable) {
             // Build 68 (diagnosis of 06/12): an exception here used to cross the binder as a bare type, or none at all.
             note.append("; threw ${brief(t)}")
             Log.e(TAG, "start of $packageName in user $userId failed", t)
-            return START_ERROR
+            return startFailure(displayId)
         } finally {
             startNote = note.toString()
         }
@@ -352,10 +466,10 @@ class ShellService(
 
     override fun lastStartNote(): String? = startNote
 
-    override fun displayTrusted(displayId: Int): Int {
-        val vd = synchronized(displays) { displays[displayId] } ?: return -1
-        return if (runCatching { vd.display.flags and DISPLAY_FLAG_TRUSTED != 0 }.getOrDefault(false)) 1 else 0
-    }
+    override fun displayTrusted(displayId: Int): Int = runCatching {
+        val vd = synchronized(displays) { displays[displayId] } ?: return@runCatching -1
+        if (runCatching { vd.display.flags and DISPLAY_FLAG_TRUSTED != 0 }.getOrDefault(false)) 1 else 0
+    }.getOrDefault(-1)
 
     /**
      * Build 74 (phone.close_app): the agent closes ONE app of its windows, like swiping it away in recents, and only on its
@@ -364,6 +478,10 @@ class ShellService(
      */
     override fun closeAppOnDisplay(displayId: Int, packageName: String, userId: Int): Bundle? = synchronized(launchLock) {
         if (!ownDisplay(displayId)) return null
+        if (isHomePackage(packageName)) { // Build 90
+            Log.w(TAG, "closeAppOnDisplay refused for home/launcher $packageName")
+            return Bundle().apply { putInt("closed", 0); putInt("failed", 1); putInt("elsewhere", 0); putInt("mainTasks", 0); putInt("protected", 1) }
+        }
         val user = if (userId < 0) myUser else userId
         var closed = 0
         var failed = 0
@@ -431,7 +549,7 @@ class ShellService(
     }
 
     private fun stoppable(packageName: String): Boolean {
-        if (packageName.isBlank() || packageName in ownPackages || packageName in NEVER_STOPPED) return false
+        if (packageName.isBlank() || packageName in ownPackages || packageName in NEVER_STOPPED || isHomePackage(packageName)) return false
         val info = runCatching { context.packageManager.getApplicationInfo(packageName, 0) }.getOrNull() ?: return false
         if (info.flags and android.content.pm.ApplicationInfo.FLAG_PERSISTENT != 0) return false
         val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).setPackage(packageName)
@@ -533,8 +651,26 @@ class ShellService(
     private fun startDirect(
         displayId: Int, packageName: String, userId: Int, intent: Intent, options: Bundle, note: StringBuilder? = null,
     ): Boolean {
+        val start = runCatching {
+            taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
+        }.getOrNull()
+        traceStart("start_direct", displayId, packageName, userId) {
+            " directMethod=${start != null} ${intentDesc(intent)}" }
+        val isSettings = intent.action == android.provider.Settings.ACTION_SETTINGS
+        if (start == null) {
+            if (isSettings) return amStartSettings(displayId, packageName, userId, intent, note, "no_direct_method")
+            return amStartGeneric(displayId, packageName, userId, intent, note, "no_direct_method")
+        }
+        // Snapshot before invoke: a throw/refusal that still launched must not double-open,
+        // but one that provably launched nothing falls back to `am start` (build92 behaviour
+        // for generic apps like Calculator; build94 removed it and regressed virtual open).
+        val tasksBefore = runCatching { taskIdsOn(displayId) + taskIdsOn(Display.DEFAULT_DISPLAY) }.getOrNull()
+        fun launchedDespite(): Boolean = tasksBefore != null && runCatching {
+            (tasksOn(displayId) + tasksOn(Display.DEFAULT_DISPLAY)).any { t ->
+                TASK_INFO.getField("taskId").getInt(t) !in tasksBefore && packageName in packagesOf(t)
+            }
+        }.getOrDefault(true)
         return try {
-            val start = taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
             // (caller, callingPackage, callingFeatureId, intent, resolvedType, resultTo, resultWho,
             //  requestCode, flags, profilerInfo, options, userId)
             val result = start.invoke(
@@ -543,16 +679,83 @@ class ShellService(
             ) as Int
             if (!startedOk(result)) Log.w(TAG, "startActivityAsUser($packageName, user $userId) -> $result")
             note?.append("; direct start result=$result")
-            startedOk(result)
+            traceStart("direct_result", displayId, packageName, userId) { " result=$result ok=${startedOk(result)}" }
+            when {
+                startedOk(result) -> true
+                // Negative ActivityManager START_* = refused before launch: proved not launched,
+                // so the shell am-start test route cannot double-open. Positive non-ok codes
+                // (delivered-to-top etc.) may have launched: never retry those.
+                isSettings && result < 0 -> amStartSettings(displayId, packageName, userId, intent, note, "direct_result_$result")
+                result < 0 && !launchedDespite() ->
+                    amStartGeneric(displayId, packageName, userId, intent, note, "direct_result_$result")
+                result < 0 -> true // refused code but task appeared: launched, never re-start
+                else -> false
+            }
         } catch (t: Throwable) {
-            Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
+            Log.w(TAG, "startActivityAsUser threw after invoke", t)
             note?.append("; direct start threw ${brief(t)}")
-            val component = intent.component?.flattenToShortString() ?: return false
-            val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
-            val (code, out) = sh("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component)
-            note?.append("; am start exit=$code ${out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(200)}")
-            code == 0
+            when {
+                isSettings -> false
+                launchedDespite() -> true
+                else -> amStartGeneric(displayId, packageName, userId, intent, note, "direct_threw")
+            }
         }
+    }
+
+    /** Generic (non-Settings) `am start` fallback on the agent display; explicit component only. */
+    private fun amStartGeneric(displayId: Int, packageName: String, userId: Int, intent: Intent, note: StringBuilder?, why: String): Boolean {
+        val component = intent.component?.flattenToShortString() ?: return false
+        val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
+        val (code, out) = sh("am", "start", *user, "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, "-n", component)
+        val clean = out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(200)
+        val errored = code != 0 || "Error:" in out || "Exception" in out
+        note?.append("; am start why=$why exit=$code errored=$errored $clean")
+        traceStart("am_start_result", displayId, packageName, userId) { " why=$why exit=$code errored=$errored component=$component" }
+        return !errored
+    }
+
+    /**
+     * Build 95 test route (Settings only), inside the shell helper, before any Gadget retry.
+     * Callers invoke it ONLY when the primary route provably did not launch (no direct method,
+     * or a negative START_* result). Tries the action form, then the explicit resolved
+     * component, each exactly as specified; the second form runs only if the first failed
+     * AND no new task of the package appeared on the agent display or the main screen
+     * (otherwise it may have launched despite the error: stop, no double-open).
+     * No Display-0 fallback here: failure stays an explicit launch failure.
+     */
+    private fun amStartSettings(displayId: Int, packageName: String, userId: Int, intent: Intent, note: StringBuilder?, why: String): Boolean {
+        fun taskIds(): Set<Int> = taskIdsOn(displayId) + taskIdsOn(Display.DEFAULT_DISPLAY)
+        fun newPkgTask(before: Set<Int>): Boolean = runCatching {
+            (tasksOn(displayId) + tasksOn(Display.DEFAULT_DISPLAY)).any { t ->
+                TASK_INFO.getField("taskId").getInt(t) !in before && packageName in packagesOf(t)
+            }
+        }.getOrDefault(true) // unreadable = assume launched, never double-open
+        val forms = buildList {
+            add("action" to arrayOf("am", "start", "-a", "android.settings.SETTINGS",
+                "--display", "$displayId", "-f", "0x10000000", "--user", "$userId"))
+            intent.component?.let { c ->
+                add("explicit" to arrayOf("am", "start", "-n", c.flattenToShortString(),
+                    "--display", "$displayId", "-f", "0x10000000", "--user", "$userId"))
+            }
+        }
+        for ((form, cmd) in forms) {
+            val before = taskIds()
+            val (code, out) = sh(*cmd)
+            val clean = out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(240)
+            val errored = code != 0 || "Error:" in out || "Exception" in out
+            traceStart("am_settings_$form", displayId, packageName, userId) {
+                " why=$why exit=$code errored=$errored cmd=${cmd.joinToString(" ")} out=$clean" }
+            note?.append("; am_settings form=$form why=$why exit=$code errored=$errored $clean")
+            if (!errored) return true
+            if (newPkgTask(before)) {
+                note?.append("; am_settings stopped: new $packageName task appeared despite error (no double-open)")
+                traceStart("am_settings_launched_despite_error", displayId, packageName, userId) { " form=$form" }
+                return true // it launched; caller verification decides arrival, never re-start
+            }
+            // proved not launched: fall through to the next form
+        }
+        note?.append("; am_settings all forms failed, proved not launched; no display0 fallback")
+        return false
     }
 
     /** Build 68 (diagnosis of 06/12): see [ExceptionLine]. */
@@ -564,7 +767,7 @@ class ShellService(
         tasksOn(displayId).joinToString(",") { t ->
             "${packagesOf(t).firstOrNull() ?: "?"}@${userField?.let { f -> runCatching { f.getInt(t) }.getOrNull() } ?: "?"}"
         }
-    }.getOrElse { "unreadable: ${it.javaClass.simpleName}" }
+    }.getOrElse { runCatching { "unreadable: ${it.javaClass.simpleName}" }.getOrDefault("unreadable") }
 
     /**
      * 一次启动失败该报哪个码:只有目标屏是被领养的(App 自己的、非可信的)屏时,失败才算「这块屏拒绝
@@ -607,6 +810,24 @@ class ShellService(
      * (隐藏接口 queryIntentActivitiesAsUser,不行改问 `cmd package query-activities --user`)。查不到为 null。
      */
     @SuppressLint("PrivateApi")
+    /** Build 93: explicit Settings route, resolved at runtime; null for every other package/user. */
+    private fun settingsIntent(packageName: String, userId: Int, note: StringBuilder): Intent? {
+        if (userId != myUser) return null
+        val probe = Intent(android.provider.Settings.ACTION_SETTINGS)
+        val resolved = runCatching { context.packageManager.resolveActivity(probe, PackageManager.MATCH_DEFAULT_ONLY) }
+            .onFailure { Log.e(TAG, "build95 start stage=settings_resolve_threw uid=${Process.myUid()} pkg=$packageName user=$userId", it) }
+            .getOrNull() ?: run {
+                traceStart("settings_resolve_null", -1, packageName, userId); return null
+            }
+        traceStart("settings_resolved", -1, packageName, userId) {
+            " owner=${resolved.activityInfo.packageName}/${resolved.activityInfo.name} match=${resolved.activityInfo.packageName == packageName}" }
+        if (resolved.activityInfo.packageName != packageName) return null
+        note.append("; settings_component=${resolved.activityInfo.packageName}/${resolved.activityInfo.name}")
+        return Intent(android.provider.Settings.ACTION_SETTINGS)
+            .setComponent(ComponentName(resolved.activityInfo.packageName, resolved.activityInfo.name))
+            .addFlags(AGENT_TASK_FLAGS)
+    }
+
     private fun launchIntent(packageName: String, userId: Int, note: StringBuilder? = null): Intent? {
         if (userId == myUser) return context.packageManager.getLaunchIntentForPackage(packageName)
             .also { if (it == null) note?.append("; no launch activity for the package") }
@@ -645,36 +866,59 @@ class ShellService(
     /**
      * 只有这个 App 的任务全在 Mika 的屏上时才结束进程再启动(回到初始页面)。
      * 它在别的屏上还有任务(用户的状态)就绝不结束,改为普通启动并返回 [START_OK_COLD_IGNORED];
-     * 用户正在主屏用它时不启动。
+     * 用户正在主屏用它时降为普通启动(任务挪过来),绝不结束进程、绝不拒绝。
      */
     override fun restartApp(displayId: Int, packageName: String): Int = restart(displayId, packageName, myUser)
 
     /** [restartApp] 作用在 [userId] 那份用户里的那份:只看这一份的任务、只结束这份用户里的进程,装在别的用户里的另一份不动。 */
     private fun restart(displayId: Int, packageName: String, userId: Int): Int = synchronized(launchLock) {
+        startNote = null // Build 94: never report a stale note from a previous opening
         // 不是自己建的屏(含主屏)一律不动,更不能先结束进程
-        if (!ownDisplay(displayId)) return START_ERROR
+        if (!ownDisplay(displayId)) { startNote = "$packageName user $userId display $displayId; cold restart refused: not_own_display"; Log.w(TAG, "hint_cut stage=restart code=$START_ERROR token=not_own_display note=1"); return START_ERROR }
+        if (isHomePackage(packageName)) { // Build 90: never force-stop/relaunch the launcher
+            startNote = "$packageName user $userId display $displayId; refused: home/launcher is protected"
+            return START_IN_USE_ON_MAIN
+        }
+        // Build 94: resolve ONCE before dropKept/claim/force-stop (TOCTOU) and hand that exact
+        // intent to start(). No LAUNCHER + ACTION_SETTINGS owner (Settings/HyperOS) proceeds;
+        // anything else no-launcher is NOT_FOUND before anything is dropped or stopped.
+        val resolveNote = StringBuilder()
+        val resolvedIntent = launchIntent(packageName, userId, resolveNote)
+            ?: settingsIntent(packageName, userId, resolveNote)
+        val resolvedRoute = LaunchRoute.decide(
+            hasLauncher = resolvedIntent != null && resolvedIntent.action != android.provider.Settings.ACTION_SETTINGS,
+            isSettingsOwner = resolvedIntent?.action == android.provider.Settings.ACTION_SETTINGS)
+        if (resolvedRoute == LaunchRoute.NOT_FOUND) {
+            startNote = "$packageName user $userId display $displayId; cold restart refused: no launcher activity and not the ACTION_SETTINGS owner"
+            return START_NOT_FOUND
+        }
         val decision = try {
             // 别的任务正在 Mika 另一块屏上用它:绝不结束它的进程
-            if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) return START_IN_USE_BY_OTHER
+            if (onOtherOwnDisplay(listOf(packageName), displayId, userId)) { startNote = "$packageName user $userId display $displayId; cold restart refused: in_use_by_other"; Log.w(TAG, "hint_cut stage=restart code=$START_IN_USE_BY_OTHER note=1"); return START_IN_USE_BY_OTHER }
             // 要从头开:上次任务留在主屏后面的那份是 Mika 自己留下的,先关掉,不算用户的状态
             dropKept(packageName, userId)
             val displayField = TASK_INFO.getField("displayId")
             val taskDisplays = allTasks().filter { isCopy(it, packageName, userId) }.map { displayField.getInt(it) }
             ColdStart.decide(taskDisplays, displayId, inUseOnMainScreen(packageName, userId))
         } catch (t: Throwable) {
-            Log.e(TAG, "cannot inspect tasks", t)
-            return START_ERROR
+            // 看不清就不结束进程,改为普通启动试一次,绝不因看不清/在用而拒绝
+            Log.e(TAG, "cannot inspect tasks; warm start instead of cold", t)
+            ColdStart.WARM
         }
-        if (launchIntent(packageName, userId) == null) return START_NOT_FOUND
-        when (decision) {
-            ColdStart.IN_USE -> START_IN_USE_ON_MAIN
-            ColdStart.WARM -> start(displayId, packageName, userId).let { if (it == START_OK) START_OK_COLD_IGNORED else it }
+        val outcome = when (decision) {
+            ColdStart.WARM -> start(displayId, packageName, userId, resolvedIntent, resolvedRoute).let { if (it == START_OK) START_OK_COLD_IGNORED else it }
             ColdStart.RESTART -> {
                 val user = if (userId == myUser) "current" else "$userId"
-                if (exec("am", "force-stop", "--user", user, packageName) != 0) return START_ERROR
-                start(displayId, packageName, userId)
+                if (exec("am", "force-stop", "--user", user, packageName) != 0) {
+                    startNote = "$packageName user $userId display $displayId; cold restart force-stop failed"
+                    return START_ERROR
+                }
+                start(displayId, packageName, userId, resolvedIntent, resolvedRoute)
             }
         }
+        // Build 95: every restart exit is named in logcat (token/presence only, no note text/secret).
+        Log.w(TAG, "hint_cut stage=restart code=$outcome note=${if (startNote.isNullOrBlank()) 0 else 1}")
+        return outcome
     }
 
     /** 在另一份用户里打开:只认 [appCopyUsers] 判为能用的那几份(私密空间、别人的用户一律不碰),规则见 [AppCopies]。 */
@@ -789,10 +1033,11 @@ class ShellService(
 
     /**
      * 打开链接或设置页。外壳这边再按 [ShellLinks] 查一次链接;解析不到返回 [START_UNRESOLVED]。
-     * 能打开它的 App 在主屏有任务就不启动:带 NEW_TASK 的链接可能落进那个任务,出现在用户眼前。
+     * Build 89:能打开它的 App 在主屏有任务也不拒绝,照常在这块屏上打开。
      * 只有一个 App 能打开时直接指定到那个页面,免得系统另选。
      */
     override fun startView(displayId: Int, action: String?, uri: String?, packageName: String?): Int = synchronized(launchLock) {
+        startNote = null
         if (!ownDisplay(displayId)) return START_ERROR
         ShellLinks.refuse(action, uri, packageName)?.let { return it }
         val intent = Intent(action ?: Intent.ACTION_VIEW).addFlags(AGENT_TASK_FLAGS)
@@ -802,13 +1047,9 @@ class ShellService(
         if (action == null) intent.addCategory(Intent.CATEGORY_BROWSABLE)
         val candidates = activitiesFor(intent, null) ?: return START_ERROR
         if (candidates.isEmpty()) return START_UNRESOLVED
-        try {
-            val onMain = tasksOn(Display.DEFAULT_DISPLAY).flatMap(::packagesOf).toSet()
-            if (ShellLinks.inUse(candidates.map { it.first }.distinct(), onMain)) return START_IN_USE_ON_MAIN
-            if (onOtherOwnDisplay(candidates.map { it.first }.distinct(), displayId)) return START_IN_USE_BY_OTHER
-        } catch (t: Throwable) {
-            Log.e(TAG, "cannot inspect main-screen tasks", t)
-            return START_ERROR
+        // Build 89: a handler in use on the main screen no longer refuses the link; unreadable state tries anyway.
+        if (runCatching { onOtherOwnDisplay(candidates.map { it.first }.distinct(), displayId) }.getOrDefault(false)) {
+            return START_IN_USE_BY_OTHER
         }
         candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
@@ -827,25 +1068,22 @@ class ShellService(
                     (if (action == null) listOf("-c", Intent.CATEGORY_BROWSABLE) else emptyList()))
             exec("am", "start", "--display", "$displayId", AM_EXCLUDE_FROM_RECENTS, *target.toTypedArray()) == 0
         }
+        startNote = "view action=$action pkg=$packageName display $displayId; ok=$ok"
         if (ok) START_OK else startFailure(displayId)
     }
 
     /**
      * 把文字分享给 [packageName]:ACTION_SEND text/plain 带 EXTRA_TEXT,只交给这个包。它没有收文字分享的页面返回 [START_UNRESOLVED];
-     * 和 [startApp] 一样,用户在主屏用着它时不启动。只有一个收分享的页面时直接指定,有几个时由系统问用哪一个。
+     * Build 89:用户在主屏用着它也不拒绝。只有一个收分享的页面时直接指定,有几个时由系统问用哪一个。
      */
     override fun startShare(displayId: Int, packageName: String, text: String): Int = synchronized(launchLock) {
+        startNote = null
         if (!ownDisplay(displayId)) return START_ERROR
         val intent = ShareIntent.of(packageName, text).addFlags(AGENT_TASK_FLAGS)
         val candidates = activitiesFor(intent, ShareIntent.TYPE) ?: return START_ERROR
         if (candidates.isEmpty()) return START_UNRESOLVED
-        try {
-            if (inUseOnMainScreen(packageName)) return START_IN_USE_ON_MAIN
-            if (onOtherOwnDisplay(listOf(packageName), displayId)) return START_IN_USE_BY_OTHER
-        } catch (t: Throwable) {
-            Log.e(TAG, "cannot inspect main-screen tasks", t)
-            return START_ERROR
-        }
+        // Build 89: in use on the main screen no longer refuses the share; unreadable state tries anyway.
+        if (runCatching { onOtherOwnDisplay(listOf(packageName), displayId) }.getOrDefault(false)) return START_IN_USE_BY_OTHER
         candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId).toBundle()
         val ok = try {
@@ -860,15 +1098,17 @@ class ShellService(
             Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
             exec(*ShareIntent.amArgs(displayId, packageName, text, intent.component?.flattenToShortString()).toTypedArray()) == 0
         }
+        startNote = "share pkg=$packageName display $displayId; ok=$ok"
         if (ok) START_OK else startFailure(displayId)
     }
 
     /**
      * 系统动作(见 [SystemIntents]):只放行那几种 intent。没有页面接返回 [START_UNRESOLVED];和 [startView] 一样,
-     * 接手的 App 在主屏有任务就不启动。先以 shell 身份启动;不成(接手的页面要求 shell 没有的权限,如设闹钟)时发出 Mika 做好的
+     * Build 89:接手的 App 在主屏有任务也不拒绝。先以 shell 身份启动;不成(接手的页面要求 shell 没有的权限,如设闹钟)时发出 Mika 做好的
      * [asMika]:以 Mika 的身份启动(权限按 Mika 查),屏和后台启动按发出的这一方(shell)查,仍落在这块屏上。
      */
     override fun startSystemAction(displayId: Int, intent: Intent, asMika: android.app.PendingIntent?): Int = synchronized(launchLock) {
+        startNote = null
         if (!ownDisplay(displayId)) return START_ERROR
         // Mika 自己的兼容性自检页:以 shell 身份直接开到这块屏
         if (intent.component?.className == SystemIntents.OWN_PAGE_CLASS) return startOwnPage(displayId, intent)
@@ -876,13 +1116,9 @@ class ShellService(
         intent.addFlags(AGENT_TASK_FLAGS)
         val candidates = activitiesFor(intent, intent.type) ?: return START_ERROR
         if (candidates.isEmpty()) return START_UNRESOLVED
-        try {
-            val onMain = tasksOn(Display.DEFAULT_DISPLAY).flatMap(::packagesOf).toSet()
-            if (ShellLinks.inUse(candidates.map { it.first }.distinct(), onMain)) return START_IN_USE_ON_MAIN
-            if (onOtherOwnDisplay(candidates.map { it.first }.distinct(), displayId)) return START_IN_USE_BY_OTHER
-        } catch (t: Throwable) {
-            Log.e(TAG, "cannot inspect main-screen tasks", t)
-            return START_ERROR
+        // Build 89: a handler in use on the main screen no longer refuses the action; unreadable state tries anyway.
+        if (runCatching { onOtherOwnDisplay(candidates.map { it.first }.distinct(), displayId) }.getOrDefault(false)) {
+            return START_IN_USE_BY_OTHER
         }
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
         val asShell = try {
@@ -897,6 +1133,7 @@ class ShellService(
             Log.w(TAG, "startActivityAsUser(${intent.action}) refused as shell", t)
             false
         }
+        startNote = "system action=${intent.action} display $displayId; asShell=$asShell"
         if (asShell) return START_OK
         if (asMika == null) return START_ERROR
         // 安卓 14 起 PendingIntent 的发出方要明说允许它从后台启动页面
@@ -957,11 +1194,36 @@ class ShellService(
         (TASK_INFO.getField(it).get(task) as? ComponentName)?.packageName
     }
 
+    // Build 90: home/launcher protection. Resolved HOME packages cached briefly (default can change);
+    // HomeGuard.KNOWN is the fallback when PM resolution fails in the shell context.
+    @Volatile private var homeCache: Pair<Long, Set<String>>? = null
+    private fun homePackages(): Set<String> {
+        val now = SystemClock.elapsedRealtime()
+        homeCache?.let { if (now - it.first < 60_000) return it.second }
+        val home = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME)
+        val found = runCatching {
+            context.packageManager.queryIntentActivities(home, PackageManager.MATCH_ALL)
+                .mapNotNull { it.activityInfo?.packageName }.toSet()
+        }.getOrDefault(emptySet()) + runCatching {
+            setOfNotNull(context.packageManager.resolveActivity(home, PackageManager.MATCH_DEFAULT_ONLY)?.activityInfo?.packageName)
+        }.getOrDefault(emptySet())
+        homeCache = now to found
+        return found
+    }
+    private fun isHomePackage(packageName: String): Boolean = HomeGuard.isHomePackage(packageName, homePackages())
+    private fun isProtectedTask(task: Any): Boolean = HomeGuard.isProtectedTask(
+        packagesOf(task),
+        runCatching { TASK_INFO.getField("topActivityType").getInt(task) }.getOrNull(),
+        homePackages(),
+    )
+    private fun isProtectedTaskId(taskId: Int): Boolean =
+        runCatching { task(taskId)?.let { isProtectedTask(it) } ?: false }.getOrDefault(false)
+
     /** 该包在主屏有可见任务,或者就是主屏最上面的任务。[userId] 不为空时只看那份用户里的(见 [sameCopy])。 */
     private fun inUseOnMainScreen(packageName: String, userId: Int? = null): Boolean =
-        mainScreenClaim(packageName, userId) is MainScreenClaim.InUse
+        mainScreenClaim(packageName, userId).inUse
 
-    /** Build 68: this copy's tasks on the owner's screen, judged by [MainScreenClaim] (in use, or only in the background). */
+    /** Build 89: this copy's tasks on the owner's screen, judged by [MainScreenClaim] (move the in-use, close the rest). */
     private fun mainScreenClaim(packageName: String, userId: Int?): MainScreenClaim {
         val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
         val activeField = runCatching { TASK_INFO.getField("lastActiveTime") }.getOrNull()
@@ -976,7 +1238,7 @@ class ShellService(
                 listOfNotNull((TASK_INFO.getField(field).get(task) as? ComponentName)?.packageName), taskUser, packageName, userId)
             // A task the agent itself left behind the owner's screen (kept at a task's end) is not the owner's recent use.
             val idle = if (id in keptIds) null else activeField?.let { f -> runCatching { now - f.getLong(task) }.getOrNull() }
-            MainScreenClaim.Row(id, matches("baseActivity"), matches("topActivity"), visibleField?.getBoolean(task), idle)
+            MainScreenClaim.Row(id, matches("baseActivity"), matches("topActivity"), visibleField?.getBoolean(task), idle, protectedHome = isProtectedTask(task))
         }
         return MainScreenClaim.decide(rows, playing = playingOnOwnersSide(packageName, userId))
     }
@@ -998,7 +1260,7 @@ class ShellService(
      * Build 68: closes the background tasks [MainScreenClaim] found on the owner's screen before the launch on
      * [displayId]. Returns the tasks that would not close (the caller moves them or does not open).
      */
-    private fun closeBackground(claim: MainScreenClaim.Free, packageName: String, displayId: Int, note: StringBuilder): List<Int> {
+    private fun closeBackground(claim: MainScreenClaim, packageName: String, displayId: Int, note: StringBuilder): List<Int> {
         val stuck = mutableListOf<Int>()
         for (id in claim.closeTaskIds) {
             val closed = runCatching { removeTask(id) }.getOrDefault(false)
@@ -1096,13 +1358,19 @@ class ShellService(
      * IActivityTaskManager.moveRootTaskToDisplay(taskId, displayId),即 `am display move-stack` 背后的调用。
      * 真机(安卓 14)手动验证:任务在虚拟屏与主屏之间双向都能挪。Mika 启动的任务都是根任务。
      */
-    override fun moveTask(taskId: Int, displayId: Int): Boolean = try {
-        taskManager.javaClass.getMethod("moveRootTaskToDisplay", Int::class.java, Int::class.java)
-            .invoke(taskManager, taskId, displayId)
-        true
-    } catch (t: Throwable) {
-        Log.w(TAG, "moveRootTaskToDisplay unavailable, falling back to am", t)
-        exec("am", "display", "move-stack", "$taskId", "$displayId") == 0
+    override fun moveTask(taskId: Int, displayId: Int): Boolean {
+        if (isProtectedTaskId(taskId)) { // Build 90: never steal the home/launcher task, any caller
+            Log.w(TAG, "moveTask refused: task $taskId is the home/launcher task")
+            return false
+        }
+        return try {
+            taskManager.javaClass.getMethod("moveRootTaskToDisplay", Int::class.java, Int::class.java)
+                .invoke(taskManager, taskId, displayId)
+            true
+        } catch (t: Throwable) {
+            Log.w(TAG, "moveRootTaskToDisplay unavailable, falling back to am", t)
+            exec("am", "display", "move-stack", "$taskId", "$displayId") == 0
+        }
     }
 
     /**
@@ -1358,11 +1626,17 @@ class ShellService(
     private fun moveRoot(taskId: Int, displayId: Int): Boolean = moveTask(taskId, displayId)
 
     /** IActivityTaskManager.removeTask(关掉任务,和最近任务里划掉一样);不行退回 `am stack remove`。 */
-    private fun removeTask(taskId: Int): Boolean = try {
-        taskManager.javaClass.getMethod("removeTask", Int::class.java).invoke(taskManager, taskId) as Boolean
-    } catch (t: Throwable) {
-        Log.w(TAG, "removeTask unavailable, falling back to am", t)
-        exec("am", "stack", "remove", "$taskId") == 0
+    private fun removeTask(taskId: Int): Boolean {
+        if (isProtectedTaskId(taskId)) { // Build 90: never close the home/launcher task, any caller
+            Log.w(TAG, "removeTask refused: task $taskId is the home/launcher task")
+            return false
+        }
+        return try {
+            taskManager.javaClass.getMethod("removeTask", Int::class.java).invoke(taskManager, taskId) as Boolean
+        } catch (t: Throwable) {
+            Log.w(TAG, "removeTask unavailable, falling back to am", t)
+            exec("am", "stack", "remove", "$taskId") == 0
+        }
     }
 
     /** 建一个 WindowContainerTransaction,经 IWindowOrganizerController.applyTransaction 交给系统;哪一步不行返回 false。 */
@@ -1465,9 +1739,12 @@ class ShellService(
     }
 
     override fun injectKey(displayId: Int, keyCode: Int): Boolean {
-        // Scoped keys additionally require a display owned by this agent shell.
+        // Scoped keys additionally require a display owned by this agent shell. Build 90 exception:
+        // HOME/BACK/RECENTS on display 0 (explicit screen/target=main request) — launcher protection
+        // guards claim move/close, it must never block pressing Home on the owner's screen.
         if (!PressKeys.isAllowed(keyCode) ||
-            (!PressKeys.isAllowed(keyCode, PressKeys.Scope.AnyDisplay) && !ownDisplay(displayId))) {
+            (!PressKeys.isAllowed(keyCode, PressKeys.Scope.AnyDisplay) && !ownDisplay(displayId) &&
+                !(displayId == Display.DEFAULT_DISPLAY && PressKeys.isNavigationKey(keyCode)))) {
             Log.w(TAG, "refused key $keyCode")
             return false
         }
@@ -1913,14 +2190,37 @@ class ShellService(
      * same [AppCopies] rules as [startAppInUser] (usable, or startable and started first; private/paused/other
      * people's users are never touched).
      */
-    override fun startAppOnMainInUser(packageName: String, userId: Int): Int = synchronized(launchLock) {
+    override fun startAppOnMainInUser(packageName: String, userId: Int): Int {
+        val mark = traceMark()
+        val stack = runCatching { Throwable().stackTrace.take(12).joinToString(" <- ") { "${it.className.substringAfterLast('.')}.${it.methodName}:${it.lineNumber}" } }.getOrDefault("")
+        traceStart("main_begin", Display.DEFAULT_DISPLAY, packageName, userId) {
+            " agentWindowsBefore=${agentWindowsDesc()} mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}] stack=$stack" }
+        val code = try { synchronized(launchLock) { startAppOnMainInner(packageName, userId) } } catch (t: Throwable) {
+            Log.e(TAG, "build95 start stage=main_threw uid=${Process.myUid()} pkg=$packageName user=$userId", t)
+            traceStart("main_threw", Display.DEFAULT_DISPLAY, packageName, userId) { " ex=${brief(t)}" }
+            appendTraceToNote(packageName, userId, Display.DEFAULT_DISPLAY, mark); throw t
+        }
+        traceStart("main_end", Display.DEFAULT_DISPLAY, packageName, userId) {
+            " code=$code agentWindowsAfter=${agentWindowsDesc()} mainTasks=[${tasksSeen(Display.DEFAULT_DISPLAY)}]" }
+        appendTraceToNote(packageName, userId, Display.DEFAULT_DISPLAY, mark)
+        return code
+    }
+
+    private fun startAppOnMainInner(packageName: String, userId: Int): Int = synchronized(launchLock) {
+        startNote = null
         if (userId != myUser) {
             var list = try {
                 users()
             } catch (t: Throwable) {
                 Log.e(TAG, "cannot read users", t)
+                traceStart("main_users_threw", Display.DEFAULT_DISPLAY, packageName, userId) { " ex=${brief(t)}" }
+                startNote = "$packageName user $userId display 0; main cut=users_threw ${brief(t)}"
                 return START_ERROR
-            } ?: return START_ERROR
+            } ?: run {
+                traceStart("main_users_null", Display.DEFAULT_DISPLAY, packageName, userId)
+                startNote = "$packageName user $userId display 0; main cut=users_null"
+                return START_ERROR
+            }
             if (userId !in AppCopies.usable(myUser, list) && userId in AppCopies.startable(myUser, list)) {
                 startUser(userId)
                 list = runCatching { users() }.getOrNull() ?: list
@@ -1931,29 +2231,67 @@ class ShellService(
                 return START_USER_NOT_ALLOWED
             }
         }
-        try {
-            if (onOtherOwnDisplay(listOf(packageName), Display.DEFAULT_DISPLAY, userId)) return START_IN_USE_BY_OTHER
-        } catch (t: Throwable) {
-            Log.e(TAG, "cannot inspect Mika displays", t)
-            return START_ERROR
+        if (runCatching { onOtherOwnDisplay(listOf(packageName), Display.DEFAULT_DISPLAY, userId) }.getOrDefault(false)) {
+            traceStart("main_in_use_by_other", Display.DEFAULT_DISPLAY, packageName, userId) { " agentWindows=${agentWindowsDesc()}" }
+            startNote = "$packageName user $userId display 0; main cut=in_use_by_other"
+            return START_IN_USE_BY_OTHER
         }
-        val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
+        val note = StringBuilder("$packageName user $userId display 0")
+        val intent = launchIntent(packageName, userId, note) ?: settingsIntent(packageName, userId, note) ?: run {
+            traceStart("main_not_found", Display.DEFAULT_DISPLAY, packageName, userId) { " note=$note" }
+            startNote = "$note; main cut=not_found"
+            return START_NOT_FOUND
+        }
+        traceStart("main_resolved", Display.DEFAULT_DISPLAY, packageName, userId) {
+            " route=${if (intent.action == android.provider.Settings.ACTION_SETTINGS) "ACTION_SETTINGS" else "launcher"} ${intentDesc(intent)} note=$note" }
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val options = ActivityOptions.makeBasic().setLaunchDisplayId(Display.DEFAULT_DISPLAY).toBundle()
-        val ok = try {
-            val start = taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
+        // am fallback when nothing was invoked yet (no direct method) or the invoke returned a
+        // negative refusal; an invoke that threw may already be launching: explicit error.
+        val start = runCatching {
+            taskManager.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size == 12 }
+        }.onFailure { traceStart("main_direct_method_missing", Display.DEFAULT_DISPLAY, packageName, userId) { " ex=${brief(it)}" } }.getOrNull()
+        // Build 95: one am route for main, via sh() so stdout/stderr (merged) land in the
+        // note instead of being discarded by exec(). Success needs exit 0 AND no Error/Exception
+        // in the output (am can exit 0 on a refused start).
+        fun amMain(why: String): Boolean {
+            val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
+            val target = intent.component?.let { arrayOf("-n", it.flattenToShortString()) }
+                ?: intent.action?.let { arrayOf("-a", it) }
+                ?: run { note.append("; main am why=$why cut=no_component_no_action"); return false }
+            val (exit, out) = sh("am", "start", *user, "--display", "${Display.DEFAULT_DISPLAY}", *target)
+            val clean = out.lineSequence().filter { it.isNotBlank() }.joinToString(" / ").take(300)
+            val errored = exit != 0 || "Error:" in out || "Exception" in out
+            traceStart("main_am_result", Display.DEFAULT_DISPLAY, packageName, userId) {
+                " why=$why exit=$exit errored=$errored target=${target.joinToString(" ")} out=$clean" }
+            note.append("; main am why=$why exit=$exit errored=$errored target=${target.joinToString(" ")} $clean")
+            return !errored
+        }
+        val ok = if (start == null) {
+            amMain("no_direct_method")
+        } else try {
             val result = start.invoke(
                 taskManager, null, ShellContext.SHELL_PACKAGE, null, intent, null, null, null,
                 0, 0, null, options, if (userId == myUser) USER_CURRENT else userId,
             ) as Int
-            if (!startedOk(result)) Log.w(TAG, "startActivityAsUser($packageName@u$userId, main screen) -> $result")
-            startedOk(result)
+            traceStart("main_direct_result", Display.DEFAULT_DISPLAY, packageName, userId) { " result=$result ok=${startedOk(result)}" }
+            note.append("; main direct result=$result")
+            when {
+                startedOk(result) -> true
+                // Build 95: startedOk==false without an exception still gets the am fallback,
+                // but only a negative START_* proves refusal before launch (same rule as
+                // startDirect/amStartSettings). A positive non-ok code may already have
+                // launched/delivered, so retrying it could double-open: no am there.
+                result < 0 -> amMain("direct_result_$result")
+                else -> { note.append("; main no am retry: positive non-ok result may have launched"); false }
+            }
         } catch (t: Throwable) {
-            Log.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
-            val component = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
-            val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
-            exec("am", "start", *user, "--display", "${Display.DEFAULT_DISPLAY}", "-n", component) == 0
+            Log.e(TAG, "startActivityAsUser main threw after invoke; no am retry (double-open risk)", t)
+            traceStart("main_direct_threw", Display.DEFAULT_DISPLAY, packageName, userId) { " ex=${brief(t)}" }
+            note.append("; main direct threw ${brief(t)}; no am retry")
+            false
         }
+        startNote = note.toString()
         if (ok) START_OK else START_ERROR
     }
 
@@ -2321,6 +2659,7 @@ class ShellService(
         const val AGENT_TASK_FLAGS = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
         const val AM_EXCLUDE_FROM_RECENTS = "--activity-exclude-from-recents"
         const val START_OK = 0
+        /** Protocol code kept for callers that still map it; build 89 never returns it (in-use tasks are moved). */
         const val START_IN_USE_ON_MAIN = 1
         /** Build 68: how long a started copy has to show a task on the agent's screen, and how often that is looked at. */
         const val COPY_ARRIVE_MS = 2_000L
@@ -2348,15 +2687,11 @@ class ShellService(
          * 领养的屏上启动结果为负」,没有更细的原因码。三个启动入口([start]、[startView]、[startShare])共用这一个码。
          */
         const val START_DISPLAY_REFUSED = 9
-        /** Build 68 (review A, item 2): a background task of the app on the owner's screen would neither close nor move. */
+        /** Build 89: a task of the app on the owner's screen would neither move nor close — the only stuck case left. */
         const val START_MAIN_TASK_STUCK = 10
         /** Build 68 (review A, item 3): another copy was asked to open but no task of it reached the agent's screen. */
         const val START_COPY_NOT_ARRIVED = 11
-        /**
-         * Build 68 (review B, items 3 and 4): the owner is not looking at the app, but used it a moment ago or it is
-         * playing on their side; its background task is theirs. Answered as app_in_use_by_user, without the retries a
-         * visible task gets.
-         */
+        /** Protocol code kept for callers that still map it; build 89 never returns it (recent/playing tasks are moved). */
         const val START_USED_ON_MAIN = 12
         /**
          * Build 68 (diagnosis of 06/12): another copy was asked of the app's own route (InAppShell), which can never open
@@ -2417,6 +2752,7 @@ class ShellService(
         private const val FLAG_TOUCH_FEEDBACK_DISABLED = 1 shl 13
         private const val FLAG_OWN_FOCUS = 1 shl 14
         private const val FLAG_STEAL_TOP_FOCUS_DISABLED = 1 shl 16
+        private const val FLAG_ALLOWS_CONTENT_MODE_SWITCH = 1 shl 17 // Android 17+, requires PUBLIC+TRUSTED, excludes OWN_CONTENT_ONLY
 
         /**
          * 建虚拟屏用的标志。[trusted] 为 false 时去掉依赖可信屏的那几项:有的系统里 shell 没有
@@ -2434,6 +2770,13 @@ class ShellService(
             // 主屏的焦点窗口随之清空;STEAL_TOP_FOCUS_DISABLED(需同时有 OWN_FOCUS、TRUSTED)让它不抢主屏的焦点
             if (sdk >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && trusted) {
                 flags = flags or FLAG_OWN_FOCUS or FLAG_STEAL_TOP_FOCUS_DISABLED
+            }
+            // Android 17 (API 37): ALLOWS_CONTENT_MODE_SWITCH requires PUBLIC+TRUSTED and
+            // must not combine with OWN_CONTENT_ONLY, so swap it in only on the trusted
+            // attempt; the untrusted retry keeps OWN_CONTENT_ONLY and never sets it.
+            // (Literal 37: compileSdk 36 has no constant for it yet.)
+            if (sdk >= 37 && trusted) {
+                flags = (flags and FLAG_OWN_CONTENT_ONLY.inv()) or FLAG_ALLOWS_CONTENT_MODE_SWITCH
             }
             return flags
         }

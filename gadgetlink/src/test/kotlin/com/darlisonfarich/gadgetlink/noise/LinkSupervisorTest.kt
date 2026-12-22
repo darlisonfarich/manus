@@ -87,7 +87,9 @@ private class FakeApi : MuseApiPort {
 private class FakeLauncher : SessionLauncher {
     class Launch(val vm: Vm, val pairing: PairingRecord, val events: SessionLauncher.Events) : SessionLauncher.Handle {
         var stopped = false
+        var pongs: Long? = null
         override fun stop() { stopped = true }
+        override fun pongCount(): Long? = pongs
     }
 
     val launches = ArrayList<Launch>()
@@ -144,7 +146,7 @@ class LinkSupervisorTest {
         r.world.advance(1)
         assertEquals(2, r.spy.count(SupervisorState.NOT_PAIRED))
         r.store.state = PairingLoad.Paired(record(savedAt = r.world.clock.wallSeconds()))
-        r.world.advance(30_000)
+        r.world.advance(60_000) // rodada 2: poll terminal espaça (30s -> 60s -> ... -> 15min)
         assertEquals(1, r.launcher.launches.size)
     }
 
@@ -400,16 +402,68 @@ class LinkSupervisorTest {
     }
 
     @Test
-    fun aRevokedPairingOnRefreshDeletesItAndWaitsFiveMinutes() {
+    fun aRevokedPairingOnRefreshDeletesItOnlyAfterThreeConfirmations() {
+        // Build 85: um 401 isolado não apaga o pareamento; só a 3ª confirmação espaçada apaga.
         val r = rig(record(savedAt = 1_000_000L - 4 * 3600))
         r.api.defaultRefresh = RefreshResult(null, 401)
         r.start()
-        assertEquals(1, r.store.deletes)
+        assertEquals(0, r.store.deletes)
         assertTrue(r.launcher.launches.isEmpty())
-        assertTrue(r.api.fetches.isEmpty())
         assertEquals(300_000L, r.world.delays.last())
         r.world.advance(300_000)
+        assertEquals(0, r.store.deletes)
+        r.world.advance(300_000)
+        assertEquals(1, r.store.deletes)
+        r.world.advance(300_000)
         assertEquals(SupervisorState.NOT_PAIRED, r.spy.last())
+    }
+
+    // ---- build 85: deadline de sessão travada -------------------------------------------------------
+    @Test
+    fun aConnectingSessionStuckPastNinetySecondsIsKilledByTheWatchdog() {
+        val r = rig()
+        r.start()
+        assertEquals(SupervisorState.CONNECTING, r.spy.last())
+        r.world.sleep(89_000)
+        r.supervisor.nudge(); r.world.runDue()
+        assertFalse(r.last().stopped)
+        r.world.sleep(2_000)
+        r.supervisor.nudge(); r.world.runDue()
+        assertTrue("sessão zumbi morta pelo vigia", r.last().stopped)
+        assertEquals(SupervisorState.WAITING_TO_RECONNECT, r.spy.last())
+        r.world.advance(2_000)
+        assertEquals(2, r.launcher.launches.size)
+    }
+
+    @Test
+    fun aRegisteredSessionWithoutNewPongsPastNinetySecondsIsKilled() {
+        val r = rig()
+        r.start()
+        r.last().pongs = 5
+        r.last().events.onRegistered(); r.world.runDue()
+        r.world.sleep(60_000)
+        r.last().pongs = 8
+        r.supervisor.nudge(); r.world.runDue()
+        assertFalse(r.last().stopped)
+        assertEquals(60_000L, r.supervisor.lastPongAtMs)
+        r.world.sleep(91_000)
+        r.supervisor.nudge(); r.world.runDue()
+        assertTrue(r.last().stopped)
+    }
+
+    @Test
+    fun aRegisteredSessionWithFreshPongsIsLeftAlone() {
+        val r = rig()
+        r.start()
+        r.last().pongs = 1
+        r.last().events.onRegistered(); r.world.runDue()
+        repeat(5) {
+            r.world.sleep(60_000)
+            r.last().pongs = (r.last().pongs ?: 0) + 3
+            r.supervisor.nudge(); r.world.runDue()
+            assertFalse(r.last().stopped)
+        }
+        assertEquals(SupervisorState.REGISTERED, r.spy.last())
     }
 
     // ---- 401 na lista de VMs -----------------------------------------------------------------------
@@ -546,17 +600,212 @@ class LinkSupervisorTest {
     }
 
     @Test
-    fun theWatchdogLeavesALiveOrConnectingSessionAlone() {
-        val r = rig()
-        r.start()
-        r.world.sleep(10 * 60_000L) // connecting, nothing pending
-        r.supervisor.nudge(); r.world.runDue()
+    fun aRegisteredSessionThatNeverPingsDiesByAge() {
+        // Rodada 2 (6): null desde sempre NÃO mata (sem evidência); já viu contagem e
+        // ela sumiu -> morre após ~10 min de null.
+        val never = rig(); never.start()
+        never.last().events.onRegistered(); never.world.runDue()
+        never.world.sleep(30 * 60_000L); never.supervisor.nudge(); never.world.runDue()
+        assertFalse("pongCount null desde sempre não entra no ciclo kill", never.last().stopped)
+
+        val r = rig(); r.start()
+        r.last().pongs = 5
         r.last().events.onRegistered(); r.world.runDue()
-        r.world.sleep(10 * 60_000L)
-        r.supervisor.nudge(); r.world.runDue()
-        assertEquals(1, r.launcher.launches.size)
+        r.supervisor.nudge(); r.world.runDue() // viu contagem
+        r.last().pongs = null
+        r.world.sleep(9 * 60_000L); r.supervisor.nudge(); r.world.runDue()
         assertFalse(r.last().stopped)
-        assertEquals(SupervisorState.REGISTERED, r.spy.last())
+        r.world.sleep(2 * 60_000L); r.supervisor.nudge(); r.world.runDue()
+        assertTrue("contagem sumiu por 10+ min: morto", r.last().stopped)
+    }
+
+    @Test
+    fun anExpiredTokenRefreshesAfterProcessDeath() {
+        // Build 86 (4): processo novo, token velho (idade pela parede) -> gira antes de conectar.
+        val r = rig(record(savedAt = 1_000_000L - 4 * 3600))
+        r.start()
+        assertEquals(1, r.api.refreshes.size)
+        assertEquals("new-access", r.last().pairing.accessToken)
+    }
+
+    @Test
+    fun auth401IsSpacedEvenUnderNudge() {
+        // Build 86 (5): 401 contado uma vez; nudge/force dentro do espaçamento não chama a API.
+        val backing = object : AuthRejectionStore {
+            var v: AuthRejectionStore.Entry? = null
+            override fun load() = v
+            override fun save(count: Int, lastWallMs: Long, pairingKey: String): Boolean {
+                v = AuthRejectionStore.Entry(count, lastWallMs, pairingKey); return true
+            }
+            override fun clear(): Boolean { v = null; return true }
+        }
+        val world = FakeWorld(); val store = FakeStore(PairingLoad.Paired(record(savedAt = 1_000_000L - 4 * 3600)))
+        val api = FakeApi(); api.defaultRefresh = RefreshResult(null, 401); api.defaultFetch = VmList(listOf(vmA), 200)
+        val launcher = FakeLauncher(); val spy = Spy()
+        val sup = LinkSupervisor("dev", null, null, store, api, launcher, world.scheduler, world.clock, spy, backing)
+        sup.start(); world.runDue()
+        assertEquals(1, api.refreshes.size)
+        assertEquals(1, backing.v!!.count)
+        repeat(5) { sup.nudge(); world.runDue(); world.sleep(30_000) }
+        assertEquals("nudge não fura o espaçamento do 401 (force idem)", 1, api.refreshes.size)
+        assertEquals(0, store.deletes)
+        // Segundo supervisor (morte do processo) herda o espaçamento persistido.
+        val api2 = FakeApi(); api2.defaultRefresh = RefreshResult(null, 401); api2.defaultFetch = VmList(listOf(vmA), 200)
+        val sup2 = LinkSupervisor("dev", null, null, store, api2, FakeLauncher(), world.scheduler, world.clock, Spy(), backing)
+        sup2.start(); world.runDue()
+        assertEquals("persistido espaça o processo novo", 0, api2.refreshes.size)
+        // Relógio para trás: espaçamento vencido, sem lockout.
+        world.wall -= 10_000_000L
+        store.state = PairingLoad.Paired(record(savedAt = world.wall - 4 * 3600))
+        val api3 = FakeApi(); api3.defaultRefresh = RefreshResult(null, 401); api3.defaultFetch = VmList(listOf(vmA), 200)
+        val sup3 = LinkSupervisor("dev", null, null, store, api3, FakeLauncher(), world.scheduler, world.clock, Spy(), backing)
+        sup3.start(); world.runDue()
+        assertEquals("relógio p/ trás libera a tentativa", 1, api3.refreshes.size)
+        // Re-pair (refreshToken novo) não herda o contador do pareamento velho.
+        world.wall += 10_000_000L
+        val store2 = FakeStore(PairingLoad.Paired(record(savedAt = 1_000_000L - 4 * 3600).copy(refreshToken = "brand-new")))
+        val api4 = FakeApi(); api4.defaultRefresh = RefreshResult(null, 401); api4.defaultFetch = VmList(listOf(vmA), 200)
+        val sup4 = LinkSupervisor("dev", null, null, store2, api4, FakeLauncher(), world.scheduler, world.clock, Spy(), backing)
+        sup4.start(); world.runDue()
+        assertEquals("re-pair começa do zero", 1, api4.refreshes.size)
+        assertEquals(1, backing.v!!.count)
+    }
+
+    @Test
+    fun registeredNullPongUsesOwnRegistrationNotPreviousSession() {
+        // A vê contagem, morre; B registra null 11 min depois: nudge NÃO mata B na hora
+        // (timestamp de A), só 10 min após o registro de B.
+        val r = rig(); r.start()
+        r.last().pongs = 5; r.last().events.onRegistered(); r.world.runDue()
+        r.supervisor.nudge(); r.world.runDue()
+        r.last().events.onEnded(LinkOutcome.CLOSED, 3_600_000); r.world.runDue(); r.world.advance(1_000)
+        assertEquals(2, r.launcher.launches.size)
+        r.world.sleep(11 * 60_000L)
+        r.last().pongs = null; r.last().events.onRegistered(); r.world.runDue()
+        r.supervisor.nudge(); r.world.runDue()
+        assertFalse("B null recém-registrada não herda morte de A", r.last().stopped)
+        r.world.sleep(30 * 60_000L); r.supervisor.nudge(); r.world.runDue()
+        assertFalse("B null legítimo (evidência é por sessão): nunca ciclo kill após A", r.last().stopped)
+    }
+
+    @Test
+    fun forceRefreshAfterFetch401IsSpacedWithZeroApiCalls() {
+        // Token fresco: 1ª passagem não renova, fetch dá 401 -> maybeRefresh(force=true)
+        // de verdade; espaçamento persistido barra com ZERO chamadas de refresh.
+        val backing = object : AuthRejectionStore {
+            var v: AuthRejectionStore.Entry? = null
+            override fun load() = v
+            override fun save(c: Int, w: Long, k: String): Boolean { v = AuthRejectionStore.Entry(c, w, k); return true }
+            override fun clear(): Boolean { v = null; return true }
+        }
+        val world = FakeWorld()
+        val store = FakeStore(PairingLoad.Paired(record(savedAt = 1_000_000L - 4 * 3600)))
+        val api = FakeApi(); api.defaultRefresh = RefreshResult(null, 401); api.defaultFetch = VmList(listOf(vmA), 200)
+        val sup = LinkSupervisor("dev", null, null, store, api, FakeLauncher(), world.scheduler, world.clock, Spy(), backing)
+        sup.start(); world.runDue()
+        assertEquals(1, api.refreshes.size); assertEquals(1, backing.v!!.count)
+        // Novo processo, token fresco (salvo agora), fetch 401 força refresh espaçado.
+        store.state = PairingLoad.Paired(record(savedAt = world.clock.wallSeconds()))
+        val api2 = FakeApi(); api2.defaultFetch = VmList(emptyList(), 401)
+        val sup2 = LinkSupervisor("dev", null, null, store, api2, FakeLauncher(), world.scheduler, world.clock, Spy(), backing)
+        sup2.start(); world.runDue()
+        assertEquals("fetch aconteceu", 1, api2.fetches.size)
+        assertEquals("force=true espaçado: zero API de refresh", 0, api2.refreshes.size)
+    }
+
+    @Test
+    fun authLoadFailureDegradesAndFreshTokenNeverLoads() {
+        var loads = 0
+        val backing = object : AuthRejectionStore {
+            var v: AuthRejectionStore.Entry? = null
+            override fun load(): AuthRejectionStore.Entry? { loads++; if (loads == 1) throw RuntimeException("io"); return v }
+            override fun save(c: Int, w: Long, k: String): Boolean { v = AuthRejectionStore.Entry(c, w, k); return true }
+            override fun clear(): Boolean { v = null; return true }
+        }
+        val world = FakeWorld()
+        val store = FakeStore(PairingLoad.Paired(record(savedAt = 1_000_000L - 4 * 3600)))
+        val api = FakeApi(); api.defaultRefresh = RefreshResult(null, 401); api.defaultFetch = VmList(listOf(vmA), 200)
+        val sup = LinkSupervisor("dev", null, null, store, api, FakeLauncher(), world.scheduler, world.clock, Spy(), backing)
+        sup.start(); world.runDue()
+        assertEquals("load falhou: degrada log+segue, não veta refresh devido", 1, api.refreshes.size)
+        assertEquals(1, loads)
+        // Token fresco: load nem acontece.
+        var loads2 = 0
+        val backing2 = object : AuthRejectionStore {
+            override fun load(): AuthRejectionStore.Entry? { loads2++; throw RuntimeException("io") }
+            override fun save(c: Int, w: Long, k: String) = true
+            override fun clear() = true
+        }
+        val store2 = FakeStore(PairingLoad.Paired(record(savedAt = world.clock.wallSeconds())))
+        val api2 = FakeApi(); api2.defaultFetch = VmList(listOf(vmA), 200)
+        val sup2 = LinkSupervisor("dev", null, null, store2, api2, FakeLauncher(), world.scheduler, world.clock, Spy(), backing2)
+        sup2.start(); world.runDue()
+        assertEquals("token fresco: zero load", 0, loads2)
+        assertEquals(0, api2.refreshes.size); assertEquals(1, api2.fetches.size)
+        // Commit false é logado.
+        val backing3 = object : AuthRejectionStore {
+            override fun load(): AuthRejectionStore.Entry? = null
+            override fun save(c: Int, w: Long, k: String) = false
+            override fun clear() = false
+        }
+        val store3 = FakeStore(PairingLoad.Paired(record(savedAt = 1_000_000L - 4 * 3600)))
+        val api3 = FakeApi(); api3.defaultRefresh = RefreshResult(null, 401); api3.defaultFetch = VmList(listOf(vmA), 200)
+        val spy3 = Spy()
+        LinkSupervisor("dev", null, null, store3, api3, FakeLauncher(), world.scheduler, world.clock, spy3, backing3)
+            .start(); world.runDue()
+        assertTrue("commit false logado", spy3.logs.any { it.contains("commit failed") })
+    }
+
+    @Test
+    fun rePairWithAuthLoadFailureDoesNotInheritCounterOrDelete() {
+        // Rodada5-5: contador 2 do pareamento velho em memória; re-pair + load falho
+        // -> 401 não vira 3º, não apaga, não salva por cima.
+        var failLoad = false
+        val backing = object : AuthRejectionStore {
+            var v: AuthRejectionStore.Entry? = null
+            override fun load(): AuthRejectionStore.Entry? { if (failLoad) throw RuntimeException("io"); return v }
+            override fun save(c: Int, w: Long, k: String): Boolean { v = AuthRejectionStore.Entry(c, w, k); return true }
+            override fun clear(): Boolean { v = null; return true }
+        }
+        val world = FakeWorld()
+        val store = FakeStore(PairingLoad.Paired(record(savedAt = 1_000_000L - 4 * 3600)))
+        val api = FakeApi(); api.defaultRefresh = RefreshResult(null, 401); api.defaultFetch = VmList(listOf(vmA), 200)
+        val sup = LinkSupervisor("dev", null, null, store, api, FakeLauncher(), world.scheduler, world.clock, Spy(), backing)
+        sup.start(); world.runDue(); assertEquals(1, backing.v!!.count)
+        world.advance(300_000); assertEquals(2, backing.v!!.count); assertEquals(0, store.deletes)
+        // Re-pair (refreshToken novo) com load falhando.
+        store.state = PairingLoad.Paired(record(savedAt = 1_000_000L - 4 * 3600).copy(refreshToken = "brand-new"))
+        failLoad = true
+        world.advance(300_000)
+        assertEquals("load falho veta deleção herdada", 0, store.deletes)
+        assertEquals("não salva por cima sem load ok", 2, backing.v!!.count)
+        world.advance(300_000); assertEquals(0, store.deletes)
+        // Load volta: chave velha não casa -> zera, 401 novo conta 1 do pareamento novo.
+        failLoad = false
+        world.advance(300_000)
+        assertEquals(0, store.deletes); assertEquals(1, backing.v!!.count)
+    }
+
+    @Test
+    fun terminalPollProgressionCapsAt15MinAndResets() {
+        val r = Rig(PairingLoad.NotPaired)
+        r.api.defaultFetch = VmList(listOf(vmB), 200)
+        r.start()
+        var count = 1
+        for (delay in listOf(30_000L, 60_000L, 120_000L, 240_000L, 480_000L, 900_000L, 900_000L)) {
+            r.world.advance(delay - 1)
+            assertEquals("antes do prazo $delay nada", count, r.spy.count(SupervisorState.NOT_PAIRED))
+            r.world.advance(1); count++
+            assertEquals("no prazo $delay dispara", count, r.spy.count(SupervisorState.NOT_PAIRED))
+        }
+        // Pareamento aparece: reset — volta a terminal depois, poll é 30s de novo.
+        r.store.state = PairingLoad.Paired(record(savedAt = r.world.clock.wallSeconds()))
+        r.world.advance(900_000L)
+        assertEquals(1, r.launcher.launches.size)
+        r.last().events.onEnded(LinkOutcome.UNPAIRED, 0); r.world.runDue()
+        val before = r.spy.count(SupervisorState.NOT_PAIRED)
+        r.world.advance(29_999); assertEquals(before, r.spy.count(SupervisorState.NOT_PAIRED))
+        r.world.advance(1); assertEquals(before + 1, r.spy.count(SupervisorState.NOT_PAIRED))
     }
 
     @Test

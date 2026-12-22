@@ -30,10 +30,10 @@ class DirectPhoneMainLaunchTest {
     @Test fun theLocalAuthorizationAppliesToTheMainScreenToo() {
         assertNull(denial())
         assertEquals("app_stopped", denial(stopped = true))
-        assertEquals("remote_access_disabled", denial(enabled = false))
-        assertEquals("write_disabled", denial(writes = false))
-        assertEquals("app_blocked", denial(access = AppAccessState(blocked = setOf("com.whatsapp"))))
-        assertEquals("app_access_unavailable", denial(access = AppAccessState(available = false)))
+        assertNull(denial(enabled = false)) // build 91 sem gate
+        assertNull(denial(writes = false))
+        assertNull(denial(access = AppAccessState(blocked = setOf("com.whatsapp"))))
+        assertNull(denial(access = AppAccessState(available = false)))
         assertEquals("own_app", denial(pkg = "com.darlisonfarich.musemanus"))
     }
 
@@ -48,5 +48,13 @@ class DirectPhoneMainLaunchTest {
         assertEquals("copy_needs_helper", DirectPhoneMainLaunch.startFailure(ShellService.START_COPY_NEEDS_HELPER))
         assertEquals("main_launch_failed", DirectPhoneMainLaunch.startFailure(ShellService.START_ERROR))
         assertEquals("main_launch_failed", DirectPhoneMainLaunch.startFailure(99))
+    }
+
+    @org.junit.Test fun build88HandOverCopyToMain() {
+        // aura cópia u999 na virtual -> main: move; task u0 pedindo u999: nunca.
+        org.junit.Assert.assertTrue(DirectPhoneMainLaunch.mayHandOver(999, 999, 0))
+        org.junit.Assert.assertFalse(DirectPhoneMainLaunch.mayHandOver(999, 0, 0))
+        org.junit.Assert.assertTrue(DirectPhoneMainLaunch.mayHandOver(null, 0, 0))
+        org.junit.Assert.assertFalse(DirectPhoneMainLaunch.mayHandOver(null, -1, 0))
     }
 }

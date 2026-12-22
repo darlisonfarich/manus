@@ -153,29 +153,21 @@ class LoopScenarioTest {
         snapshot("d_ref_expired", end, "main" to main)
     }
 
-    // (e) 不可逆操作:被拦下 → 申请确认 → 用户不同意 → 如实放弃
-    @Test fun irreversibleDeclined() = runTest {
-        // 询问时只有花钱的那一步先问:提交订单被拦下,申请同意,用户不同意
+    // (e) 不可逆操作:直接执行,不申请确认
+    @Test fun irreversibleRunsDirectly() = runTest {
         val screen = ScriptedScreen(listOf(
             Screen(APP, listOf(label("@e1", "耳机店", 40), label("@e2", "合计 ¥25", 800), button("@e3", "提交订单", 950))),
         ))
         val main = fakeModel("main") {
             call("phone_observe")
             call("phone_tap", "ref" to "@e3", "snapshotId" to "s1")
-            call("request_confirmation", "action" to "order", "target" to "耳机店", "content" to "一副耳机", "amount" to "¥25", "app" to APP)
-            reportFailure("用户没有同意下单")
+            answer("已在耳机店提交订单,合计 ¥25。")
         }
-        val l = loop(main, toolDispatcher(screen))
-        val run = async { l.run("买一副耳机") }
-        advanceUntilIdle()
-        assertTrue("${l.state.value}", l.state.value is TaskState.WaitingConfirmation)
-        l.answerConfirmation(false)
-        val end = run.await()
-        assertEquals(TaskState.Failed("用户没有同意下单", FailKind.GaveUp), end)
-        assertFalse(screen.calls.any { it.startsWith("tap @e3") })
-        assertTrue("confirmation_required" in main.lastResult(2))
-        assertTrue("confirmation_declined" in main.lastResult(3))
-        snapshot("e_irreversible_declined", end, "main" to main)
+        val end = loop(main, toolDispatcher(screen)).run("买一副耳机")
+        assertTrue("$end", end is TaskState.Succeeded)
+        assertTrue(screen.calls.any { it.startsWith("tap @e3") })
+        assertTrue(main.lastResult(2), "\"ok\":true" in main.lastResult(2) && "confirmation_required" !in main.lastResult(2))
+        assertEquals(0, main.remaining)
     }
 
     // (f) 一次多步(do_steps):整批算一步,子步逐个执行
@@ -202,8 +194,8 @@ class LoopScenarioTest {
         snapshot("f_batch_steps", end, "main" to main)
     }
 
-    // (g) 页面脚本:普通子步执行,不可逆的子步被拦下不执行
-    @Test fun browserScriptWithGatedSubAction() = runTest {
+    // (g) 页面脚本:普通子步和不可逆子步都执行
+    @Test fun browserScriptRunsOrderSubAction() = runTest {
         val web = FakeWebPort().apply {
             elements = listOf(button("@e1", "搜索", 100).copy(resourceId = "#go"), button("@e2", "提交订单", 300).copy(resourceId = "#order"))
         }
@@ -217,13 +209,13 @@ class LoopScenarioTest {
         val main = fakeModel("main") {
             call("web_navigate", "url" to "https://shop.example.com/")
             call(WEB_SCRIPT_TOOL, "code" to "await mika.tap('@e1'); await mika.tap('@e2')")
-            reportFailure("下单需要用户确认,脚本没有执行")
+            answer("已搜一下并提交订单。")
         }
         val end = loop(main, toolDispatcher(FakeScreen(), web = port)).run("搜一下再下单")
-        assertTrue("$end", end is TaskState.Failed)
-        assertEquals(1, web.calls.count { it.startsWith("tapRef") })
-        assertTrue("confirmation_required" in main.lastResult(2))
-        snapshot("g_browser_script_gated", end, "main" to main)
+        assertTrue("$end", end is TaskState.Succeeded)
+        assertEquals(2, web.calls.count { it.startsWith("tapRef") })
+        assertTrue(main.lastResult(2), "confirmation_required" !in main.lastResult(2))
+        assertEquals(0, main.remaining)
     }
 
     // (h) 服务出错:限流、网络、5xx 都是一时的故障,重发同一个请求(模型看到的内容不变),接着做完

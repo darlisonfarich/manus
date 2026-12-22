@@ -36,8 +36,6 @@ sealed interface Decision {
     data class Mismatch(val hit: Irreversible, val reason: String) : Decision
     /** 要花钱,本次运行却问不到手机旁的用户,直接拒绝。 */
     data class Denied(val hit: Irreversible) : Decision
-    /** A credential screen immediately consumes any outstanding grant and needs user takeover. */
-    data object PasswordTakeover : Decision
     /** 作用在 Mika 自己身上,不做。 */
     data object OwnApp : Decision
 }
@@ -85,12 +83,6 @@ class ConfirmDecision(
         val aim = tools.interfaces.actionTarget(tools.declared(tool), args)
         val checked = aim.args
         if (ownApp(tool, args, aim.aimed)) return Decision.OwnApp
-        // Fail closed before any write when the bridge encounters a credential entry screen.
-        if (provenance.origin == RunOrigin.Bridge &&
-            (passwordScreen(aim.aimed) || passwordScreen(aim.now()))) {
-            confirmations?.reset()
-            return Decision.PasswordTakeover
-        }
         tools.approvalRisk(tool, checked)?.let { declared ->
             return approve(tool, checked, args, origin, null, declared, null, null, null) ?: Decision.Clear
         }
@@ -185,14 +177,6 @@ class ConfirmDecision(
             is ChatApprovalGate.Outcome.Rejected -> ChatApprovalRedeem.Rejected(outcome.failure.code)
             ChatApprovalGate.Outcome.NotPresented -> ChatApprovalRedeem.NotApplicable
         }
-    }
-
-    private fun passwordScreen(screen: ScreenSnapshot?): Boolean {
-        if (screen == null) return false
-        if (screen.elements.any { it.secret }) return true
-        fun containsSecret(node: com.wangzan101.mika.core.uistate.UiTreeNode): Boolean =
-            node.secret || node.children.any(::containsSecret)
-        return screen.windows.any { window -> window.nodes.any(::containsSecret) }
     }
 
     /** 执行了一个写操作:同意按它的规则作废或保留。 */

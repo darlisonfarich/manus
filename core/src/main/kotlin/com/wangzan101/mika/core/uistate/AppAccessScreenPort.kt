@@ -31,7 +31,6 @@ class AppAccessScreenPort(
 
     override suspend fun checkAppAccess() {
         val state = appAccess.current()
-        if (!state.available) throw AppAccessDenied("app_access_unavailable", null)
         val guarded = protectedUi()
         if (state.blocked.isEmpty() && !guarded) return
         if (stillVerified(state, guarded)) return
@@ -57,7 +56,6 @@ class AppAccessScreenPort(
             targets = packages()
             s = appAccess.current()
         }
-        if (!s.available) throw AppAccessDenied("app_access_unavailable", null)
         for (pkg in targets) {
             if (guarded && ownPackage != null && pkg == ownPackage) throw AppAccessDenied("app_access_protected", pkg)
             s.denial(pkg)?.let { throw it }
@@ -68,7 +66,6 @@ class AppAccessScreenPort(
     /** 读一屏:读到的就带着窗口归属,读完拿它核对;端口不给窗口时退回问窗口。 */
     private suspend fun observed(read: suspend () -> ScreenSnapshot): ScreenSnapshot {
         val state = appAccess.current()
-        if (!state.available) throw AppAccessDenied("app_access_unavailable", null)
         val guarded = protectedUi()
         if (state.blocked.isEmpty() && !guarded) return read()
         // 计数先取:读的过程中窗口变了,下一次就不沿用

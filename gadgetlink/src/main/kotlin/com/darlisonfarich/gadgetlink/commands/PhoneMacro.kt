@@ -54,11 +54,11 @@ object PhoneMacro {
     private const val MAX_ROW = 4
     private const val MAX_REPORT = 3
 
-    val OPS = setOf("open_app", "tap_text", "tap_desc", "tap_xy", "type_text", "wait_text", "media", "volume", "key", "wait_ms")
+    val OPS = setOf("open_app", "close_app", "tap_text", "tap_desc", "tap_xy", "type_text", "wait_text", "media", "volume", "key", "wait_ms", "swipe", "scroll")
     /** "tap" é apelido de tap_xy no parse (mesmos campos estritos); o passo guarda o nome canônico. */
     private val OP_ALIASES = mapOf("tap" to "tap_xy")
-    private val MEDIA = setOf("next", "previous", "play_pause")
-    private val KEYS = setOf("back", "home", "enter")
+    private val MEDIA = setOf("next", "previous", "play_pause", "play", "pause")
+    private val KEYS = setOf("back", "home", "enter", "recents", "volume_up", "volume_down", "volume_mute")
     private val MATCHES = setOf("exact", "contains", "prefix")
     private val SAFE = Regex("[a-z0-9_]{1,40}")
     private val VAR_NAME = Regex("[A-Za-z_][A-Za-z0-9_]{0,31}")
@@ -83,6 +83,8 @@ object PhoneMacro {
 
     sealed class Step(val op: String) {
         class OpenApp(val pkg: String, val cold: Boolean?, val target: String?) : Step("open_app")
+        /** Build 90: fecha UM app da janela do agente (phone.close_app avulso, mesmos gates). */
+        class CloseApp(val pkg: String, val user: Int?, val forceStop: Boolean?) : Step("close_app")
         class Tap(op: String, val selector: Selector, val timeoutMs: Long) : Step(op)
         /** Build 80: toque por coordenada normalizada 0–999, sem leitura de árvore (o phone.tap avulso). */
         class TapXy(val x: Int, val y: Int) : Step("tap_xy")
@@ -90,9 +92,11 @@ object PhoneMacro {
         class WaitText(val selector: Selector, val timeoutMs: Long) : Step("wait_text")
         class Media(val action: String) : Step("media")
         /** Build 61: o volume de mídia do celular direto no nível (phone.volume level), sem tela. */
-        class Volume(val level: Int) : Step("volume")
-        class Key(val key: String) : Step("key")
+        class Volume(val level: Int?, val direction: String? = null) : Step("volume")
+        class Key(val key: String, val target: String? = null) : Step("key")
         class WaitMs(val ms: Long) : Step("wait_ms")
+        /** Build 90: gesto direto — args já canônicos do phone.swipe/phone.scroll (screen incluído). */
+        class Gesture(op: String, val command: String, val args: Map<String, JsonElement>) : Step(op)
     }
 
     class Macro(val steps: List<Step>, val report: Selector?, val reportTimeoutMs: Long)
@@ -108,10 +112,12 @@ object PhoneMacro {
         name = NAME,
         description = "Run a whole known phone task in ONE call: an ordered list of steps executed on the phone itself, " +
             "each through the same checked read and gated action path as the single phone.* commands (no round trip " +
-            "between steps). Ops: open_app{package,cold?,target?}, tap_text/tap_desc{text|any,match?,role?,index?,timeout_ms?}, " +
+            "between steps). Ops: open_app{package,cold?,target?}, close_app{package,user?,force_stop?} (closes one app in your window, session and other windows stay), tap_text/tap_desc{text|any,match?,role?,index?,timeout_ms?}, " +
             "type_text{text,field?,field_match?,enter?,timeout_ms?}, wait_text{text|any,match?,role?,timeout_ms?}, " +
             "tap_xy{x,y} (alias tap; normalized 0-999 coordinates, no tree read), " +
-            "media{action: next|previous|play_pause}, volume{level: 0-100}, key{key: back|home|enter}, wait_ms{ms}. match: exact (default), " +
+            "media{action: next|previous|play_pause|play|pause}, volume{level: 0-100 | direction: up|down|mute}, key{key: back|home|enter|recents|volume_up|volume_down|volume_mute,target?: virtual|main}, wait_ms{ms}, " +
+            "swipe{startX,startY,endX,endY | direction: up|down|left|right (finger direction),distance?: 1-900,x?,y?,durationMs?/duration_ms?: 50-5000,target?: virtual|main}, " +
+            "scroll{direction: up|down|left|right (where the content goes),amount?: 1-20 | distance?: 1-900,x?,y?,durationMs?/duration_ms?,target?: virtual|main}. match: exact (default), " +
             "contains or prefix, case-insensitive; matches are ordered topmost first and contains/prefix take the topmost. " +
             "An exact-match tap whose text appears on more than one element taps the single actionable one (a display " +
             "showing the same text as its button is not ambiguity); with zero or several actionable matches it stops " +
@@ -196,6 +202,16 @@ object PhoneMacro {
                 val target = str(where, o, "target")?.also { if (it != "virtual" && it != "main") throw Invalid("invalid_macro $where field=target") }
                 Step.OpenApp(pkg, bool(where, o, "cold"), target)
             }
+            "close_app" -> {
+                checkKeys(where, o, setOf("op", "package", "user", "force_stop"))
+                val pkg = sub(where, str(where, o, "package") ?: throw Invalid("invalid_macro $where field=package"), vars)
+                if (pkg.isBlank() || pkg.length > 200) throw Invalid("invalid_macro $where field=package")
+                val user = o["user"]?.takeUnless { it is JsonNull }?.let { v ->
+                    (v as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull?.takeIf { it in 0..999_999 }
+                        ?: throw Invalid("invalid_macro $where field=user")
+                }
+                Step.CloseApp(pkg, user, bool(where, o, "force_stop"))
+            }
             "tap_text", "tap_desc" -> {
                 checkKeys(where, o, setOf("op", "text", "any", "match", "role", "index", "timeout_ms"))
                 Step.Tap(op, selector(where, o, vars, includeResourceId = op == "tap_desc"), timeout(where, o, DEFAULT_STEP_TIMEOUT_MS))
@@ -222,15 +238,27 @@ object PhoneMacro {
                 Step.Media(str(where, o, "action")?.takeIf { it in MEDIA } ?: throw Invalid("invalid_macro $where field=action"))
             }
             "volume" -> {
-                checkKeys(where, o, setOf("op", "level"))
-                val level = (o["level"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
-                    ?.takeIf { it in 0..100 } ?: throw Invalid("invalid_macro $where field=level")
-                Step.Volume(level)
+                // Build 88: direction também (volume_down na macro era invalid_macro -> executor_error).
+                checkKeys(where, o, setOf("op", "level", "direction"))
+                val direction = str(where, o, "direction")
+                if (direction != null) {
+                    if ("level" in o || direction !in setOf("up", "down", "mute"))
+                        throw Invalid("invalid_macro $where field=direction")
+                    Step.Volume(null, direction)
+                } else {
+                    val level = (o["level"] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull
+                        ?.takeIf { it in 0..100 } ?: throw Invalid("invalid_macro $where field=level")
+                    Step.Volume(level)
+                }
             }
             "key" -> {
-                checkKeys(where, o, setOf("op", "key"))
-                Step.Key(str(where, o, "key")?.takeIf { it in KEYS } ?: throw Invalid("invalid_macro $where field=key"))
+                checkKeys(where, o, setOf("op", "key", "target"))
+                val target = str(where, o, "target")?.also {
+                    if (it != "virtual" && it != "main") throw Invalid("invalid_macro $where field=target")
+                }
+                Step.Key(str(where, o, "key")?.takeIf { it in KEYS } ?: throw Invalid("invalid_macro $where field=key"), target)
             }
+            "swipe", "scroll" -> gesture(where, op, o)
             else -> {
                 checkKeys(where, o, setOf("op", "ms"))
                 val ms = (o["ms"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull
@@ -244,6 +272,67 @@ object PhoneMacro {
     private fun coord(where: String, o: JsonObject, key: String): Int =
         (o[key] as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull?.takeIf { it in 0..999 }
             ?: throw Invalid("invalid_macro $where field=$key")
+
+    private val DIRECTIONS = setOf("up", "down", "left", "right")
+
+    private fun intIn(where: String, o: JsonObject, key: String, range: IntRange): Int? {
+        val v = o[key]?.takeUnless { it is JsonNull } ?: return null
+        return (v as? JsonPrimitive)?.takeIf { !it.isString }?.intOrNull?.takeIf { it in range }
+            ?: throw Invalid("invalid_macro $where field=$key")
+    }
+
+    /**
+     * Build 90: swipe/scroll na macro (antes unknown_op -> executor_error). Emite os args canônicos
+     * do comando avulso, com target virando screen=main/agent (o host lê screen; target ele descarta).
+     * swipe: endpoints completos OU direction+distance(+centro x/y). scroll: direction + amount OU
+     * distance. durationMs/duration_ms divergentes = erro nomeado, nunca chute.
+     */
+    private fun gesture(where: String, op: String, o: JsonObject): Step {
+        checkKeys(where, o, setOf("op", "startX", "startY", "endX", "endY", "direction", "distance",
+            "amount", "x", "y", "durationMs", "duration_ms", "target"))
+        val args = LinkedHashMap<String, JsonElement>()
+        val direction = str(where, o, "direction")?.also {
+            if (it !in DIRECTIONS) throw Invalid("invalid_macro $where field=direction")
+        }
+        val distance = intIn(where, o, "distance", 1..900)
+        val amount = intIn(where, o, "amount", 1..20)
+        val x = intIn(where, o, "x", 0..999); val y = intIn(where, o, "y", 0..999)
+        if ((x == null) != (y == null)) throw Invalid("invalid_macro $where field=x")
+        val durCamel = intIn(where, o, "durationMs", 50..5000)
+        val durSnake = intIn(where, o, "duration_ms", 50..5000)
+        if (durCamel != null && durSnake != null && durCamel != durSnake)
+            throw Invalid("invalid_macro $where field=duration_ms")
+        (durCamel ?: durSnake)?.let { args["durationMs"] = JsonPrimitive(it) }
+        str(where, o, "target")?.also {
+            args["screen"] = JsonPrimitive(when (it) {
+                "main" -> "main"; "virtual", "agent" -> "agent"
+                else -> throw Invalid("invalid_macro $where field=target")
+            })
+        }
+        if (op == "scroll") {
+            if (direction == null) throw Invalid("invalid_macro $where field=direction")
+            if (amount != null && distance != null) throw Invalid("invalid_macro $where field=distance")
+            if (listOf("startX", "startY", "endX", "endY").any { it in o })
+                throw Invalid("invalid_macro $where reason=unknown_field")
+            args["direction"] = JsonPrimitive(direction)
+            amount?.let { args["amount"] = JsonPrimitive(it) }
+            distance?.let { args["distance"] = JsonPrimitive(it) }
+        } else {
+            if (amount != null) throw Invalid("invalid_macro $where field=amount")
+            val ends = listOf("startX", "startY", "endX", "endY").map { intIn(where, o, it, 0..999) }
+            when {
+                ends.all { it != null } && direction == null && distance == null && x == null ->
+                    listOf("startX", "startY", "endX", "endY").zip(ends).forEach { (k, v) -> args[k] = JsonPrimitive(v!!) }
+                ends.all { it == null } && direction != null -> {
+                    args["direction"] = JsonPrimitive(direction)
+                    distance?.let { args["distance"] = JsonPrimitive(it) }
+                }
+                else -> throw Invalid("invalid_macro $where field=startX")
+            }
+        }
+        x?.let { args["x"] = JsonPrimitive(it) }; y?.let { args["y"] = JsonPrimitive(it) }
+        return Step.Gesture(op, "phone.$op", args)
+    }
 
     private fun checkKeys(where: String, o: JsonObject, allowed: Set<String>) {
         if (o.keys.any { it !in allowed }) throw Invalid("invalid_macro $where reason=unknown_field")
@@ -511,6 +600,9 @@ object PhoneMacro {
             f.reason.substringBefore(':').substringBefore(';').trim()
                 .takeIf { SAFE.matches(it) } ?: f.code.wire
 
+        private fun keyArgs(key: String, target: String?): Map<String, JsonElement> =
+            buildMap { put("key", JsonPrimitive(key)); target?.let { put("target", JsonPrimitive(it)) } }
+
         private fun runStep(step: Step): Map<String, JsonElement> = when (step) {
             is Step.OpenApp -> {
                 lastTapKey = null // outra tela/contexto: o guard de repetição recomeça
@@ -518,6 +610,15 @@ object PhoneMacro {
                     put("package", JsonPrimitive(step.pkg))
                     step.cold?.let { put("cold", JsonPrimitive(it)) }
                     step.target?.let { put("target", JsonPrimitive(it)) }
+                })
+                emptyMap()
+            }
+            is Step.CloseApp -> {
+                lastTapKey = null
+                act("phone.close_app", buildMap {
+                    put("package", JsonPrimitive(step.pkg))
+                    step.user?.let { put("user", JsonPrimitive(it)) }
+                    step.forceStop?.let { put("force_stop", JsonPrimitive(it)) }
                 })
                 emptyMap()
             }
@@ -552,17 +653,25 @@ object PhoneMacro {
                 emptyMap()
             }
             is Step.Media -> { lastTapKey = null; act("phone.media", mapOf("action" to JsonPrimitive(step.action))); emptyMap() }
-            is Step.Volume -> { lastTapKey = null; act("phone.volume", mapOf("level" to JsonPrimitive(step.level))); emptyMap() }
+            is Step.Volume -> { lastTapKey = null
+                act("phone.volume", if (step.direction != null) mapOf("direction" to JsonPrimitive(step.direction))
+                    else mapOf("level" to JsonPrimitive(step.level!!))); emptyMap() }
             is Step.Key -> {
                 lastTapKey = null
                 when (step.key) {
-                    "back" -> act("phone.press_back", emptyMap())
-                    "home" -> act("phone.press_key", mapOf("key" to JsonPrimitive("KEYCODE_HOME")))
-                    else -> act("phone.press_key", mapOf("key" to JsonPrimitive("KEYCODE_ENTER")))
+                    "volume_up" -> act("phone.volume", mapOf("direction" to JsonPrimitive("up")))
+                    "volume_down" -> act("phone.volume", mapOf("direction" to JsonPrimitive("down")))
+                    "volume_mute" -> act("phone.volume", mapOf("direction" to JsonPrimitive("mute")))
+                    // Build 90: home/back/recents igual na virtual e na principal (target=main).
+                    "back" -> act("phone.press_back", step.target?.let { mapOf("target" to JsonPrimitive(it)) } ?: emptyMap())
+                    "home" -> act("phone.press_key", keyArgs("KEYCODE_HOME", step.target))
+                    "recents" -> act("phone.press_key", keyArgs("KEYCODE_APP_SWITCH", step.target))
+                    else -> act("phone.press_key", keyArgs("KEYCODE_ENTER", step.target))
                 }
                 emptyMap()
             }
             is Step.WaitMs -> { lastTapKey = null; sleep(minOf(step.ms, (budgetEnd - clock.now()).coerceAtLeast(0))); emptyMap() }
+            is Step.Gesture -> { lastTapKey = null; act(step.command, step.args); emptyMap() }
         }
 
         /** Cada tentativa de ação tem request_id próprio, derivado do da macro (reenvio idêntico do invoke = mesmos ids). */

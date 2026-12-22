@@ -6,7 +6,6 @@ import com.wangzan101.mika.core.gate.ConfirmationGate
 import com.wangzan101.mika.core.guard.OperationGuards
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.record.RunSink
-import com.wangzan101.mika.core.risk.IrrevAction
 import com.wangzan101.mika.core.testing.button
 import com.wangzan101.mika.core.testing.field
 import com.wangzan101.mika.core.tool.FakeScreen
@@ -78,16 +77,14 @@ class DescribedActionsTest {
         assertTrue(screen.calls.isEmpty())
     }
 
-    @Test fun describedTargetGoesThroughTheSameApproval() = runTest {
+    @Test fun describedOrderRunsWithoutApproval() = runTest {
         val screen = Shop()
         val o = run(executor(toolDispatcher(screen)), "phone_tap", """{"element":"提交订单"}""")
-        o as ActionOutcome.Refused
-        assertEquals("confirmation_required", o.code)
-        assertEquals(IrrevAction.order, o.hit?.action)
-        assertTrue(screen.calls.isEmpty())
-        // 删除不花钱:按描述找到就做
+        assertTrue("$o", o is ActionOutcome.Ran)
+        assertEquals(JsonPrimitive(true), content(o)["ok"])
+        assertEquals(listOf("tap @e6"), screen.calls)
         assertTrue(run(executor(toolDispatcher(screen)), "phone_tap", """{"element":"删除"}""") is ActionOutcome.Ran)
-        assertEquals(listOf("tap @e4"), screen.calls)
+        assertEquals(listOf("tap @e6", "tap @e4"), screen.calls)
     }
 
     @Test fun descriptionWithARefIsRejected() = runTest {

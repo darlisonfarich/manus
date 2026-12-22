@@ -53,7 +53,8 @@ class OkHttpLinkLauncher(
 
     override fun launch(vm: Vm, pairing: PairingRecord, events: SessionLauncher.Events): SessionLauncher.Handle {
         var registeredAtMs: Long? = null
-        val session = open(vm, pairing, registerDevice = true, listener = object : LinkListener {
+        val socketRef = java.util.concurrent.atomic.AtomicReference<WebSocket?>(null)
+        val session = open(vm, pairing, registerDevice = true, onSocket = { socketRef.set(it) }, listener = object : LinkListener {
             override fun onRegistered() {
                 registeredAtMs = clock.nowMs()
                 events.onRegistered()
@@ -78,6 +79,8 @@ class OkHttpLinkLauncher(
                 if (!session.isRegistered) null
                 else session.openRequest("POST", path, headers, body, sink)
             override fun resetChatStream(streamId: Long): Boolean = session.resetStream(streamId, "delegation")
+            override fun pongCount(): Long? =
+                (socketRef.get() as? RealWebSocket)?.let { runCatching { it.receivedPongCount().toLong() }.getOrNull() }
         }
     }
 
@@ -93,6 +96,7 @@ class OkHttpLinkLauncher(
         registerDevice: Boolean,
         listener: LinkListener,
         onUpgrade: (Int?) -> Unit = {},
+        onSocket: (WebSocket) -> Unit = {},
     ): LinkSession? {
         val host = pairing.noiseHost.ifEmpty { LinkWire.DEFAULT_NOISE_HOST }
         val vmId = vm.vmId.ifEmpty { vm.vmName }
@@ -105,16 +109,10 @@ class OkHttpLinkLauncher(
             return null
         }
 
-        // Nullable, não lateinit: a sessão nasce antes do WebSocket existir, e um callback do
-        // OkHttp pode chegar de outra thread antes da atribuição abaixo — enviar/fechar nesse
-        // intervalo é "ainda não há socket" (false / nada), nunca UninitializedPropertyAccess.
-        var ws: WebSocket? = null
-        val socket = object : LinkSocket {
-            override fun sendBinary(data: ByteArray): Boolean = ws?.send(data.toByteString()) ?: false
-            override fun close() {
-                ws?.close(1000, "done")
-            }
-        }
+        // A sessão nasce antes do WebSocket existir e onOpen pode chegar de outra thread antes de
+        // newWebSocket retornar: envios nesse intervalo ficam enfileirados (ordem preservada) e
+        // são entregues no attach, em vez de virarem falha terminal falsa (race do teste :223).
+        val socket = PendingSocket()
         val session = LinkSession(
             device = device(pairing), socket = socket, listener = listener, registerDevice = registerDevice,
             invokes = if (registerDevice) invokes else null,
@@ -132,7 +130,7 @@ class OkHttpLinkLauncher(
             .readTimeout(0, TimeUnit.MILLISECONDS) // o ping de 20 s é quem acusa uma conexão morta
             .build()
         log("connecting to ${vm.vmName.ifEmpty { vm.vmId }}" + if (appId != null) " (app $appId)" else "")
-        ws = http.newWebSocket(request, object : WebSocketListener() {
+        val ws = http.newWebSocket(request, object : WebSocketListener() {
             @Volatile private var opened = false
             private val pingsLogged = java.util.concurrent.atomic.AtomicBoolean(false)
 
@@ -170,6 +168,34 @@ class OkHttpLinkLauncher(
                 if (!opened && response != null) session.onUpgradeRejected(response.code) else session.onClosed(t.javaClass.simpleName)
             }
         })
+        if (!socket.attach(ws)) session.onClosed("send failed")
+        onSocket(ws)
         return session
+    }
+
+    /** LinkSocket que enfileira envios até o WebSocket real ser anexado. */
+    private class PendingSocket : LinkSocket {
+        private val lock = Any()
+        private var ws: WebSocket? = null
+        private var closed = false
+        private val pending = ArrayDeque<ByteArray>()
+
+        override fun sendBinary(data: ByteArray): Boolean = synchronized(lock) {
+            if (closed) false else ws?.send(data.toByteString()) ?: run { pending.addLast(data); true }
+        }
+
+        override fun close() {
+            val current = synchronized(lock) { closed = true; pending.clear(); ws }
+            current?.close(1000, "done")
+        }
+
+        fun attach(webSocket: WebSocket): Boolean = synchronized(lock) {
+            ws = webSocket
+            if (closed) { webSocket.close(1000, "done"); return true }
+            while (pending.isNotEmpty()) {
+                if (!webSocket.send(pending.removeFirst().toByteString())) { pending.clear(); return false }
+            }
+            true
+        }
     }
 }

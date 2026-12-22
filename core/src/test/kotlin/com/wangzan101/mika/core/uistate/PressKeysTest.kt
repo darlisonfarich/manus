@@ -35,4 +35,36 @@ class PressKeysTest {
     @Test fun scopedKeyWithoutDisplayReadbackSucceedsAfterInjection() {
         assertTrue(PressKeys.scopedKeyFailure(true, null) == null)
     }
+
+    @Test fun mediaPlayPauseAreRealKeysVirtualOnly() {
+        assertTrue(PressKeys.resolve("KEYCODE_MEDIA_PLAY", PressKeys.Scope.VirtualDisplay) == 126)
+        assertTrue(PressKeys.resolve("KEYCODE_MEDIA_PAUSE", PressKeys.Scope.VirtualDisplay) == 127)
+        assertTrue(PressKeys.resolve("127", PressKeys.Scope.VirtualDisplay) == 127)
+        assertTrue(PressKeys.resolve("KEYCODE_MEDIA_PAUSE", PressKeys.Scope.AnyDisplay) == null)
+        assertTrue(PressKeys.resolve("KEYCODE_NOPE", PressKeys.Scope.VirtualDisplay) == null)
+    }
+
+    @Test fun plainAliasesResolveWithScope() {
+        val v = PressKeys.Scope.VirtualDisplay
+        assertTrue(PressKeys.resolve("home", v) == 3)
+        assertTrue(PressKeys.resolve("recents", v) == 187)
+        assertTrue(PressKeys.resolve("back", v) == 4)
+        assertTrue(PressKeys.resolve("enter", v) == 66)
+        assertTrue(PressKeys.resolve("escape", v) == 111)
+        assertTrue(PressKeys.resolve("tab", v) == 61)
+        assertTrue(PressKeys.resolve(" Home ", v) == 3)
+        assertTrue(PressKeys.resolve("RECENTS", v) == 187)
+        // Virtual-only aliases stay blocked on any-display; any-display aliases work there.
+        assertTrue(PressKeys.resolve("home") == null)
+        assertTrue(PressKeys.resolve("recents") == null)
+        assertTrue(PressKeys.resolve("back") == 4)
+        assertTrue(PressKeys.resolve("power", v) == null)
+    }
+
+    @Test fun navigationKeysAreHomeBackRecentsOnly() {
+        assertTrue(PressKeys.isNavigationKey(3)); assertTrue(PressKeys.isNavigationKey(4))
+        assertTrue(PressKeys.isNavigationKey(187))
+        assertFalse(PressKeys.isNavigationKey(24)); assertFalse(PressKeys.isNavigationKey(26))
+        assertFalse(PressKeys.isNavigationKey(66))
+    }
 }

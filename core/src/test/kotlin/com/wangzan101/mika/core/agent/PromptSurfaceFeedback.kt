@@ -73,6 +73,7 @@ internal object PromptSurfaceFeedback {
             add("tap failed $code", toolDispatcher(s), "phone_tap", """{"x":1,"y":1}""")
         }
         add("tap failed with port hint", toolDispatcher(FakeScreen().apply { result = ActionResult.Failed("obscured", "盖住它的是登录弹窗") }), "phone_tap", """{"x":1,"y":1}""")
+        add("tap failed with cause token", toolDispatcher(FakeScreen().apply { result = ActionResult.Failed("obscured", "display_refused: helper refused") }), "phone_tap", """{"x":1,"y":1}""")
         add("tap unchanged", toolDispatcher(FakeScreen().apply { result = ActionResult.Ok(changed = false) }), "phone_tap", """{"x":1,"y":1}""")
         add("back unchanged", toolDispatcher(FakeScreen().apply { result = ActionResult.Ok(changed = false) }), "phone_back")
         add("scroll unchanged", toolDispatcher(FakeScreen().apply { result = ActionResult.Ok(changed = false, appSwitched = "com.y") }), "phone_scroll", """{"direction":"down"}""")

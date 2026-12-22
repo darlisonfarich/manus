@@ -38,7 +38,7 @@ internal object GadgetPhoneActions {
         "phone.cancel" to setOf("closed", "cancelledIntents", "closePending", "stillPlaying", "appsStopped", "mediaChecked"),
         // Build 74: one app closed, the session kept (see AgentAppClose).
         CLOSE_APP to setOf("closed", "package", "user", "tasksClosed", "verified", "media", "forceStopped", "forceStopRefused",
-            "active", "agentWindows", "mainScreenUnchanged"),
+            "active", "agentWindows", "mainScreenUnchanged", "tasksFailed"),
         // Build 61: Show taps and Pointer location through the helper (TouchOverlays); not a screen action, never a batch step.
         "phone.touch_overlays" to setOf("show_touches", "pointer_location"),
         // Build 61: the level the phone now has (read back), and the media key that was sent.
@@ -72,7 +72,8 @@ internal object GadgetPhoneActions {
         "A copy already open in your window asked onto the owner's screen is refused by name " +
         "(app_open_on_virtual_display), never moved silently. A copy has its own task and " +
         "account, so it opens in your window even while the owner uses the normal one " +
-        "(app_in_use_by_user is about the copy you asked for). Never type " +
+        "(build 89: the owner using the normal version on their screen never blocks your window; " +
+        "only another agent task holding the copy refuses, as app_in_use_by_other_task). Never type " +
         "the owner's passwords. The local app, stop and write authorization applies to both."
     /** Build 68 (owner, 06/12): the list tells the two versions of an app apart. */
     private val listAppsDescription = "List installed application package names and labels. An app installed twice (dual " +
@@ -87,7 +88,7 @@ internal object GadgetPhoneActions {
 
     /** Build 74 (owner, 09/12): the command to close one app; until now phone.cancel ended the whole session. */
     internal const val CLOSE_APP = "phone.close_app"
-    private const val CLOSE_APP_HOST = "phone_close_app"
+    internal const val CLOSE_APP_HOST = "phone_close_app"
     private val requestIdParam = ParamSpec(ParamType.STRING,
         "Unique idempotency key for this action, 8-64 characters of A-Z, a-z, 0-9, _ or -. Never reuse for a different operation.")
     private val closeAppDescription = "Close ONE app open in your windows (phone.status device.agentWindows) and keep the " +
@@ -105,7 +106,7 @@ internal object GadgetPhoneActions {
     )
     private val closeAppOptional = linkedMapOf(
         "user" to ParamSpec(ParamType.INTEGER,
-            "Only for the copy of an app installed twice: the user of that copy's device.agentWindows entry. Leave out for the normal version."),
+            "Only to pick between copies of an app installed twice: the user of that copy's device.agentWindows entry. Leave out to close the copy open in your window (the normal version, or the only copy held)."),
         "force_stop" to ParamSpec(ParamType.BOOLEAN,
             "Also stop the app's process when it is silent (default false: only an app still playing is stopped)."),
     )
@@ -116,9 +117,10 @@ internal object GadgetPhoneActions {
     private val closeAppsParam = ParamSpec(ParamType.BOOLEAN,
         "Also stop the apps of the released windows that still play (default false: music keeps playing).")
     private val pressKeyDescription = "Press a key allowed by the agent virtual-display key policy. HOME, volume and media " +
-        "keys are scoped to your window; Power remains blocked. Your window has no Recents screen: KEYCODE_APP_SWITCH is " +
-        "refused there (no_recents_in_agent_window) and works only with screen main, on the owner's order. To close an " +
-        "app use phone.close_app, never keys."
+        "keys work the same in your window and, with screen=main (or target=main), on the phone main screen " +
+        "(home/back/recents included); Power remains blocked. Recents (KEYCODE_APP_SWITCH) is allowed in your " +
+        "window too (build 89). Plain aliases home, recents, back, enter, escape and tab are accepted too. " +
+        "To close an app use phone.close_app, never keys. An unknown or disallowed key answers invalid_key."
 
     /**
      * Build 64: what the Muse reads about the two commands that now do more than the generated catalog (the mika golden)
@@ -130,13 +132,13 @@ internal object GadgetPhoneActions {
         "logged out; the first receives media keys), device.volume, device.battery, device.network, device.helper; plus " +
         "session state and whether writes are permitted. Call it first whenever the request depends on what the phone is " +
         "doing (what is playing and where, which app is open, whether an app is ready) instead of opening apps to find out."
-    private val mediaDescription = "Control the phone's music without touching any screen. play_pause, stop, next or " +
-        "previous go to the active player (the music playing, wherever it is). play_search plays what query finds straight " +
+    private val mediaDescription = "Control the phone's music without touching any screen. play, pause (real play/pause, not toggles), " +
+        "play_pause, stop, next or previous go to the active player (the music playing, wherever it is). play_search plays what query finds straight " +
         "in a player (package, else the one in use), opening nothing on the owner's screen, and answers playing, app, title " +
         "and artist, or the player's own error in playerError (e.g. logged out: tell the owner). Use play_search to play " +
         "music instead of opening the app. Works with no app open and the screen off."
     private val mediaRequired = linkedMapOf(
-        "action" to ParamSpec(ParamType.STRING, "play_pause, stop, next, previous or play_search"),
+        "action" to ParamSpec(ParamType.STRING, "play, pause, play_pause, stop, next, previous or play_search"),
         "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for this action. Never reuse for a different operation. [max 64 chars]"),
     )
     private val mediaSearchParams = linkedMapOf(
@@ -149,6 +151,24 @@ internal object GadgetPhoneActions {
      */
     internal val screenParam = ParamSpec(ParamType.STRING,
         "Screen: agent (default, the agent's own invisible window) or main (the phone's own screen, in front of the owner; only when the owner asked for it, or approved it when you asked because the agent's window could not do the job).")
+    /** Build 90: callers naturally send target=main/virtual (open_app vocabulary); accept it as screen alias. */
+    private val targetParam = ParamSpec(ParamType.STRING,
+        "Alias of screen: virtual/agent (default, agent's window) or main (phone's own screen; only when the owner asked).")
+    /** Build 90: gesto controlável no avulso — direção/distância/duração além dos endpoints. */
+    private val gestureParams = mapOf(
+        "phone.swipe" to linkedMapOf(
+            "direction" to ParamSpec(ParamType.STRING, "Finger direction up/down/left/right; alternative to startX/startY/endX/endY, with distance and optional center x/y."),
+            "distance" to ParamSpec(ParamType.INTEGER, "Finger travel with direction, normalized 1-900 (default 300). [1-900]"),
+            "x" to ParamSpec(ParamType.INTEGER, "Gesture center X [0-999] (with y; default 500)."),
+            "y" to ParamSpec(ParamType.INTEGER, "Gesture center Y [0-999] (with x; default 500)."),
+            "duration_ms" to ParamSpec(ParamType.INTEGER, "Alias of durationMs [50-5000]."),
+        ),
+        "phone.scroll" to linkedMapOf(
+            "distance" to ParamSpec(ParamType.INTEGER, "Exact finger travel, normalized 1-900 (overrides amount). [1-900]"),
+            "durationMs" to ParamSpec(ParamType.INTEGER, "Gesture duration ms [50-5000]."),
+            "duration_ms" to ParamSpec(ParamType.INTEGER, "Alias of durationMs [50-5000]."),
+        ),
+    )
     private val screenActions = setOf("phone.open_app", "phone.tap", "phone.type_text", "phone.scroll", "phone.swipe",
         "phone.gesture", "phone.press_key", "phone.press_back", "phone.run_batch")
 
@@ -184,19 +204,27 @@ internal object GadgetPhoneActions {
                 "phone.media" -> mediaDescription
                 "phone.cancel" -> cancelDescription
                 "phone.press_key" -> pressKeyDescription
+                "phone.swipe" -> "Swipe on the agent window (target virtual, default) or the phone main screen (target main, only when the owner asked). " +
+                    "Give startX/startY/endX/endY (0-999), or direction (finger direction up/down/left/right) with distance 1-900 and optional center x/y. durationMs/duration_ms 50-5000."
+                "phone.scroll" -> "Scroll on the agent window (target virtual, default) or the phone main screen (target main, only when the owner asked). " +
+                    "direction is where the content goes (down = further down); amount 1-20 or exact distance 1-900, optional center x/y, durationMs/duration_ms 50-5000."
                 else -> stub.description.removePrefix(CommandSpec.STUB_PREFIX)
             }
             CommandSpec(stub.name, description,
                 if (media) mediaRequired else stub.required,
                 (if (openApp) stub.optional + ("target" to openAppTarget) + ("stay" to stayParam) + ("user" to userParam)
                 else if (media) mediaSearchParams + stub.optional
-                else if (stub.name == "phone.cancel") stub.optional + (CLOSE_APPS_PARAM to closeAppsParam) else stub.optional) +
-                    (if (stub.name in screenActions) mapOf("screen" to screenParam) else emptyMap()),
+                else if (stub.name == "phone.cancel") stub.optional + (CLOSE_APPS_PARAM to closeAppsParam)
+                else stub.optional + gestureParams[stub.name].orEmpty()) +
+                    (if (stub.name in screenActions) mapOf("screen" to screenParam) + (if (openApp) emptyMap() else mapOf("target" to targetParam)) else emptyMap()),
                 stub.timeoutMs, stub.writes, implemented = true,
                 // Cancel ends the registration's pending work as its expected effect.
                 replayScope = if (stub.name == "phone.cancel") null else scope,
                 immediate = stub.name in immediateActions,
             ) { args ->
+                if (stub.name in screenActions && !openApp) targetProblem(args)?.let {
+                    return@CommandSpec CommandResult.Err(ErrorCode.EXECUTOR_ERROR, it)
+                }
                 val raw = try {
                     runBlocking {
                         if (stub.name in deviceActions) deviceCall(stub.name)
@@ -333,11 +361,30 @@ internal object GadgetPhoneActions {
         }
     }
 
+    /** Build 90: invalid/conflicting screen/target named, never silently dropped to the virtual window. */
+    internal fun targetProblem(args: JsonObject): String? {
+        fun norm(k: String): String? = when ((args[k] as? JsonPrimitive)?.content?.lowercase()) {
+            "main" -> "main"; "agent", "virtual" -> "agent"; else -> null
+        }
+        if ("screen" in args && norm("screen") == null) return "invalid_target: screen must be agent or main"
+        if ("target" in args && norm("target") == null) return "invalid_target: target must be virtual or main"
+        if ("screen" in args && "target" in args && norm("screen") != norm("target"))
+            return "invalid_target: screen and target disagree; give one"
+        return null
+    }
+
     /** A batch (and the reconcile of one) reaches the host with internal step names; other commands are untouched. */
     internal fun translate(name: String, args: JsonObject): JsonObject {
-        if (name != "phone.run_batch" && name != "phone.reconcile") return args
-        val commands = args["commands"] as? JsonArray ?: return args
-        return JsonObject(args + ("commands" to DirectPhoneBatchSteps.toInternal(commands, batchSteps)))
+        // Build 90: target=main/virtual -> screen=main/agent (open_app keeps its own target).
+        val aliased = if (name != "phone.open_app" && "target" in args) {
+            val screen = when ((args["target"] as? JsonPrimitive)?.content?.lowercase()) {
+                "main" -> "main"; "virtual", "agent" -> "agent"; else -> null
+            }
+            if (screen == null) args else JsonObject(args - "target" + ("screen" to JsonPrimitive(screen)))
+        } else args
+        if (name != "phone.run_batch" && name != "phone.reconcile") return aliased
+        val commands = aliased["commands"] as? JsonArray ?: return aliased
+        return JsonObject(aliased + ("commands" to DirectPhoneBatchSteps.toInternal(commands, batchSteps)))
     }
 
     internal fun result(name: String, raw: JsonObject): CommandResult {
@@ -354,7 +401,11 @@ internal object GadgetPhoneActions {
         val error = (failedStep?.get("error") ?: raw["error"]) as? JsonPrimitive
         // A batch step carries its own host hint (including background_launch_blocked); preserve it
         // when the batch wrapper has no top-level cause.
+        // Build 94: ScreenContext buries the launch hint in message (no cause). Recover ONLY the
+        // fixed allowlisted token (display_refused/start_error), never free message text.
+        val message = ((failedStep?.get("message") ?: raw["message"]) as? JsonPrimitive)?.content.orEmpty()
         val cause = ((failedStep?.get("cause") ?: raw["cause"]) as? JsonPrimitive)?.content
+            ?: LAUNCH_HINT_TOKENS.firstOrNull { "$it:" in message } // legacy fallback; structured cause above wins
         val reason = error?.content
         // Part of a batch already ran: whatever stopped the rest, Muse must reconcile instead of retrying.
         // Build 80: completed counts successes only. When the step results ride along they are the proof —
@@ -410,16 +461,27 @@ internal object GadgetPhoneActions {
             // An opening that did not reach the virtual screen (cold start: no display, no owner, cold service). The
             // phone did not run anything, so this is a missing precondition, never a bare executor error. When Mika had
             // no visible window Android blocks the start without throwing, and the host's hint carries that token.
-            reason in OPEN_NOT_REACHED -> CommandResult.Err(ErrorCode.UNAVAILABLE, openNotReachedDetail(reason!!, cause))
+            reason in OPEN_NOT_REACHED -> CommandResult.Err(ErrorCode.UNAVAILABLE,
+                openNotReachedDetail(reason!!, cause) + traceSuffix(cause, message))
             // The host names why it is unavailable (accessibility_off, gadget_link_down, ...) when it knows.
             reason in setOf("phone_unavailable", "launch_in_flight", "cancelled", "intent_queue_full", "session_not_found") ->
                 CommandResult.Err(ErrorCode.UNAVAILABLE, cause?.takeIf { SAFE_CODE.matches(it) })
+            // Build 89: close_app refusals are named states, not executor failures: not-in-windows is a
+            // precondition the caller fixes from status; not-closed/close-failed say read status first.
+            reason in CLOSE_REFUSALS -> CommandResult.Err(ErrorCode.UNAVAILABLE, explained(reason!!))
+            // Build 95: main-screen launch outcomes are named states with a fixed explanation
+            // (+ the host's safe structured cause when present), never a bare executor_error.
+            reason in MAIN_LAUNCH_REFUSALS -> CommandResult.Err(ErrorCode.UNAVAILABLE,
+                explained(reason!!) + (cause?.takeIf { SAFE_CODE.matches(it) }?.let { "; cause=$it" } ?: "") + traceSuffix(cause, message))
             // Build 68 (owner, 06/12): the owner set which version of this app the agent uses; say which one to open.
             reason in VERSION_REFUSALS -> CommandResult.Err(ErrorCode.EXECUTOR_ERROR, versionDetail(reason!!, (raw["useUser"] as? JsonPrimitive)?.intOrNull))
             // Build 80: the executor's own exception, named by type only (ToolDispatcher allowlists the class);
             // the class is the detail, never the exception message.
             reason != null && OPERATION_FAILED.matches(reason) ->
                 CommandResult.Err(ErrorCode.EXECUTOR_ERROR, reason)
+            // Build 90: key/action failures keep their route name + fixed explanation, never bare executor_error.
+            reason != null && (reason == "action_failed" || reason.startsWith("action_failed_")) && SAFE_CODE.matches(reason) ->
+                CommandResult.Err(ErrorCode.EXECUTOR_ERROR, "$reason: ${EXPLANATIONS.getValue("action_failed")}")
             // Never mute: an internal code without a mapping (invalid_commands, request_id_required, ...) still
             // reaches the caller as the detail, as long as it is a plain fixed code and not screen content.
             // Build 80: no usable code at all is named too (host_error_missing), never a bare executor_error.
@@ -464,6 +526,9 @@ internal object GadgetPhoneActions {
 
     private const val USER_MAX = 100_000
 
+    internal val CLOSE_REFUSALS = setOf("app_not_in_agent_windows", "app_not_closed", "close_failed")
+    internal val MAIN_LAUNCH_REFUSALS = setOf(
+        "app_open_on_virtual_display", "main_launch_failed", "main_launch_not_visible", "main_launch_unsupported")
     internal val MISSING_SOMETHING = setOf("copy_needs_helper", "copy_list_unreadable", "copy_unavailable", "app_closed_helper_lost")
 
     /** Fixed, ASCII, short: detail is cut at 200 characters by the dispatcher. */
@@ -484,11 +549,20 @@ internal object GadgetPhoneActions {
         "copy_user_not_allowed" to "that copy's user is not one the agent may open (private, paused or another person's); check phone.list_apps",
         "copy_on_main_unsupported" to "this build cannot open a copy on the owner's screen yet; open the copy in your window or ask the owner",
         "app_open_on_virtual_display" to "that app (or its copy) is already open in your window; it was not moved to the owner's screen",
+        "main_launch_failed" to "the phone refused to open that app on the owner's screen; read phone.status before retrying",
+        "main_launch_not_visible" to "that app was asked to open on the owner's screen but never became visible there",
+        "main_launch_unsupported" to "the helper could not run the main-screen opening; update/restart the helper and retry",
         // Build 74 (phone.close_app and keys).
         "app_not_in_agent_windows" to "that app (and user) is not open in any of your windows, so nothing was closed; see phone.status device.agentWindows",
         "app_not_closed" to "its window was released but the app still has a task in one of your windows; read phone.status before saying it closed",
         "close_failed" to "closing the app failed before an answer; read phone.status device.agentWindows to see whether it is still open",
-        "no_recents_in_agent_window" to "your window has no Recents screen (only the owner's main screen has one); to close an app use phone.close_app",
+        "invalid_key" to "that key is unknown or not allowed here; use home, recents, back, enter, escape, tab or an allowed KEYCODE_* name (e.g. KEYCODE_HOME, KEYCODE_APP_SWITCH for Recents, KEYCODE_BACK)",
+        "key_not_allowed" to "that key is not allowed on this display; use home, recents, back, enter, escape, tab or an allowed KEYCODE_* name",
+        "key_injection_failed" to "the key was allowed but the phone refused to inject it; read phone.status and retry once",
+        "action_failed" to "the action was sent but its effect could not be verified; read the screen/status before retrying",
+        "volume_blocked_dnd" to "the phone refused the volume change (do-not-disturb/policy) and no helper could apply it; turn off do-not-disturb or start the helper",
+        "volume_not_applied" to "the system held the volume (fixed volume, headphone safety limit or policy); the answer level is the real one",
+        "audio_unavailable" to "the phone audio service refused; try again",
         "invalid_arguments" to "an argument was not accepted; check the command's parameters and their allowed values (keys: the allowed KEYCODE_* names)",
     )
 
@@ -498,8 +572,33 @@ internal object GadgetPhoneActions {
     private val OPEN_NOT_REACHED = setOf("app_not_in_front", "launch_failed")
 
     /** `background_launch_blocked` when the host's own hint says Android blocked a start with no visible window; else the host code. */
-    internal fun openNotReachedDetail(reason: String, cause: String?): String =
-        if (cause?.contains(BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN) == true) BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN else reason
+    internal fun openNotReachedDetail(reason: String, cause: String?): String = when {
+        cause?.contains(BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN) == true -> BackgroundSurvival.BACKGROUND_LAUNCH_TOKEN
+        cause != null && SAFE_CODE.matches(cause) -> "$reason: $cause" // Build 95: structured cause, not only 2 tokens
+        else -> reason
+    }
+
+    internal val LAUNCH_HINT_TOKENS = listOf("display_refused", "start_error")
+
+    /**
+     * Build 96: sanitized excerpt of the host's `build95_trace=` (ShellService start trace,
+     * carried in the raw hint/cause/message) appended to the launch-failure detail, so the
+     * caller sees which stage stopped without logcat. Allowlist only: fixed key=value fields
+     * (stage/code/route/result/exit/...), package/component names and numbers — never the
+     * free-text parts of the trace (`out=`, `note=`, resolve notes), which may carry an app
+     * label or screen text. Truncated; absent trace = empty suffix, detail unchanged.
+     */
+    internal fun traceSuffix(vararg rawHints: String?): String {
+        val hint = rawHints.firstOrNull { it != null && "build95_trace=" in it } ?: return ""
+        val trace = hint.substringAfter("build95_trace=").substringBefore("; note=")
+        val fields = TRACE_FIELD.findAll(trace).map { it.value }.distinct().toList()
+        if (fields.isEmpty()) return ""
+        return "; build95_trace=" + fields.joinToString(" ").take(TRACE_MAX)
+    }
+    private const val TRACE_MAX = 360
+    private val TRACE_FIELD = Regex(
+        "(stage|code|route|result|exit|errored|form|why|ok|display|user|displayTrusted|directMethod|preRoute|inUse|match|owner|component|pkg|uid|pid)=" +
+            "[A-Za-z0-9_./@:+\\[\\]-]{1,80}")
 
     private val PHONE_STATES = setOf(PhoneState.DEVICE_LOCKED, PhoneState.SCREEN_OFF, PhoneState.ACCESSIBILITY_OFF)
 

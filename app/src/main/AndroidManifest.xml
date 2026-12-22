@@ -5,6 +5,11 @@
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- 按住说话时录音，转成文字；用户浏览器里的网页要麦克风时也用它。 -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Build 83 probe DSP: declarar nao concede; grant vem da role SYSTEM_AMBIENT_AUDIO_INTELLIGENCE (systemOnly) se o aparelho aceitar. -->
+    <uses-permission android:name="android.permission.CAPTURE_AUDIO_HOTWORD" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.MANAGE_HOTWORD_DETECTION" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.MANAGE_SOUND_TRIGGER" tools:ignore="ProtectedPermissions" />
+    <uses-permission android:name="android.permission.READ_LOGS" tools:ignore="ProtectedPermissions" />
     <!-- 用户浏览器里的网页要摄像头（Mika 自己拍照走系统相机，不用这个权限）；网页请求时先弹框问用户。 -->
     <uses-permission android:name="android.permission.CAMERA" />
     <!-- 用户浏览器里的网页要定位；网页请求时先弹框问用户。 -->
@@ -374,6 +379,13 @@
         <receiver android:name=".task.TriggerAlarmReceiver" android:exported="false" />
         <!-- Vigia do link (build 61): alarme exato que acorda o celular mesmo no Doze e roda a reconexão parada pelo sono -->
         <receiver android:name=".gadget.LinkWatchdogReceiver" android:exported="false" />
+        <!-- Build 88 opção C: revival invisível pelo helper (shell); permissão que app comum não tem -->
+        <receiver android:name=".gadget.LinkRevivalReceiver" android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL">
+            <intent-filter><action android:name="com.wangzan101.mika.gadget.REVIVE_LINK" /></intent-filter>
+        </receiver>
+        <!-- Build 85 plano C: JobScheduler 15 min persistido, acorda e religa o link se devia estar de pé -->
+        <service android:name=".gadget.LinkRescueJobService" android:exported="true" android:permission="android.permission.BIND_JOB_SERVICE" />
         <receiver android:name=".teach.TeachReceiver" android:exported="false" />
     </application>
 

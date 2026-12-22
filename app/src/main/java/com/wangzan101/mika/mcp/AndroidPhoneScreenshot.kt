@@ -26,3 +26,25 @@ internal fun compressPhoneScreenshot(png: ByteArray, maxBytes: Int): EncodedPhon
         original.recycle()
     }
 }
+
+/** Build 88 print rápido: JPEG menor que o teto (base64 no JSON é o limite do Gadget Link —
+ * CommandResult.Ok só carrega JsonElement, binário puro exigiria mudar o protocolo/servidor). */
+internal fun shrinkJpeg(bytes: ByteArray, maxBytes: Int): ByteArray? {
+    if (bytes.size <= maxBytes && bytes.size > 2 && bytes[0] == 0xFF.toByte()) return bytes
+    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+    var scaled = bmp
+    try {
+        for (quality in intArrayOf(72, 60, 48, 36)) {
+            val out = ByteArrayOutputStream()
+            if (scaled.compress(Bitmap.CompressFormat.JPEG, quality, out) && out.size() <= maxBytes)
+                return out.toByteArray()
+            val next = Bitmap.createScaledBitmap(scaled,
+                (scaled.width * 0.8).toInt().coerceAtLeast(1),
+                (scaled.height * 0.8).toInt().coerceAtLeast(1), true)
+            if (scaled !== bmp) scaled.recycle()
+            scaled = next
+        }
+        val out = ByteArrayOutputStream()
+        return if (scaled.compress(Bitmap.CompressFormat.JPEG, 30, out) && out.size() <= maxBytes) out.toByteArray() else null // teto é contrato, nunca estourar
+    } finally { if (scaled !== bmp) scaled.recycle(); bmp.recycle() }
+}

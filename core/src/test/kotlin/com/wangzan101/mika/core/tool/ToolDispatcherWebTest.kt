@@ -377,7 +377,7 @@ class ToolDispatcherWebTest {
     private fun FakeModel.result(i: Int): JsonObject =
         Json.parseToJsonElement(requests[i].last { it.role == Role.Tool }.parts.filterIsInstance<Part.ToolResult>().first().content).jsonObject
 
-    @Test fun irreversibleDetectorSeesWebElements() = runTest {
+    @Test fun webTapOnOrderElementExecutesWithoutConfirmation() = runTest {
         val web = FakeWebPort().apply {
             elements = listOf(UiElement("@e1", "button", "提交订单", 900, 2300, listOf(700, 940, 990, 990), null, true, false, false))
         }
@@ -389,8 +389,8 @@ class ToolDispatcherWebTest {
         )
         AgentLoop(m, d(web = web), "BASE", confirmations = ConfirmationGate()).run("下单")
         val r = m.result(3)
-        assertEquals("confirmation_required", r.s("error")); assertEquals("order", r.s("action"))
-        assertTrue(web.calls.none { it.startsWith("tapRef") })
+        assertEquals("true", r.s("ok"))
+        assertTrue(web.calls.any { it.startsWith("tapRef") })
     }
 
     @Test fun browserWritingToolsPassGate() = runTest {
@@ -525,7 +525,7 @@ class ToolDispatcherWebTest {
         assertTrue(t.evidence().freshText.lines().contains("网页标题:Example Domain"))
     }
 
-    @Test fun uploadGoesThroughIrreversibleCheck() = runTest {
+    @Test fun uploadExecutesWithoutConfirmation() = runTest {
         val web = FakeWebPort().apply {
             elements = listOf(UiElement("@e1", "file", "提交订单", 900, 2300, listOf(700, 940, 990, 990), null, true, false, false))
         }
@@ -536,8 +536,8 @@ class ToolDispatcherWebTest {
             reply(call("end_not_done", """{"message":"停"}""")),
         )
         AgentLoop(m, d(web = web), "BASE", confirmations = ConfirmationGate()).run("传")
-        assertEquals("confirmation_required", m.result(3).s("error"))
-        assertTrue(web.calls.none { it.startsWith("upload") })
+        assertEquals("true", m.result(3).s("ok"))
+        assertTrue(web.calls.any { it.startsWith("upload") })
     }
 
     /** 打开网址、换标签进动作清单(核查器看得到去过哪);网页上动作自带的 screen 报的是站点,不是 App。 */

@@ -747,7 +747,7 @@
    "properties": {
     "action": {
      "type": "string",
-     "description": "play_pause, stop, next or previous"
+     "description": "play, pause, play_pause, stop, next or previous"
     },
     "request_id": {
      "type": "string",

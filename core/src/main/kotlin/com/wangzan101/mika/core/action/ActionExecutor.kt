@@ -148,20 +148,6 @@ class ActionExecutor(
                     return paymentHandoff(call, args, origin, before, d.hit, followUp)
                 return approvalUnavailable(call, args, origin, before, d.hit, followUp)
             }
-            Decision.PasswordTakeover -> {
-                // Never run the requested tool; hand the session to the local owner first.
-                val answer = if (origin is Origin.Model) followUp.passwordTakeover() else null
-                val code = "password_requires_takeover"
-                val content = answer?.content ?: buildJsonObject {
-                    put("ok", false); put("error", code); put("message", "Password entry requires local user takeover.")
-                    put("executed", false); put("counts_as_failure", false)
-                }
-                if (origin.policy.recordsRefusal) {
-                    followUp.refused(content)
-                    recorder.result(origin.step, call.name, verb, content, tools.portRecord(call.name, args), null, null, 0, origin.policy.source, call.id)
-                }
-                return ActionOutcome.Refused(code, content, before)
-            }
             Decision.Unresolved -> return refuse("target_unresolved", origin, before)
             Decision.OwnApp -> return ownApp(call, args, origin, before, followUp)
             else -> Unit

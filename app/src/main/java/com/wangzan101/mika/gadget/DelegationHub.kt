@@ -75,6 +75,14 @@ object DelegationHub {
         client.onLinkDown()
     }
 
+    /** Rodada6-1: teardown derruba o handle atual sob o lock do gate (detach da geração
+     * morta seria ignorado e deixaria handle zumbi). */
+    internal fun detachCurrent() {
+        if (handle == null) return
+        handle = null
+        client.onLinkDown()
+    }
+
     fun available(): Boolean = client.available()
 
     fun start(goal: String): Delegation.Task = client.start(goal)

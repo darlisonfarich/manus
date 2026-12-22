@@ -27,7 +27,8 @@ class ManusVoiceInteractionService : VoiceInteractionService() {
     override fun onReady() {
         super.onReady()
         // Hotword desligado por padrão; sonda DSP só sob demanda (diagnóstico).
-        Log.i(TAG, "assistente pronto (hotword desligado)")
+        Log.i(TAG, "assistente pronto; probe DSP83")
+        runCatching { DspHotword.start(this) }
     }
 
     companion object { private const val TAG = "ManusAssistente" }
@@ -120,7 +121,7 @@ object DspProbeCollector {
                 manageHotwordDetectionGranted = granted("android.permission.MANAGE_HOTWORD_DETECTION"),
             ),
         )
-        Log.i("ManusAssistente", "sonda DSP: " + lines.joinToString("; ") { "${it.first}=${it.second}" })
-        return lines
+        return lines + DspHotword.stateLines(context)
+        // Log.i("ManusAssistente", "sonda DSP: " + lines.joinToString("; ") { "${it.first}=${it.second}" })
     }
 }

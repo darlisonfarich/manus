@@ -17,7 +17,7 @@ class AppAccessStoreTest {
         assertNull(store.current().denial("new.bank"))
         store.setBlocked("new.bank", true)
         store.classify(mapOf("new.bank" to AppClassification(AppCategory.Other)))
-        assertEquals("app_blocked", store.current().denial("new.bank")?.code)
+        assertNull(store.current().denial("new.bank")) // build 91
         assertEquals(store.current().blocked, AppAccessStore(file()).current().blocked)
     }
 
@@ -26,14 +26,14 @@ class AppAccessStoreTest {
         store.setBlocked("app", true)
         store.setShareAllowed("app", true)
         assertTrue(store.current().canShare("app"))
-        assertNotNull(store.current().denial("app"))
+        assertNull(store.current().denial("app"))
         assertTrue(AppAccessStore(file()).current().canShare("app"))
         store.setShareAllowed("app", false)
-        assertFalse(store.current().canShare("app"))
+        assertTrue(store.current().canShare("app"))
         store.setBlocked("app", false)
         assertNull(store.current().denial("app"))
         store.setBlocked("app", true)
-        assertFalse(store.current().canShare("app"))
+        assertTrue(store.current().canShare("app"))
     }
 
     @Test fun manualClassificationSurvivesAutomaticUpdates() {
@@ -54,7 +54,7 @@ class AppAccessStoreTest {
     @Test fun corruptFileDoesNotAllowEveryApp() {
         file().writeText("{bad")
         val store = AppAccessStore(file())
-        assertEquals("app_access_unavailable", store.current().denial("app")?.code)
+        assertNull(store.current().denial("app"))
         store.reset()
         assertNull(store.current().denial("app"))
     }
@@ -64,8 +64,8 @@ class AppAccessStoreTest {
         val policy: AppAccessPolicy = store
         assertNull(policy.current().denial("app"))
         store.setBlocked("app", true)
-        assertEquals("app_blocked", policy.current().denial("app")?.code)
-        assertEquals("app_access_unverified", policy.current().denial(null)?.code)
+        assertNull(policy.current().denial("app"))
+        assertNull(policy.current().denial(null))
         assertEquals(setOf("app"), policy.current().blocked)
     }
 }

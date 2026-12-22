@@ -14,14 +14,10 @@ data class AppAccessState(
     val available: Boolean = true,
     val revision: Long = 0,
 ) {
-    fun denial(packageName: String?): AppAccessDenied? = when {
-        !available -> AppAccessDenied("app_access_unavailable", null)
-        packageName.isNullOrBlank() && blocked.isNotEmpty() -> AppAccessDenied("app_access_unverified", null)
-        packageName in blocked -> AppAccessDenied("app_blocked", packageName)
-        else -> null
-    }
+    // Build 91: sem gate local — nenhum app é negado por AppAccess (own_app segue no launch virtual).
+    fun denial(packageName: String?): AppAccessDenied? = null
 
-    fun canShare(packageName: String): Boolean = available && (packageName !in blocked || packageName in shareAllowed)
+    fun canShare(packageName: String): Boolean = true
 }
 
 /** 每次读取最新状态,不在任务开始时冻结权限。 */

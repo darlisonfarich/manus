@@ -13,4 +13,9 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "Mika"
-include(":core", ":app", ":gadgetlink")
+include(":core", ":app", ":gadgetlink", ":hiddenapi-stub")
+
+
+
+
+

@@ -70,20 +70,12 @@ class GadgetNowPlayingTest {
             artists = listOf("Artista Bloqueado", "Artista Permitido"),
             updatedAts = listOf(9_000L, 1_000L),
         )
-        try {
-            GadgetNowPlaying.resolve(
-                sessions, emptySet(), AppAccessState(blocked = setOf("com.blocked.player")),
-                labelFor = { labels += it; "Nome" }, nowElapsedMs = 10_000,
-            ) { null }
-            fail("blocked selected app must refuse")
-        } catch (e: CommandException) {
-            assertEquals(ErrorCode.LOCAL_GATE_DENIED, e.code)
-            assertEquals("app_blocked", e.detail)
-            assertFalse(e.toString().contains("Bloqueado"))
-            assertFalse(e.toString().contains("com.blocked"))
-        }
-        // Nem o nome do app foi lido, e o player permitido não entrou no lugar.
-        assertTrue(labels.isEmpty())
+        // Build 91: sem gate local — player "bloqueado" responde normalmente.
+        val reading = GadgetNowPlaying.resolve(
+            sessions, emptySet(), AppAccessState(blocked = setOf("com.blocked.player")),
+            labelFor = { labels += it; "Nome" }, nowElapsedMs = 10_000,
+        ) { null }
+        assertEquals("Título Bloqueado", reading.title)
     }
 
     @Test fun selectedSessionAnswersWithExtrapolatedPosition() = runBlocking {
@@ -241,7 +233,7 @@ class GadgetNowPlayingTest {
                 }
             } as ScreenPort
         fun reads(screen: ScreenPort) = DirectPhoneReads(
-            screen, { 1L }, { VirtualWindowProtection.Clear }, { false },
+            screen, { 1L }, { VirtualWindowProtection.Clear },
             { error("no screenshot") }, { _, _ -> null },
         )
 
@@ -257,14 +249,9 @@ class GadgetNowPlayingTest {
             port(snapshot), AppAccessPolicy { AppAccessState(blocked = setOf("app.agent.music")) },
             packages = { listOf("app.agent.music") },
         )
-        try {
-            reads(blocked).peekOnce { GadgetNowPlaying.fromSnapshot(it, AppAccessState(blocked = setOf("app.agent.music"))) { "Player" } }
-            fail("blocked app in the window must refuse")
-        } catch (e: CommandException) {
-            assertEquals(ErrorCode.LOCAL_GATE_DENIED, e.code)
-            assertEquals("app_blocked", e.detail)
-            assertFalse(e.toString().contains("Sexual"))
-        }
+        // Build 91: janela "bloqueada" lê normalmente.
+        val blockedReading = reads(blocked).peekOnce { GadgetNowPlaying.fromSnapshot(it, AppAccessState(blocked = setOf("app.agent.music"))) { "Player" } }
+        assertEquals("Sexual Healing", blockedReading?.title)
     }
 
     @Test fun fallbackIgnoresOtherPackageWindowsAndSecretElements() {
