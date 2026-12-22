@@ -52,6 +52,9 @@ internal class LinkAndSystemActions(private val screen: AndroidScreen) {
             when (code) {
                 ShellService.START_OK -> Unit
                 ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("app_in_use_by_user")
+            ShellService.START_TARGET_ON_MAIN -> return@withContext ActionResult.Failed("target_on_main_do_not_retry")
+            ShellService.START_LEAKED_TO_MAIN -> return@withContext ActionResult.Failed("leaked_to_main_do_not_retry")
+            ShellService.START_LAUNCH_UNKNOWN -> return@withContext ActionResult.Failed("launch_unknown_do_not_retry")
                 ShellService.START_IN_USE_BY_OTHER -> return@withContext IN_USE_BY_OTHER
                 ShellService.START_UNRESOLVED -> return@withContext ActionResult.Failed("link_unresolved")
                 ShellService.START_INVALID_LINK -> return@withContext ActionResult.Failed("invalid_link")
@@ -122,6 +125,9 @@ internal class LinkAndSystemActions(private val screen: AndroidScreen) {
             when (code) {
                 ShellService.START_OK -> Unit
                 ShellService.START_IN_USE_ON_MAIN -> return@withContext SystemActionResult(ActionResult.Failed("app_in_use_by_user"), pkg)
+                ShellService.START_TARGET_ON_MAIN -> return@withContext SystemActionResult(ActionResult.Failed("target_on_main_do_not_retry"), pkg)
+                ShellService.START_LEAKED_TO_MAIN -> return@withContext SystemActionResult(ActionResult.Failed("leaked_to_main_do_not_retry")
+            ShellService.START_LAUNCH_UNKNOWN -> return@withContext ActionResult.Failed("launch_unknown_do_not_retry"), pkg)
                 ShellService.START_IN_USE_BY_OTHER -> return@withContext SystemActionResult(IN_USE_BY_OTHER, pkg)
                 ShellService.START_UNRESOLVED -> return@withContext SystemActionResult(ActionResult.Failed(SystemActionResult.NOT_SUPPORTED))
                 else -> return@withContext SystemActionResult(ActionResult.Failed("launch_failed"), pkg)

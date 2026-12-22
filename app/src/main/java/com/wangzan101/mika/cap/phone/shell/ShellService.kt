@@ -745,6 +745,12 @@ class ShellService(
         const val START_IN_USE_BY_OTHER = 7
         /** startAppInUser:那份用户不在能用之列(见 [AppCopies])。 */
         const val START_USER_NOT_ALLOWED = 8
+        /** Alvo ja tem task na principal: recusado sem lancar/mover. NAO repetir automaticamente. */
+        const val START_TARGET_ON_MAIN = 9
+        /** Lancamento vazou pra principal. NAO repetir automaticamente. */
+        const val START_LEAKED_TO_MAIN = 10
+        /** Intent disparado, resultado nao provado. NAO repetir automaticamente. */
+        const val START_LAUNCH_UNKNOWN = 11
 
         // appCopyUsers 的 Bundle
         const val KEY_COPY_USERS = "users"

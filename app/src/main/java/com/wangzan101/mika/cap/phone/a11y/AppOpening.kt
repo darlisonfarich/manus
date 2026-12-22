@@ -77,6 +77,9 @@ internal class AppOpening(private val screen: AndroidScreen) {
         when (code) {
             ShellService.START_OK, ShellService.START_OK_COLD_IGNORED -> Unit
             ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("app_in_use_by_user")
+            ShellService.START_TARGET_ON_MAIN -> return@withContext ActionResult.Failed("target_on_main_do_not_retry")
+            ShellService.START_LEAKED_TO_MAIN -> return@withContext ActionResult.Failed("leaked_to_main_do_not_retry")
+            ShellService.START_LAUNCH_UNKNOWN -> return@withContext ActionResult.Failed("launch_unknown_do_not_retry")
             ShellService.START_IN_USE_BY_OTHER -> return@withContext AndroidScreen.IN_USE_BY_OTHER
             ShellService.START_NOT_FOUND -> return@withContext ActionResult.Failed("app_not_found")
             ShellService.START_USER_NOT_ALLOWED -> return@withContext ActionResult.Failed(AndroidScreen.COPY_NOT_FOUND)
@@ -108,6 +111,9 @@ internal class AppOpening(private val screen: AndroidScreen) {
         when (code) {
             ShellService.START_OK -> Unit
             ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("app_in_use_by_user")
+            ShellService.START_TARGET_ON_MAIN -> return@withContext ActionResult.Failed("target_on_main_do_not_retry")
+            ShellService.START_LEAKED_TO_MAIN -> return@withContext ActionResult.Failed("leaked_to_main_do_not_retry")
+            ShellService.START_LAUNCH_UNKNOWN -> return@withContext ActionResult.Failed("launch_unknown_do_not_retry")
             ShellService.START_IN_USE_BY_OTHER -> return@withContext AndroidScreen.IN_USE_BY_OTHER
             ShellService.START_UNRESOLVED -> return@withContext ActionResult.Failed("cannot_share")
             else -> return@withContext ActionResult.Failed("launch_failed")
@@ -155,6 +161,9 @@ internal class AppOpening(private val screen: AndroidScreen) {
         when (code) {
             ShellService.START_OK -> Unit
             ShellService.START_IN_USE_ON_MAIN -> return@withContext ActionResult.Failed("app_in_use_by_user")
+            ShellService.START_TARGET_ON_MAIN -> return@withContext ActionResult.Failed("target_on_main_do_not_retry")
+            ShellService.START_LEAKED_TO_MAIN -> return@withContext ActionResult.Failed("leaked_to_main_do_not_retry")
+            ShellService.START_LAUNCH_UNKNOWN -> return@withContext ActionResult.Failed("launch_unknown_do_not_retry")
             ShellService.START_IN_USE_BY_OTHER -> return@withContext AndroidScreen.IN_USE_BY_OTHER
             ShellService.START_UNRESOLVED -> return@withContext ActionResult.Failed("cannot_share")
             else -> return@withContext ActionResult.Failed("launch_failed")
@@ -280,7 +289,11 @@ internal class AppOpening(private val screen: AndroidScreen) {
             screen.injectKey(KeyEvent.KEYCODE_BACK)
             screen.settleOpened()
             if (tried >= targets.size) break
-            if (runCatching { screen.shell.startAppInUser(screen.displayId, packageName, user, false) }.getOrDefault(ShellService.START_ERROR) != ShellService.START_OK) break
+            val relaunch = runCatching { screen.shell.startAppInUser(screen.displayId, packageName, user, false) }.getOrDefault(ShellService.START_ERROR)
+            if (relaunch == ShellService.START_LEAKED_TO_MAIN) return ActionResult.Failed("leaked_to_main_do_not_retry")
+            ShellService.START_LAUNCH_UNKNOWN -> return@withContext ActionResult.Failed("launch_unknown_do_not_retry")
+            if (relaunch == ShellService.START_TARGET_ON_MAIN) return ActionResult.Failed("target_on_main_do_not_retry")
+            if (relaunch != ShellService.START_OK) break
             val until = SystemClock.uptimeMillis() + AndroidScreen.LAUNCH_WAIT_MS
             while (chooserTargets(packageName, before) == null && SystemClock.uptimeMillis() < until) {
                 // 这一次直接开出了要的那份
