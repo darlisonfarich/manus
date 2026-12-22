@@ -321,7 +321,7 @@ class UpdateCheckerTest {
                     path.endsWith("/releases/latest") ->
                         MockResponse().setResponseCode(302).setHeader("Location", "/releases/tag/v0.2.0")
                     assetsAvailable -> MockResponse().setBody(
-                        """<ul><li><a href="/releases/download/v0.2.0/muse-manus-98-def5678.apk">arm64</a></li></ul>""",
+                        """<ul><li><a href="/releases/download/v0.2.0/Mika-v0.2.0-arm64.apk">arm64</a></li></ul>""",
                     )
                     else -> MockResponse().setResponseCode(404)
                 }
