@@ -16,6 +16,15 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
  */
 object DownloadUrls {
     private val release = "${MikaLinks.RELEASES}/download/".toHttpUrl()
+    // Fork: voice packs still ship from the upstream voice-models release (catalog.json);
+    // trusted for packs only, never for APK updates (requireRelease stays fork-only).
+    private val voiceRelease = "https://github.com/wangzan101/Mika/releases/download/voice-models-v1/".toHttpUrl()
+    private fun isVoiceRelease(url: String): Boolean {
+        val parsed = runCatching { url.toHttpUrl() }.getOrNull() ?: return false
+        return parsed.isHttps && parsed.port == 443 && parsed.username.isEmpty() && parsed.password.isEmpty() &&
+            parsed.host == voiceRelease.host && parsed.encodedPath.startsWith(voiceRelease.encodedPath) &&
+            parsed.query == null && parsed.fragment == null
+    }
     private val commit = "[0-9a-f]{40}"
     /** 上游主机和它的固定提交路径形式:`/<作者>/<仓库>/resolve/<提交>/…`、`/<作者>/<仓库>/<提交>/…`。 */
     private val upstream = mapOf(
@@ -44,7 +53,7 @@ object DownloadUrls {
         }
         require(mirrors.any { url == it.prefix + official }) { "not an official or configured mirror URL" }
         // 更新包的官方地址调用方已先验过;语音包有两种官方地址,镜像只能套在 Release 地址上。
-        if (suffix == null) requireRelease(official, null)
+        if (suffix == null && !isVoiceRelease(official)) requireRelease(official, null)
         val parsed = url.toHttpUrl()
         require(parsed.isHttps)
         require(parsed.username.isEmpty() && parsed.password.isEmpty())
@@ -52,6 +61,7 @@ object DownloadUrls {
     }
 
     private fun requireOfficialPackUrl(url: String) {
+        if (isVoiceRelease(url)) return
         val parsed = url.toHttpUrl()
         if (parsed.host == release.host) return requireRelease(url, null)
         requireHttps(parsed)
