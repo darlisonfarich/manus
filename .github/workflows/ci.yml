@@ -88,6 +88,7 @@ jobs:
         run: |
           bash tools/ci/check-fork-identity.sh
           bash tools/ci/test-check-compat.sh
+          bash tools/ci/test-check-fork-identity.sh
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -120,25 +121,11 @@ jobs:
           retention-days: 7
           if-no-files-found: ignore
 
-      # Fork Manus: publica o APK debug como artefato após build bem-sucedido.
-      - name: Upload debug APK
-        uses: actions/upload-artifact@v7
-        with:
-          name: muse-manus-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
-          retention-days: 7
-          if-no-files-found: ignore
+      # Fork F0: debug build stays in-runner only; no installable APK upload (check-fork-identity.sh enforces).
       - name: Build unsigned release for device validation
         if: github.event_name == 'pull_request'
         run: ./gradlew :app:assembleRelease --stacktrace
-      - name: Upload unsigned universal APK for Ship
-        if: github.event_name == 'pull_request'
-        uses: actions/upload-artifact@v7
-        with:
-          name: muse-manus-unsigned-universal
-          path: app/build/outputs/apk/release/*universal*unsigned*.apk
-          if-no-files-found: error
-          retention-days: 7
+      # Fork F0: unsigned release build is validation only; not uploaded.
       # The project key is optional so fork PRs and repositories without secrets retain the debug flow.
       # Signing env vars are read by the fork signingConfig in app/build.gradle.kts; upstream
       # upstream signReleaseApks/mikaRelease* is disabled in the fork and fails the build if present.
