@@ -58,7 +58,13 @@ jobs:
         with:
           go-version-file: companions/tailscale/go.mod
       - name: Tests (gadgetlink + core)
-        run: ./gradlew :gadgetlink:test :core:test --stacktrace
+        shell: bash
+        run: |
+          set -o pipefail
+          ./gradlew :gadgetlink:test :core:test :app:compileDevKotlin --stacktrace 2>&1 | tee /tmp/build.log || {
+            grep -E "^e: |error:|FAILED" /tmp/build.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
       # Assinatura com a chave do projeto, mesmo padrao do ci.yml: os 4
       # secrets vivem so no env deste step, nunca sao impressos, e a ausencia
       # de qualquer um aborta o job antes do build (fail-closed) — sem isso o
