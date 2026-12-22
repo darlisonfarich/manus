@@ -179,7 +179,7 @@ class GadgetPhoneActionsTest {
         fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
         for (code in GadgetPhoneActions.EXPLANATIONS.keys) {
             val e = err("""{"ok":false,"error":"$code","executed":false,"message":"Private Label 42"}""")
-            val expected = if (code in GadgetPhoneActions.MISSING_SOMETHING || code in GadgetPhoneActions.CLOSE_REFUSALS) ErrorCode.UNAVAILABLE else ErrorCode.EXECUTOR_ERROR
+            val expected = if (code in GadgetPhoneActions.MISSING_SOMETHING || code in GadgetPhoneActions.CLOSE_REFUSALS || code in GadgetPhoneActions.MAIN_LAUNCH_REFUSALS) ErrorCode.UNAVAILABLE else ErrorCode.EXECUTOR_ERROR
             assertEquals(code, expected, e.code)
             val detail = e.detail!!
             assertTrue(detail, detail.startsWith("$code: "))
@@ -369,6 +369,35 @@ class GadgetPhoneActionsTest {
         val refused = err("""{"ok":false,"error":"launch_failed","executed":false}""")
         assertEquals(ErrorCode.UNAVAILABLE, refused.code)
         assertEquals("launch_failed", refused.detail)
+        // Build 94: hint buried in message (ScreenContext, no cause) -> only the allowlisted token survives.
+        val buried = err("""{"ok":false,"error":"launch_failed","message":"Could not open. display_refused: com.android.settings user 0 secret text"}""")
+        assertEquals("launch_failed: display_refused", buried.detail)
+        val buried2 = err("""{"ok":false,"error":"launch_failed","message":"Could not open. start_error: whatever"}""")
+        assertEquals("launch_failed: start_error", buried2.detail)
+        val free = err("""{"ok":false,"error":"launch_failed","message":"Could not open. some private screen text"}""")
+        assertEquals("launch_failed", free.detail)
+    }
+
+    /** Build 96: the sanitized build95_trace excerpt rides the detail; free text never does. */
+    @Test fun launchFailureDetailCarriesSanitizedBuild95Trace() {
+        fun err(raw: String) = GadgetPhoneActions.result("phone.open_app", json(raw)) as CommandResult.Err
+        val trace = "build95_trace=build95 start stage=begin display=7 pkg=com.android.settings user=0 displayTrusted=1 | " +
+            "build95 start stage=am_settings_action why=direct_result_-92 exit=255 errored=true out=Error: Private Label Text | " +
+            "build95 start stage=end code=-92 agentWindowsAfter=[display7:com.secret.bank@0]; note=Some Private Screen Text"
+        val e = err("""{"ok":false,"error":"app_not_in_front","executed":false,"cause":"app_not_in_front: In the foreground now: com.other.app.; lastStartNote=com.android.settings user 0 display 7; $trace"}""")
+        assertEquals(ErrorCode.UNAVAILABLE, e.code)
+        assertTrue(e.detail, e.detail!!.startsWith("app_not_in_front; build95_trace="))
+        assertTrue(e.detail, "stage=begin" in e.detail!! && "stage=end" in e.detail!! && "code=-92" in e.detail!!)
+        assertTrue(e.detail, "exit=255" in e.detail!! && "errored=true" in e.detail!!)
+        assertFalse(e.detail, "Private" in e.detail!!)
+        assertFalse(e.detail, "secret" in e.detail!!)
+        assertFalse(e.detail, "out=" in e.detail!!)
+        // No trace in the raw hint: detail is exactly as before.
+        val plain = err("""{"ok":false,"error":"app_not_in_front","executed":false,"cause":"In the foreground now: some.other.app."}""")
+        assertEquals("app_not_in_front", plain.detail)
+        // Truncation bound.
+        val long = GadgetPhoneActions.traceSuffix("build95_trace=" + (1..200).joinToString(" ") { "stage=s$it" })
+        assertTrue(long, long.length <= "; build95_trace=".length + 360)
     }
 
     @Test fun theFirstOpeningOfAColdSessionNamesWhyTheSessionOrTheScreenWasNotThere() {

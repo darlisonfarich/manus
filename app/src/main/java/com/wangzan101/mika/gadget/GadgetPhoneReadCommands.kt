@@ -101,13 +101,13 @@ internal object GadgetPhoneReadCommands {
             "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for the open. Never reuse for a different operation."),
         ),
         optional = mapOf(
-            "wait_ms" to ParamSpec(ParamType.INTEGER, "Settle wait after open [0-5000], default 800"),
+            "wait_ms" to ParamSpec(ParamType.INTEGER, "Settle wait after open [0-5000], default 0 (awaitOpened already confirms first frame)"),
             "max_bytes" to ParamSpec(ParamType.INTEGER, "JPEG cap [20000-170000], default 90000"),
             "user" to ParamSpec(ParamType.INTEGER, "App copy user from phone.list_apps"),
         ),
         timeoutMs = 45_000, writes = true, implemented = true, replayScope = replayScope,
     ) { params ->
-        val waitMs = (params["wait_ms"] as? JsonPrimitive)?.longOrNull?.coerceIn(0, 5_000) ?: 800L
+        val waitMs = (params["wait_ms"] as? JsonPrimitive)?.longOrNull?.coerceIn(0, 5_000) ?: 0L
         val maxBytes = (params["max_bytes"] as? JsonPrimitive)?.intOrNull?.coerceIn(20_000, 170_000) ?: 90_000
         val openArgs = JsonObject(params.filterKeys { it in setOf("package", "request_id", "user") } +
             ("target" to JsonPrimitive("virtual")))

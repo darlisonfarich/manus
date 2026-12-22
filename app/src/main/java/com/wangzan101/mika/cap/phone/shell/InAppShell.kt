@@ -215,15 +215,35 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
      * background-start exemption Android grants to it). Unlike [startAppOnMain] an app open on the agent's screen is no
      * obstacle here: a session on the phone's own screen holds no agent screen.
      */
+
+    /** Build 94: ACTION_SETTINGS only when no LAUNCHER and this package is its resolved owner. */
+    private fun mainLaunchIntent(packageName: String): Intent? =
+        context.packageManager.getLaunchIntentForPackage(packageName) ?: run {
+            val probe = Intent(android.provider.Settings.ACTION_SETTINGS)
+            val owner = runCatching { context.packageManager.resolveActivity(probe, 0)?.activityInfo }.getOrNull()
+            if (owner?.packageName == packageName)
+                Intent(android.provider.Settings.ACTION_SETTINGS)
+                    .setComponent(android.content.ComponentName(owner.packageName, owner.name)) else null
+        }
+
     private fun startOnPhone(packageName: String): Int {
-        val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return ShellService.START_NOT_FOUND
+        // Build 95: in-app main route traced stage by stage (app uid, not helper 2000);
+        // action/component only, never extras/data.
+        Log.i(TAG, "build95 start stage=main_inapp_begin uid=${android.os.Process.myUid()} display=0 pkg=$packageName")
+        val intent = mainLaunchIntent(packageName) ?: run {
+            Log.w(TAG, "build95 start stage=main_inapp_not_found uid=${android.os.Process.myUid()} display=0 pkg=$packageName")
+            return ShellService.START_NOT_FOUND
+        }
+        Log.i(TAG, "build95 start stage=main_inapp_resolved uid=${android.os.Process.myUid()} display=0 pkg=$packageName " +
+            "action=${intent.action} component=${intent.component?.flattenToShortString()} flags=0x${intent.flags.toString(16)}")
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         BackgroundLaunchTrace.note(context)
         return try {
             context.startActivity(intent)
+            Log.i(TAG, "build95 start stage=main_inapp_ok uid=${android.os.Process.myUid()} display=0 pkg=$packageName")
             ShellService.START_OK
         } catch (t: Throwable) {
-            Log.w(TAG, "startActivity on the phone's screen failed: ${t.javaClass.simpleName}")
+            Log.e(TAG, "build95 start stage=main_inapp_threw uid=${android.os.Process.myUid()} display=0 pkg=$packageName", t)
             ShellService.START_ERROR
         }
     }
@@ -249,7 +269,7 @@ class InAppShell(private val context: Context) : IMikaShell.Stub(), AppShell {
 
     override fun startAppOnMain(packageName: String): Int {
         if (displayOfPackage(packageName) >= 0) return START_OPEN_ON_AGENT_DISPLAY
-        val intent = context.packageManager.getLaunchIntentForPackage(packageName) ?: return ShellService.START_NOT_FOUND
+        val intent = mainLaunchIntent(packageName) ?: return ShellService.START_NOT_FOUND
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         BackgroundLaunchTrace.note(context)
         return try {

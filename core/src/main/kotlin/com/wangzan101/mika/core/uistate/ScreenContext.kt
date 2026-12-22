@@ -102,7 +102,13 @@ internal fun ToolContext.action(r: ActionResult): ToolExecution = when (r) {
         else {
             val code = r.reason.takeIf { Regex("^[a-z][a-z0-9_]*$").matches(it) } ?: "action_failed"
             val message = FAILURE_MESSAGES[code] ?: Feedback.format("action_failed", "reason" to r.reason)
-            val base = fail(code, r.hint?.let { "$message $it" } ?: message)
+            // Build 95: hint no longer dies buried in message — a leading fixed token
+            // (display_refused:/start_error:/...) also rides as structured cause, hint verbatim.
+            val token = r.hint?.let { Regex("^([a-z][a-z0-9_]*):").find(it)?.groupValues?.get(1) }
+            val base0 = fail(code, r.hint?.let { "$message $it" } ?: message)
+            val base = ToolExecution(JsonObject(base0.content +
+                listOfNotNull(token?.let { "cause" to JsonPrimitive(it) },
+                    r.hint?.let { "hint" to JsonPrimitive(it) }).toMap()))
             // Build 80 (crítico B1): stale_snapshot só nasce da prova pré-gesto do AndroidScreen
             // (a tela divergiu do carimbo e NENHUM gesto saiu) — o executed=false explícito é o
             // que distingue esse stale não-executado, retryável pelo host, de uma falha executada.

@@ -286,6 +286,12 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
         }.getOrNull() == true
     }
 
+    /** Build 93: confirmation interval before settleOpen(false) destroys a late-arriving window. */
+    private suspend fun appOnPrincipalConfirmed(s: Session, pkg: String?): Boolean {
+        repeat(20) { if (appOnPrincipal(s, pkg)) return true; delay(100) }
+        return appOnPrincipal(s, pkg)
+    }
+
     /** [s] is the live gadget session, or the twin of it on the phone's own screen. */
     private fun isLiveGadget(s: Session): Boolean {
         val link = s.link ?: return true
@@ -1138,7 +1144,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
      * screen, which way a copy opened), in the link's log, where the owner can read it without a computer.
      */
     private fun noteStart(s: Session, name: String, args: JsonObject, outcome: GerIntentAttempt<JsonObject>? = null) {
-        if (name != "phone_launch_app" || s.main || s.link == null) return
+        if (name != "phone_launch_app" || s.link == null) return // build95: main openings traced too
         val pkg = (args["package"] as? JsonPrimitive)?.contentOrNull ?: return
         val note = runCatching { s.shell.lastStartNote() }.getOrNull()?.takeIf { it.startsWith("$pkg ") }
         // Build 68 (diagnosis of 06/12): the note now carries every stage and exception of a copy's opening, so it is longer.
@@ -1852,7 +1858,11 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
             // when all are taken (see [AgentWindows]).
             (args["package"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }?.let { pkg ->
                 // A package nothing can open (a wrong name) is refused before any window moves or is made.
-                if ("user" !in args && runCatching { context.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull() == null)
+                // Build 94: no LAUNCHER is still openable when pkg owns ACTION_SETTINGS (Settings/HyperOS);
+                // every other no-launcher package stays app_not_found here (no general preflight loosening).
+                if ("user" !in args && runCatching { context.packageManager.getLaunchIntentForPackage(pkg) }.getOrNull() == null &&
+                    runCatching { context.packageManager.resolveActivity(
+                        android.content.Intent(android.provider.Settings.ACTION_SETTINGS), 0)?.activityInfo?.packageName }.getOrNull() != pkg)
                     return GerIntentAttempt.Done(fail("app_not_found"))
                 (s.display as? AgentWindows<*>)?.prepareOpen(pkg, (args["user"] as? JsonPrimitive)?.intOrNull ?: (android.os.Process.myUid() / 100_000))
             }
@@ -1949,11 +1959,13 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
                     // happened (delivery unknown) counts as opened: never release an app, nor drop one, on a guess.
                     // An answer that says "not opened" is checked against the window itself first: an app that arrived late
                     // (after the wait gave up) is open there, and its window must stay.
-                    if (launchTarget == DirectPhoneMainLaunch.Target.Virtual) (s.display as? AgentWindows<*>)?.settleOpen(
-                        opened = actual["ok"] == JsonPrimitive(true) || actual["error"] == JsonPrimitive("delivery_unknown") ||
-                            actual["executionUnknown"] == JsonPrimitive(true) ||
-                            appOnPrincipal(s, (args["package"] as? JsonPrimitive)?.contentOrNull),
-                    )
+                    if (launchTarget == DirectPhoneMainLaunch.Target.Virtual) {
+                        val claimed = actual["ok"] == JsonPrimitive(true) || actual["error"] == JsonPrimitive("delivery_unknown") ||
+                            actual["executionUnknown"] == JsonPrimitive(true)
+                        (s.display as? AgentWindows<*>)?.settleOpen(
+                            opened = claimed || appOnPrincipalConfirmed(s, (args["package"] as? JsonPrimitive)?.contentOrNull),
+                        )
+                    }
                     actual
                 }
             } catch (e: CancellationException) { throw e }
@@ -2472,7 +2484,7 @@ class AndroidDirectPhoneHost(private val context: Context, private val settings:
          */
         const val ALWAYS_TRUSTED_SCREEN = true
         /** Build 68: the helper's note of one opening, in the link's log (stages and exceptions of a copy's start). */
-        const val NOTE_LOG_MAX = 1_200
+        const val NOTE_LOG_MAX = 2_000
         private const val MOVE_APPS_MAX = 8
         /** Review B, item 5: the app closed because the agent's window died with its helper; open it again. */
         const val APP_CLOSED_HELPER_LOST = "app_closed_helper_lost"
