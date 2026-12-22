@@ -101,6 +101,13 @@ jobs:
             grep -E 'FAILURE:|What went wrong|Execution failed|error:|FAILED' -A3 /tmp/assemble.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: assemble-log
+          path: /tmp/assemble.log
+          if-no-files-found: ignore
       # Prova antes de publicar: exatamente um APK, certificado do assinante
       # igual ao pinado (a chave do Manus ja instalado) e badging com pacote
       # .dev, versionCode 98 e versionName 0.1.98-dev. Qualquer divergencia
