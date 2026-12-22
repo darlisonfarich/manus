@@ -14,11 +14,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
@@ -27,6 +32,7 @@ import androidx.core.app.ActivityCompat
 import com.darlisonfarich.gadgetlink.GadgetState
 import com.wangzan101.mika.browser.ui.findActivity
 import com.wangzan101.mika.gadget.GadgetLink
+import com.wangzan101.mika.gadget.GadgetPhoneAccess
 import com.wangzan101.mika.ui.components.ButtonKind
 import com.wangzan101.mika.ui.components.MikaButton
 import com.wangzan101.mika.ui.theme.MikaTheme
@@ -36,7 +42,8 @@ import kotlinx.coroutines.delay
 /**
  * Controles enxutos do gadget-link dentro da Diagnostics: abrir/fechar a janela de
  * pareamento BLE, colar o token do SDK, conectar/desconectar do Muse e copiar o
- * registro do link. A permissão "Dispositivos próximos" só é pedida no toque em
+ * registro do link e os interruptores do gate fail-closed (controle/escrita nascem
+ * desligados; só estes interruptores locais ligam). A permissão "Dispositivos próximos" só é pedida no toque em
  * "Abrir pareamento" — nunca fora de hora; a conexão com o Muse é internet pura
  * (serviço specialUse) e não pede essa permissão. [reload] recoleta o texto da
  * Diagnostics para o estado do pareamento aparecer nele.
@@ -49,6 +56,9 @@ fun GadgetLinkControls(reload: () -> Unit = {}) {
     val running = phase != GadgetLink.Phase.OFF && phase != GadgetLink.Phase.ERROR && phase != GadgetLink.Phase.PAIRED
     val linkState by GadgetLink.link.collectAsState()
     val linking = linkState != null
+    // Gate fail-closed: estado sempre relido das prefs, nunca assumido do toque.
+    var controlOn by remember { mutableStateOf(GadgetPhoneAccess.controlEnabled(context)) }
+    var writesOn by remember { mutableStateOf(GadgetPhoneAccess.writesEnabled(context)) }
 
     val permissions = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         if (result.isNotEmpty() && result.values.all { it }) {
@@ -74,7 +84,11 @@ fun GadgetLinkControls(reload: () -> Unit = {}) {
 
     // O texto da Diagnostics acompanha o pareamento: recoleta a cada mudança de fase e,
     // com a janela aberta ou o link de pé, de tempos em tempos (eventos de MTU, conexão etc.).
-    LaunchedEffect(phase) { reload() }
+    LaunchedEffect(phase) {
+        controlOn = GadgetPhoneAccess.controlEnabled(context)
+        writesOn = GadgetPhoneAccess.writesEnabled(context)
+        reload()
+    }
     LaunchedEffect(linkState) { reload() }
     LaunchedEffect(running, linking) {
         while (running || linking) {
@@ -128,6 +142,38 @@ fun GadgetLinkControls(reload: () -> Unit = {}) {
                 { copyLinkLog(context) },
                 Modifier.weight(1f).testTag("gadget-link-copy-log"),
                 kind = ButtonKind.Tonal,
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth().padding(top = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Controle do celular pelo link", style = MikaType.Caption, color = c.ink3, modifier = Modifier.weight(1f))
+            Switch(
+                checked = controlOn,
+                onCheckedChange = { on ->
+                    val saved = GadgetPhoneAccess.setControlEnabled(context, on)
+                    controlOn = GadgetPhoneAccess.controlEnabled(context)
+                    if (!saved) Toast.makeText(context, "Não deu para salvar o controle do celular.", Toast.LENGTH_LONG).show()
+                    reload()
+                },
+                modifier = Modifier.testTag("gadget-link-phone-control"),
+            )
+        }
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("Escrita (tocar/abrir)", style = MikaType.Caption, color = c.ink3, modifier = Modifier.weight(1f))
+            Switch(
+                checked = writesOn,
+                onCheckedChange = { on ->
+                    val saved = GadgetPhoneAccess.setWritesEnabled(context, on)
+                    writesOn = GadgetPhoneAccess.writesEnabled(context)
+                    if (!saved) Toast.makeText(context, "Não deu para salvar a escrita.", Toast.LENGTH_LONG).show()
+                    reload()
+                },
+                modifier = Modifier.testTag("gadget-link-phone-writes"),
             )
         }
     }

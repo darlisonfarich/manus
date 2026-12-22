@@ -98,7 +98,7 @@ jobs:
           export MUSE_MANUS_KEYSTORE_FILE="$keystore"
           set -o pipefail
           ./gradlew :app:assembleDev -PmuseManusVersionCode=98 --stacktrace 2>&1 | tee /tmp/assemble.log || {
-            tail -60 /tmp/assemble.log | while IFS= read -r line; do echo "::error::$line"; done
+            grep -E 'FAILURE:|What went wrong|Execution failed|error:|FAILED' -A3 /tmp/assemble.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
       # Prova antes de publicar: exatamente um APK, certificado do assinante

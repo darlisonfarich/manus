@@ -67,7 +67,7 @@ class GadgetPhoneAccessCore(
     fun setWritesEnabled(on: Boolean): Boolean = decide(KEY_WRITES, on)
 
     private fun read(key: String): Boolean =
-        runCatching { store.get(key, true) }.getOrDefault(true)
+        runCatching { store.get(key, false) }.getOrDefault(false)
 
     private fun contains(key: String): Boolean =
         runCatching { store.contains(key) }.getOrDefault(false)
@@ -81,7 +81,7 @@ class GadgetPhoneAccessCore(
         val values = LinkedHashMap<String, Boolean>()
         values[key] = on
         val other = if (key == KEY_CONTROL) KEY_WRITES else KEY_CONTROL
-        if (!contains(other)) values[other] = true
+        if (!contains(other)) values[other] = false
         values[KEY_GATE_V1] = true
         runCatching { store.putAll(values) }.getOrDefault(false)
     }
@@ -90,8 +90,8 @@ class GadgetPhoneAccessCore(
         synchronized(lock) {
             runCatching {
                 if (store.get(KEY_GATE_V1, false)) return
-                // Build 91: defaults ligados, sem semear do MCP.
-                val seed: Pair<Boolean, Boolean> = true to true
+                // Fail-closed: defaults desligados, sem semear do MCP; só o dono liga na UI.
+                val seed: Pair<Boolean, Boolean> = false to false
                 val values = LinkedHashMap<String, Boolean>()
                 // B2: a semeadura preenche só o que falta; chave existente é decisão
                 // (ou resto de decisão) e nunca é sobrescrita.
