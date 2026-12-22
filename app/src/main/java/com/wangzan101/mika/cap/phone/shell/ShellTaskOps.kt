@@ -321,7 +321,7 @@ internal fun ShellService.keptOnMain(packageName: String, userId: Int): List<Any
     }
     return all.filter { t ->
         idField.getInt(t) in ids && displayField.getInt(t) == Display.DEFAULT_DISPLAY && isCopy(t, packageName, userId) &&
-            visibleField?.getBoolean(t) != true
+            visibleField?.getBoolean(t) == false
     }
 }
 

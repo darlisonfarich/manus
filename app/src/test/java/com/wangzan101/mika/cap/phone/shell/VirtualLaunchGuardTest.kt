@@ -13,11 +13,11 @@ class VirtualLaunchGuardTest {
         assertEquals(VirtualLaunchGuard.PreLaunch.PROCEED, VirtualLaunchGuard.preLaunch(listOf(row(virtual, true)), main))
     }
 
-    @Test fun backgroundTaskOnMainMustMoveBeforeLaunch() {
+    @Test fun backgroundTaskOnMainRefusesLaunch() {
         // Caso Dev99: Calculadora atrás na principal ressurgiu nela ao lançar virtual.
-        assertEquals(VirtualLaunchGuard.PreLaunch.MOVE_FROM_MAIN, VirtualLaunchGuard.preLaunch(listOf(row(main)), main))
+        assertEquals(VirtualLaunchGuard.PreLaunch.IN_USE_ON_MAIN, VirtualLaunchGuard.preLaunch(listOf(row(main)), main))
         assertEquals(
-            VirtualLaunchGuard.PreLaunch.MOVE_FROM_MAIN,
+            VirtualLaunchGuard.PreLaunch.IN_USE_ON_MAIN,
             VirtualLaunchGuard.preLaunch(listOf(row(virtual), row(main)), main),
         )
     }

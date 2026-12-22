@@ -91,7 +91,7 @@ internal fun ShellService.start(displayId: Int, packageName: String, userId: Int
     }
     // Guarda anti-vazamento (Dev99): task existente atrás na principal ressurge nela
     // ao lançar. Move pra virtual ANTES do intent e verifica; falhou = não lança.
-    when (VirtualLaunchGuard.preLaunch(targetRows(packageName, userId), Display.DEFAULT_DISPLAY)) {
+    when (runCatching { VirtualLaunchGuard.preLaunch(targetRows(packageName, userId), Display.DEFAULT_DISPLAY) }.getOrElse { return START_ERROR }) {
         VirtualLaunchGuard.PreLaunch.IN_USE_ON_MAIN -> return START_IN_USE_ON_MAIN
         VirtualLaunchGuard.PreLaunch.MOVE_FROM_MAIN ->
             if (!moveExistingFromMain(displayId, packageName, userId)) return START_ERROR
@@ -119,8 +119,9 @@ internal fun ShellService.start(displayId: Int, packageName: String, userId: Int
 internal fun ShellService.targetRows(packageName: String, userId: Int): List<VirtualLaunchGuard.Row> {
     val displayField = TASK_INFO.getField("displayId")
     val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
-    val userField = runCatching { TASK_INFO.getField("userId") }.getOrNull()
-    // Usuário estrito: task de usuário ilegível nunca casa (não rouba clone 999).
+    // Inspecao cega = recusar: sem userId legivel nao da pra separar clone 999
+    // nem provar ausencia na principal. Lanca; chamador fail-closed.
+    val userField = TASK_INFO.getField("userId")
     val rows = allTasks().filter {
         packageName in packagesOf(it) && userField?.let { f -> runCatching { f.getInt(it) }.getOrNull() } == userId
     }
@@ -225,7 +226,7 @@ internal fun ShellService.verifyOnVirtual(
     if (leaked && targetRows(packageName, userId).none { it.displayId == Display.DEFAULT_DISPLAY && it.visible }) {
         moveExistingFromMain(displayId, packageName, userId)
     }
-    return !leaked
+    return false // timeout sem task visivel na virtual nunca e sucesso
 }
 
 /**

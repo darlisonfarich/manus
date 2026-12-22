@@ -21,9 +21,12 @@ object VirtualLaunchGuard {
 
     enum class PostLaunch { OK, NO_TASK_YET, LEAKED_TO_MAIN }
 
+    // Fail-closed (critico+Sam): qualquer task do alvo na principal, visivel ou
+    // oculta, recusa. Mover cria risco de mexer/expor na tela do dono (TOCTOU);
+    // recusar e a unica posicao de exposicao zero. MOVE_FROM_MAIN fica so p/
+    // resgate pos-vazamento de task oculta, nunca pre-lancamento.
     fun preLaunch(rows: List<Row>, mainDisplay: Int): PreLaunch = when {
-        rows.any { it.displayId == mainDisplay && it.visible } -> PreLaunch.IN_USE_ON_MAIN
-        rows.any { it.displayId == mainDisplay } -> PreLaunch.MOVE_FROM_MAIN
+        rows.any { it.displayId == mainDisplay } -> PreLaunch.IN_USE_ON_MAIN
         else -> PreLaunch.PROCEED
     }
 
