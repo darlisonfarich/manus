@@ -19,24 +19,25 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.withContext
 
 /** 自动下载复用更新任务；进程存活时离开前台仍继续，回来再看结果。 */
-internal class AutomaticUpdates(context: Context, private val updater: ApkUpdater) {
+internal class AutomaticUpdates(context: Context, private val updater: ApkUpdater, private val updatesEnabled: Boolean = true) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val prefs = context.getSharedPreferences("automatic-updates", Context.MODE_PRIVATE)
     // 默认开着:连着 Wi-Fi 时后台下好,装前照样问;自己关过的人存着 false,保持关闭
-    private val _enabled = MutableStateFlow(prefs.getBoolean("enabled", true))
+    private val _enabled = MutableStateFlow(updatesEnabled && prefs.getBoolean("enabled", true))
     val enabled = _enabled.asStateFlow()
     private val _ready = MutableStateFlow<ReleaseInfo?>(null)
     val ready = _ready.asStateFlow()
     private var dismissedUrl: String? = null
 
     fun setEnabled(enabled: Boolean) {
+        if (!updatesEnabled && enabled) return // Dev variant: auto-download stays off
         prefs.edit().putBoolean("enabled", enabled).apply()
         _enabled.value = enabled
         if (!enabled) _ready.value = null
     }
 
     /** 自动更新开着、这一版也没被删过:连上 Wi-Fi 会自己下。 */
-    fun willFetch(release: ReleaseInfo): Boolean = enabled.value && release.apkUrl != dismissedUrl
+    fun willFetch(release: ReleaseInfo): Boolean = updatesEnabled && enabled.value && release.apkUrl != dismissedUrl
 
     fun dismiss(release: ReleaseInfo) {
         dismissedUrl = release.apkUrl
@@ -44,6 +45,7 @@ internal class AutomaticUpdates(context: Context, private val updater: ApkUpdate
     }
 
     suspend fun watch(updates: StateFlow<UpdateState>) {
+        if (!updatesEnabled) return // Dev variant: never auto-download a production APK
         combine(enabled, updates, wifiNetworks()) { on, state, wifi ->
             state.update?.takeIf { on && it.apkUrl != null } to wifi
         }.distinctUntilChanged().collectLatest { (release, wifi) ->

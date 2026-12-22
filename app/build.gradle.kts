@@ -28,6 +28,25 @@ val museManusVersionCode: Int = run {
     code
 }
 
+// Fail-closed: -PdevInstall only suffixes debug/perf. Combining it with a release
+// packaging task would silently produce the production package
+// (com.darlisonfarich.musemanus) and could update over the installed Manus.
+// Refuse instead; use assembleDev for the side-by-side Dev build.
+if (providers.gradleProperty("devInstall").isPresent) {
+    val releasePackaging = gradle.startParameter.taskNames.map { it.substringAfterLast(':') }.filter { task ->
+        task in setOf("assemble", "bundle", "build") ||
+            Regex("(?i)^(assemble|bundle|package|install|sign|publish).*release.*$").matches(task)
+    }
+    if (releasePackaging.isNotEmpty()) {
+        throw GradleException(
+            "-PdevInstall cannot be combined with release packaging task(s) " +
+                releasePackaging.joinToString(", ") +
+                ": it would build the production package com.darlisonfarich.musemanus. " +
+                "Use :app:assembleDev for the side-by-side Manus Dev build, or drop -PdevInstall for a release build."
+        )
+    }
+}
+
 android {
     namespace = "com.wangzan101.mika"
     compileSdk = 36
@@ -43,6 +62,8 @@ android {
         // 关于页版本号后的 Beta 标记;出正式版时改成 false
         buildConfigField("boolean", "BETA", "true")
         buildConfigField("boolean", "ADB_LOGS", "false")
+        // Side-by-side Dev variant: production update check/download stays off (see UpdatePolicy).
+        buildConfigField("boolean", "DEV_VARIANT", "false")
     }
 
     // 沙箱程序只有 arm64 版本(jniLibs/arm64-v8a);APK 不限 ABI,别的设备照常安装、显示「此设备不支持沙箱」。
@@ -103,6 +124,7 @@ android {
         if (providers.gradleProperty("devInstall").isPresent) getByName("debug") {
             applicationIdSuffix = ".dev"
             resValue("string", "app_name", "Manus Dev")
+            buildConfigField("boolean", "DEV_VARIANT", "true")
         }
         // 看流畅度用的包:和发布版一样不可调试(调试包不做预先编译,界面慢好几倍,手感不作数),
         // 用本机调试签名,能直接覆盖调试包、保留数据;可被性能工具采样。./gradlew :app:assemblePerf
@@ -115,7 +137,21 @@ android {
             if (providers.gradleProperty("devInstall").isPresent) {
                 applicationIdSuffix = ".dev"
                 resValue("string", "app_name", "Manus Dev")
+                buildConfigField("boolean", "DEV_VARIANT", "true")
             }
+        }
+        // Manus Dev: release-optimized side-by-side build. The .dev suffix is baked in,
+        // so assembleDev can never produce the production package. Signed with the
+        // project key when CI supplies it (below), otherwise the debug key.
+        // ./gradlew :app:assembleDev
+        create("dev") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".dev"
+            versionNameSuffix = "-dev"
+            resValue("string", "app_name", "Manus Dev")
+            buildConfigField("boolean", "DEV_VARIANT", "true")
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
         }
         // 本地日志检查包：并排安装，允许 adb run-as，首次启动即记录详细 Trace。
         create("logs") {
@@ -144,6 +180,7 @@ android {
             keyPassword = projectKeyPassword
         }
         buildTypes.getByName("release").signingConfig = signingConfigs.getByName("project")
+        buildTypes.getByName("dev").signingConfig = signingConfigs.getByName("project")
     }
 
     buildFeatures {
