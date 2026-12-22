@@ -20,6 +20,8 @@ import com.darlisonfarich.gadgetlink.commands.CommandResult
 import com.darlisonfarich.gadgetlink.commands.ErrorCode
 import com.darlisonfarich.gadgetlink.commands.MacroDevice
 import com.darlisonfarich.gadgetlink.commands.NowPlaying
+import com.darlisonfarich.gadgetlink.commands.PhoneGroupA
+import com.wangzan101.mika.cap.phone.a11y.launchableApps
 import com.wangzan101.mika.MikaApp
 import com.wangzan101.mika.cap.phone.PhoneServices
 import com.wangzan101.mika.cap.phone.a11y.AndroidScreen
@@ -56,7 +58,8 @@ import kotlinx.serialization.json.putJsonObject
  * as operações de tela com um mutex — dois comandos nunca tocam na mesma tela ao mesmo
  * tempo. Volume/status/now_playing não passam pelo mutex (imediatos, sem tela).
  *
- * Superfície fechada de propósito: só status/árvore/print/abrir/tocar/volume/mídia e o
+ * Superfície fechada de propósito: status/árvore/print/abrir/tocar/volume/mídia, o grupo A
+ * (cancel/close_app/list_apps/press_back/press_key/print_app/type_text/scroll/swipe/gesture) e o
  * [MacroDevice] interno da phone.macro. Nada de SMS, contatos, saúde ou chamadas —
  * nem aqui nem no catálogo. Toda operação reconfere o portão local ([checkAccess]):
  * quitRequested, link desligado, controle/escrita desligados = recusa fail-closed,
@@ -413,6 +416,108 @@ class GadgetPhoneHost private constructor(private val app: Context) {
         pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)).toString()
     }.getOrNull()?.takeIf { it.isNotBlank() }
 
+    // ------------------------------------------------------------------ grupo A (sessão/apps)
+
+    /** Ação avulsa do grupo A pelo mesmo caminho interno da macro (gate reconferido). */
+    suspend fun act(command: String, params: JsonObject): JsonObject {
+        checkAccess(writes = command != "phone.list_apps" && command != "phone.cancel")
+        return macroAct(command, params)
+    }
+
+    /** Encerra a sessão do link: libera o display virtual e esquece a tela. Idempotente. */
+    suspend fun cancel(): JsonObject = screenMutex.withLock {
+        checkAccess(writes = false)
+        val screen = virtual
+        val had = screen?.hasDisplay == true
+        val pkg = screen?.targetPackage
+        runCatching { screen?.display?.current?.release() }
+        virtual = null; virtualShell = null; virtualA11y = null
+        buildJsonObject {
+            put("ok", true); put("cancelled", true); put("hadVirtualDisplay", had)
+            pkg?.let { put("package", it) }
+        }
+    }
+
+    /** Apps lançáveis (pacote+rótulo), filtro opcional; só leitura, sem helper/a11y. */
+    fun listApps(params: JsonObject): JsonObject {
+        checkAccess(writes = false)
+        val query = str(params, "query")
+        if (query != null && query.length > 100) bad("query_too_long")
+        val limit = (int(params, "limit") ?: 500).also { if (it !in 1..1000) bad("limit_out_of_range") }
+        val all = launchableApps(app.packageManager, app.packageName)
+            .filter { (pkg, label) -> PhoneGroupA.appMatches(pkg, label, query) }
+        return buildJsonObject {
+            put("ok", true); put("count", minOf(all.size, limit)); put("total", all.size)
+            putJsonArray("apps") {
+                all.take(limit).forEach { (pkg, label) ->
+                    add(buildJsonObject { put("package", pkg); put("label", label.take(MAX_NAME)) })
+                }
+            }
+        }
+    }
+
+    /**
+     * Print de um app: com package, abre na virtual (user=999 = clone declarado, via
+     * openAppCopy) e fotografa; sem package, fotografa a virtual atual. target=main
+     * abre/fotografa a tela do dono só quando pedido explicitamente.
+     */
+    suspend fun printApp(params: JsonObject): JsonObject {
+        checkAccess(writes = true)
+        val target = PhoneGroupA.screenOf(params) ?: bad("screen must be virtual or main")
+        val pkg = str(params, "package")
+        val user = int(params, "user")
+        if (!PhoneGroupA.validUser(user)) bad("user_out_of_range")
+        if (pkg != null) {
+            if (!PhoneGroupA.validPackage(pkg)) bad("invalid_package")
+            val cold = (params["cold"] as? JsonPrimitive)?.booleanOrNull ?: false
+            if (target == "main") {
+                if (user != null) bad("user_main_unsupported")
+                openApp(pkg, cold, "main")
+            } else if (user != null) {
+                screenMutex.withLock {
+                    checkAccess(writes = true)
+                    actionJson(virtualScreen().openAppCopy(pkg, user, cold), pkg, "virtual")
+                }
+            } else openApp(pkg, cold, "virtual")
+        } else if (user != null) bad("user_requires_package")
+        val shot = screenshot(target)
+        return buildJsonObject {
+            shot.forEach { (k, v) -> put(k, v) }
+            pkg?.let { put("requestedPackage", it) }
+            user?.let { put("user", it); put("clone", it == 999) }
+        }
+    }
+
+    /** Gesto multiponto (1–2 dedos) validado pelo PhoneGroupA; virtual padrão. */
+    private suspend fun multipointGesture(params: JsonObject): JsonObject = screenMutex.withLock {
+        val target = PhoneGroupA.screenOf(params) ?: bad("screen must be virtual or main")
+        val paths = PhoneGroupA.gesturePaths(params) ?: bad("invalid_gesture_paths")
+        val duration = PhoneGroupA.durationMs(params) ?: bad("duration_out_of_range")
+        when (target) {
+            "main" -> {
+                val a11y = ScreenAccessibility.instance.value ?: unavailable("accessibility_off")
+                val m = app.resources.displayMetrics
+                val androidPaths = paths.map { points ->
+                    Path().apply {
+                        points.forEachIndexed { i, (x, y) ->
+                            val fx = px(x, m.widthPixels).toFloat(); val fy = px(y, m.heightPixels).toFloat()
+                            if (i == 0) moveTo(fx, fy) else lineTo(fx, fy)
+                        }
+                    }
+                }
+                if (!a11y.gesture(Display.DEFAULT_DISPLAY, androidPaths, duration)) unavailable("gesture_failed")
+                buildJsonObject { put("ok", true); put("screen", "main"); put("fingers", paths.size) }
+            }
+            else -> {
+                val screen = virtual?.takeIf { it.hasDisplay } ?: unavailable("no_virtual_display")
+                val snap = screen.peek()
+                if (snap.protected) deny("protected_screen")
+                val pxPaths = paths.map { points -> points.map { (x, y) -> px(x, snap.width) to px(y, snap.height) } }
+                actionJson(screen.gesture(pxPaths, duration), null, "virtual")
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ macro
 
     /**
@@ -440,20 +545,41 @@ class GadgetPhoneHost private constructor(private val app: Context) {
         "phone.tap" -> tap(args)
         "phone.volume" -> volume(int(args, "level"), str(args, "direction"))
         "phone.media" -> media(str(args, "action") ?: bad("action is required"))
+        "phone.cancel" -> cancel()
+        "phone.list_apps" -> listApps(args)
+        "phone.print_app" -> printApp(args)
+        "phone.gesture" -> multipointGesture(args)
         "phone.type_text" -> screenMutex.withLock {
+            if ((PhoneGroupA.screenOf(args) ?: bad("screen must be virtual or main")) == "main") bad("type_text_main_unsupported")
             val screen = virtual?.takeIf { it.hasDisplay } ?: unavailable("no_virtual_display")
             val text = str(args, "text") ?: bad("text is required")
-            val result = screen.typeText(str(args, "ref"), str(args, "snapshotId"), text)
+            if (text.length > 10_000) bad("text_too_long")
+            val x = int(args, "x"); val y = int(args, "y")
+            val result = when {
+                str(args, "ref") != null -> screen.typeText(str(args, "ref"), str(args, "snapshotId"), text)
+                x != null && y != null -> {
+                    if (x !in 0..999 || y !in 0..999) bad("coordinate_out_of_range")
+                    val snap = screen.peek()
+                    screen.typeAt(px(x, snap.width), px(y, snap.height), text)
+                }
+                x != null || y != null -> bad("x and y are both required")
+                else -> screen.typeText(null, null, text)
+            }
             if (result is ActionResult.Ok && (args["pressEnter"] as? JsonPrimitive)?.booleanOrNull == true) {
                 screen.pressKey(KeyEvent.KEYCODE_ENTER)
             }
             actionJson(result, null, "virtual")
         }
-        "phone.press_back" -> keyAction(KeyEvent.KEYCODE_BACK, str(args, "target") ?: str(args, "screen") ?: "virtual")
-        "phone.press_key" -> keyAction(keyCode(str(args, "key") ?: bad("key is required")),
-            str(args, "target") ?: str(args, "screen") ?: "virtual")
+        "phone.press_back" -> keyAction(KeyEvent.KEYCODE_BACK, PhoneGroupA.screenOf(args) ?: bad("target must be virtual or main"))
+        "phone.press_key" -> {
+            val key = str(args, "key") ?: bad("key is required")
+            val target = PhoneGroupA.screenOf(args) ?: bad("target must be virtual or main")
+            if (target == "main" && key !in PhoneGroupA.MAIN_KEYS) bad("key_main_unsupported")
+            keyAction(keyCode(key), target)
+        }
         "phone.swipe", "phone.scroll" -> gesture(command, args)
-        "phone.close_app" -> closeApp(str(args, "package") ?: bad("package is required"), int(args, "user"))
+        "phone.close_app" -> closeApp(str(args, "package") ?: bad("package is required"), int(args, "user"),
+            (args["force_stop"] as? JsonPrimitive)?.booleanOrNull ?: (args["forceStop"] as? JsonPrimitive)?.booleanOrNull ?: true)
         else -> bad("unknown macro action")
     }
 
@@ -478,20 +604,38 @@ class GadgetPhoneHost private constructor(private val app: Context) {
         }
     }
 
-    private fun keyCode(name: String): Int = when (name) {
-        "KEYCODE_BACK" -> KeyEvent.KEYCODE_BACK
-        "KEYCODE_HOME" -> KeyEvent.KEYCODE_HOME
-        "KEYCODE_APP_SWITCH" -> KeyEvent.KEYCODE_APP_SWITCH
-        "KEYCODE_ENTER" -> KeyEvent.KEYCODE_ENTER
-        else -> bad("key_not_allowed")
+    private fun keyCode(name: String): Int {
+        if (name !in PhoneGroupA.VIRTUAL_KEYS) bad("key_not_allowed")
+        return when (name) {
+            "KEYCODE_BACK" -> KeyEvent.KEYCODE_BACK
+            "KEYCODE_HOME" -> KeyEvent.KEYCODE_HOME
+            "KEYCODE_APP_SWITCH" -> KeyEvent.KEYCODE_APP_SWITCH
+            "KEYCODE_ENTER" -> KeyEvent.KEYCODE_ENTER
+            "KEYCODE_DEL" -> KeyEvent.KEYCODE_DEL
+            "KEYCODE_FORWARD_DEL" -> KeyEvent.KEYCODE_FORWARD_DEL
+            "KEYCODE_TAB" -> KeyEvent.KEYCODE_TAB
+            "KEYCODE_ESCAPE" -> KeyEvent.KEYCODE_ESCAPE
+            "KEYCODE_DPAD_UP" -> KeyEvent.KEYCODE_DPAD_UP
+            "KEYCODE_DPAD_DOWN" -> KeyEvent.KEYCODE_DPAD_DOWN
+            "KEYCODE_DPAD_LEFT" -> KeyEvent.KEYCODE_DPAD_LEFT
+            "KEYCODE_DPAD_RIGHT" -> KeyEvent.KEYCODE_DPAD_RIGHT
+            "KEYCODE_DPAD_CENTER" -> KeyEvent.KEYCODE_DPAD_CENTER
+            "KEYCODE_PAGE_UP" -> KeyEvent.KEYCODE_PAGE_UP
+            "KEYCODE_PAGE_DOWN" -> KeyEvent.KEYCODE_PAGE_DOWN
+            "KEYCODE_MOVE_HOME" -> KeyEvent.KEYCODE_MOVE_HOME
+            "KEYCODE_MOVE_END" -> KeyEvent.KEYCODE_MOVE_END
+            else -> bad("key_not_allowed")
+        }
     }
 
     private suspend fun gesture(command: String, args: JsonObject): JsonObject = screenMutex.withLock {
         val target = str(args, "screen") ?: "virtual"
-        val duration = ((args["durationMs"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: 400L).coerceIn(50, 5_000)
-        val ends = listOf("startX", "startY", "endX", "endY").map { int(args, it) }
+        val duration = PhoneGroupA.durationMs(args) ?: bad("duration_out_of_range")
+        val endKeys = listOf("startX", "startY", "endX", "endY")
+        val ends = endKeys.map { PhoneGroupA.coord(args, it) }
+        if (endKeys.any { PhoneGroupA.hasCoord(args, it) } && ends.any { it == null }) bad("coordinate_out_of_range")
         val (sx, sy, ex, ey) = if (ends.all { it != null }) {
-            ends.map { it!!.coerceIn(0, 999) }
+            ends.map { it!! }
         } else {
             val direction = str(args, "direction") ?: bad("direction is required")
             val distance = (int(args, "distance") ?: (int(args, "amount")?.times(90)) ?: 450).coerceIn(1, 900)
@@ -534,15 +678,20 @@ class GadgetPhoneHost private constructor(private val app: Context) {
         else -> bad("direction must be up, down, left or right")
     }
 
-    /** Fecha um app de verdade (force-stop pelo ajudante); só a macro alcança isto. */
-    private fun closeApp(pkg: String, user: Int?): JsonObject {
-        if (!PACKAGE.matches(pkg)) bad("invalid_package")
+    /** Fecha um app de verdade pelo ajudante: force-stop (padrão) ou am kill; user=999 é o clone. */
+    private fun closeApp(pkg: String, user: Int?, forceStop: Boolean = true): JsonObject {
+        if (!PhoneGroupA.validPackage(pkg)) bad("invalid_package")
+        if (!PhoneGroupA.validUser(user)) bad("user_out_of_range")
         val shell = PhoneServices.of(app).hub.shell.value ?: unavailable("helper_required")
-        val userArg = user?.takeIf { it in 0..999_999 }?.let { " --user $it" } ?: ""
-        val result = runCatching { shell.runCommand("am force-stop$userArg $pkg") }
+        val userArg = user?.let { " --user $it" } ?: ""
+        val verb = if (forceStop) "force-stop" else "kill"
+        val result = runCatching { shell.runCommand("am $verb$userArg $pkg") }
             .getOrElse { unavailable("close_failed") }
         if (result.getInt("exitCode", -1) != 0) unavailable("close_failed")
-        return buildJsonObject { put("ok", true); put("package", pkg); put("closed", true) }
+        return buildJsonObject {
+            put("ok", true); put("package", pkg); put("closed", true); put("forceStop", forceStop)
+            user?.let { put("user", it); put("clone", it == 999) }
+        }
     }
 
     // ------------------------------------------------------------------ tela virtual
