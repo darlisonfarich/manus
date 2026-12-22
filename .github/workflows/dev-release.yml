@@ -1,15 +1,15 @@
 name: Manus Dev Release
 
 # Publica o Manus Dev (variante .dev lado a lado) como pre-release.
-# Disparo: push de tag build-dev-98-<sha7>, onde <sha7> sao os 7 primeiros
+# Disparo: push de tag build-dev-99-<sha7>, onde <sha7> sao os 7 primeiros
 # caracteres do commit apontado pela tag (validado no job, fail-closed).
-# Build 98 e assinada Android Debug (secrets MUSE_MANUS_* nao configurados no repo):
+# Build 99 e assinada Android Debug (secrets MUSE_MANUS_* nao configurados no repo):
 # cada update Dev exige desinstalar o anterior. Sem --clobber: se a release ja existir,
 # o job falha sem sobrescrever.
 on:
   push:
     tags:
-      - "build-dev-98-*"
+      - "build-dev-99-*"
 
 permissions:
   contents: write
@@ -33,8 +33,8 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          if [[ ! "$tag" =~ ^build-dev-98-([0-9a-f]{7})$ ]]; then
-            echo "Tag '$tag' does not match build-dev-98-<sha7> (7 lowercase hex chars)." >&2
+          if [[ ! "$tag" =~ ^build-dev-99-([0-9a-f]{7})$ ]]; then
+            echo "Tag '$tag' does not match build-dev-99-<sha7> (7 lowercase hex chars)." >&2
             exit 1
           fi
           sha7="${BASH_REMATCH[1]}"
@@ -79,7 +79,7 @@ jobs:
             exit 1
           fi
           set -o pipefail
-          ./gradlew :app:assembleDev -PmuseManusVersionCode=98 --stacktrace 2>&1 | tee /tmp/assemble.log || {
+          ./gradlew :app:assembleDev -PmuseManusVersionCode=99 --stacktrace 2>&1 | tee /tmp/assemble.log || {
             grep -E 'FAILURE:|What went wrong|Execution failed|error:|FAILED' -A3 /tmp/assemble.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
@@ -92,7 +92,7 @@ jobs:
           if-no-files-found: ignore
       # Prova antes de publicar: exatamente um APK, certificado do assinante
       # igual ao pinado (a chave do Manus ja instalado) e badging com pacote
-      # .dev, versionCode 98 e versionName 0.1.98-dev. Qualquer divergencia
+      # .dev, versionCode 99 e versionName 0.1.99-dev. Qualquer divergencia
       # aborta sem publicar nada.
       - name: Verify APK signature and badging
         shell: bash
@@ -125,12 +125,12 @@ jobs:
             echo "Package mismatch: got '$pkg', expected 'com.darlisonfarich.musemanus.dev'." >&2
             exit 1
           }
-          [[ "$version_code" == "98" ]] || {
-            echo "versionCode mismatch: got '$version_code', expected '98'." >&2
+          [[ "$version_code" == "99" ]] || {
+            echo "versionCode mismatch: got '$version_code', expected '99'." >&2
             exit 1
           }
-          [[ "$version_name" == "0.1.98-dev" ]] || {
-            echo "versionName mismatch: got '$version_name', expected '0.1.98-dev'." >&2
+          [[ "$version_name" == "0.1.99-dev" ]] || {
+            echo "versionName mismatch: got '$version_name', expected '0.1.99-dev'." >&2
             exit 1
           }
           echo "Verified $apk: package=$pkg versionCode=$version_code versionName=$version_name signer=$cert"
@@ -151,7 +151,7 @@ jobs:
           mkdir -p dist
           mapfile -t apks < <(find app/build/outputs/apk/dev -name '*.apk' -type f | sort)
           [[ ${#apks[@]} -eq 1 ]] || { echo "::error::expected 1 apk got ${#apks[@]}"; exit 1; }
-          asset="dist/muse-manus-dev-98-${SHA7}.apk"
+          asset="dist/muse-manus-dev-99-${SHA7}.apk"
           cp "${apks[0]}" "$asset"
           sha256="$(sha256sum "$asset" | cut -d' ' -f1)"
           size="$(stat -c%s "$asset")"
@@ -163,15 +163,15 @@ jobs:
 
           - GadgetLink LIGADO nesta build: o pareamento com o POCO comeca do zero (gere um pareamento novo; nenhum pareamento anterior e reaproveitado).
           - Base: commit ${GITHUB_SHA} (tag ${GITHUB_REF_NAME})
-          - Build: ./gradlew :app:assembleDev -PmuseManusVersionCode=98 (GitHub Actions)
-          - APK: muse-manus-dev-98-${SHA7}.apk, ${size} bytes
+          - Build: ./gradlew :app:assembleDev -PmuseManusVersionCode=99 (GitHub Actions)
+          - APK: muse-manus-dev-99-${SHA7}.apk, ${size} bytes
           - SHA-256: ${sha256}
-          - versionCode 98, versionName 0.1.98-dev, label "Manus Dev"
+          - versionCode 99, versionName 0.1.99-dev, label "Manus Dev"
           - Assinatura: Android Debug do runner (secrets do projeto ausentes) — desinstalar Dev anterior antes, updates seguintes tambem ate configurar secrets
           EOF
           )"
           gh release create "$GITHUB_REF_NAME" "$asset" \
             --repo "$GITHUB_REPOSITORY" \
             --prerelease \
-            --title "Manus Dev 0.1.98-dev (${GITHUB_REF_NAME})" \
+            --title "Manus Dev 0.1.99-dev (${GITHUB_REF_NAME})" \
             --notes "$notes"
