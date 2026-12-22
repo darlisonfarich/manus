@@ -603,7 +603,6 @@ class GadgetConnectService : Service() {
             // One "warm-up asked" line per helper-down stretch: the event log keeps only the last few lines, and an ask
             // every 30 s (the local adb port is watched for as long as the helper is down) would push everything else out.
             var warmAskLogged = false
-            var lastOff = phone.shellManager.wirelessAutoOn.lastOff.value
             try {
                 while (isActive) {
                     val ready = GadgetPhoneAccess.controlEnabled(applicationContext) && com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility.instance.value != null
@@ -631,9 +630,6 @@ class GadgetConnectService : Service() {
                         com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility.instance.value == null -> "accessibility_off"
                         else -> "awaiting_slot"
                     }
-                    val off = phone.shellManager.wirelessAutoOn.lastOff.value
-                    if (off != lastOff && off != null) GadgetLink.log("link: wireless debugging after helper launch: ${off.name}")
-                    lastOff = off
                     if (status != lastStatus) GadgetLink.log("link: phone session $status")
                     lastStatus = status
                     delay(if (ready) 5_000L else 1_000L)
