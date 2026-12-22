@@ -43,3 +43,7 @@ service	com.wangzan101.mika.telegram.TelegramService
 service	com.wangzan101.mika.voicecall.VoiceCallService
 service	com.wangzan101.mika.wechat.WechatService
 activity	com.wangzan101.mika.skydive.SkydiveHomeActivity
+service	com.wangzan101.mika.gadget.GadgetLinkService
+service	com.wangzan101.mika.gadget.GadgetConnectService
+service	com.wangzan101.mika.gadget.LinkRescueJobService
+receiver	com.wangzan101.mika.gadget.LinkWatchdogReceiver
