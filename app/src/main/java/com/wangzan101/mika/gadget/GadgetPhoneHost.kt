@@ -268,7 +268,17 @@ class GadgetPhoneHost private constructor(private val app: Context) {
                 buildJsonObject { put("ok", true); put("package", pkg); put("target", "main"); put("launched", true) }
             }
             "virtual", "agent" -> {
+                // Prova anti-vazamento (Dev99): topo da principal antes/depois.
+                // Se o pacote-alvo surge no topo da principal e não estava lá,
+                // é vazamento — nunca declara sucesso virtual.
+                val mainBefore = ScreenAccessibility.instance.value
+                    ?.let { runCatching { MainScreenCapture.read(it)?.topPackage }.getOrNull() }
                 val result = virtualScreen().openApp(pkg, cold)
+                val mainAfter = ScreenAccessibility.instance.value
+                    ?.let { runCatching { MainScreenCapture.read(it)?.topPackage }.getOrNull() }
+                if (result is ActionResult.Ok && mainAfter == pkg && mainBefore != pkg) {
+                    unavailable("virtual_launch_leaked_to_main")
+                }
                 actionJson(result, pkg, "virtual")
             }
             else -> bad("target must be virtual or main")
@@ -478,7 +488,15 @@ class GadgetPhoneHost private constructor(private val app: Context) {
             } else if (user != null) {
                 screenMutex.withLock {
                     checkAccess(writes = true)
-                    actionJson(virtualScreen().openAppCopy(pkg, user, cold), pkg, "virtual")
+                    val mainBefore = ScreenAccessibility.instance.value
+                        ?.let { runCatching { MainScreenCapture.read(it)?.topPackage }.getOrNull() }
+                    val result = virtualScreen().openAppCopy(pkg, user, cold)
+                    val mainAfter = ScreenAccessibility.instance.value
+                        ?.let { runCatching { MainScreenCapture.read(it)?.topPackage }.getOrNull() }
+                    if (result is ActionResult.Ok && mainAfter == pkg && mainBefore != pkg) {
+                        unavailable("virtual_launch_leaked_to_main")
+                    }
+                    actionJson(result, pkg, "virtual")
                 }
             } else openApp(pkg, cold, "virtual")
         } else if (user != null) bad("user_requires_package")

@@ -83,24 +83,132 @@ internal fun ShellService.linkInUseOnMain(packages: List<String>): Boolean =
  */
 internal fun ShellService.start(displayId: Int, packageName: String, userId: Int): Int = synchronized(launchLock) {
     if (!ownDisplay(displayId)) return START_ERROR
+    val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrDefault(emptySet())
     inUseCode(listOf(packageName), displayId, userId) { inUseOnMainScreen(packageName, userId) }?.let { return it }
     // 上次任务留下的那个任务还在主屏后面:整个挪回来,接着那一页做,不另开一个从头来
-    if (resumeKept(displayId, packageName, userId)) return START_OK
+    if (resumeKept(displayId, packageName, userId)) {
+        return if (verifyOnVirtual(displayId, packageName, userId, mainVisibleBefore)) START_OK else START_ERROR
+    }
+    // Guarda anti-vazamento (Dev99): task existente atrás na principal ressurge nela
+    // ao lançar. Move pra virtual ANTES do intent e verifica; falhou = não lança.
+    when (VirtualLaunchGuard.preLaunch(targetRows(packageName, userId), Display.DEFAULT_DISPLAY)) {
+        VirtualLaunchGuard.PreLaunch.IN_USE_ON_MAIN -> return START_IN_USE_ON_MAIN
+        VirtualLaunchGuard.PreLaunch.MOVE_FROM_MAIN ->
+            if (!moveExistingFromMain(displayId, packageName, userId)) return START_ERROR
+        VirtualLaunchGuard.PreLaunch.PROCEED -> Unit
+    }
     val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     val options = launchOptions(displayId).toBundle()
     // 另一份用户里的先走桌面打开图标的那条路:有的系统对程序启动的另一份先弹「用哪一个打开」,桌面这条路不弹
     val component = intent.component
-    if (userId != myUser && component != null && startAsLauncher(component, userId, options)) return START_OK
-    val ok = try {
+    val ok = if (userId != myUser && component != null && startAsLauncher(component, userId, options)) true else try {
         startAsShell(intent, null, options, if (userId == myUser) USER_CURRENT else userId, "$packageName, user $userId")
     } catch (t: Throwable) {
         MikaLog.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
-        val component = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
+        val flat = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
         val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
-        exec("am", "start", *user, "--display", "$displayId", "-n", component) == 0
+        exec("am", "start", *user, "--display", "$displayId", "-n", flat) == 0
     }
-    if (ok) START_OK else START_ERROR
+    if (!ok) return START_ERROR
+    // Display final verificado antes de sucesso: vazou pra principal = resgata e erro.
+    if (verifyOnVirtual(displayId, packageName, userId, mainVisibleBefore)) START_OK else START_ERROR
+}
+
+/** Tasks da cópia-alvo ([packageName]+[userId]) em todos os displays, p/ [VirtualLaunchGuard]. */
+internal fun ShellService.targetRows(packageName: String, userId: Int): List<VirtualLaunchGuard.Row> {
+    val displayField = TASK_INFO.getField("displayId")
+    val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
+    val userField = runCatching { TASK_INFO.getField("userId") }.getOrNull()
+    // Usuário estrito: task de usuário ilegível nunca casa (não rouba clone 999).
+    val rows = allTasks().filter {
+        packageName in packagesOf(it) && userField?.let { f -> runCatching { f.getInt(it) }.getOrNull() } == userId
+    }
+    // isVisible ausente: fail-closed pela ordem (1ª task de cada display = visível,
+    // mesmo fallback de inUseOnMainScreen) — nunca tratar visível como atrás.
+    val seenDisplays = HashSet<Int>()
+    return rows.map {
+        val display = displayField.getInt(it)
+        val firstOnDisplay = seenDisplays.add(display)
+        VirtualLaunchGuard.Row(display, visibleField?.getBoolean(it) ?: firstOnDisplay)
+    }
+}
+
+/** Ids das tasks visíveis na principal agora (snapshot p/ detectar chooser vazado). */
+internal fun ShellService.mainVisibleTaskIds(): Set<Int> {
+    val idField = TASK_INFO.getField("taskId")
+    val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
+    return tasksOn(Display.DEFAULT_DISPLAY).withIndex()
+        .filter { (index, task) -> visibleField?.getBoolean(task) ?: (index == 0) }
+        .map { idField.getInt(it.value) }.toSet()
+}
+
+/** Move tasks existentes da principal pra virtual e confirma o display; false = falha fechada. */
+internal fun ShellService.moveExistingFromMain(displayId: Int, packageName: String, userId: Int): Boolean = try {
+    val displayField = TASK_INFO.getField("displayId")
+    val idField = TASK_INFO.getField("taskId")
+    val userField = runCatching { TASK_INFO.getField("userId") }.getOrNull()
+    val onMain = allTasks().filter {
+        packageName in packagesOf(it) &&
+            userField?.let { f -> runCatching { f.getInt(it) }.getOrNull() } == userId &&
+            displayField.getInt(it) == Display.DEFAULT_DISPLAY
+    }
+    for (row in onMain) {
+        val id = idField.getInt(row)
+        MikaLog.w(TAG, "virtual launch: moving existing task $id of $packageName from main to display $displayId before launch")
+        if (!moveRoot(id, displayId)) return false
+        val token = runCatching { TASK_INFO.getField("token").get(row) }.getOrNull()
+        if (token != null) transact { wct -> wctCall(wct, "setHidden", token, false) }
+    }
+    // Confirma: nenhuma task-alvo restou na principal.
+    repeat(20) {
+        if (targetRows(packageName, userId).none { it.displayId == Display.DEFAULT_DISPLAY }) return true
+        Thread.sleep(100)
+    }
+    MikaLog.e(TAG, "virtual launch: $packageName task still on main after move; refusing to launch")
+    false
+} catch (t: Throwable) {
+    MikaLog.e(TAG, "virtual launch: cannot move existing task of $packageName off main", t)
+    false
+}
+
+/**
+ * Prova contínua pós-lançamento: espera a task-alvo estar na virtual sem estar
+ * visível na principal. Vazamento = resgata pra virtual (ou manda pra trás) e
+ * retorna false. Sem task ainda (seletor do sistema) não é vazamento.
+ */
+internal fun ShellService.verifyOnVirtual(
+    displayId: Int, packageName: String, userId: Int,
+    mainVisibleBefore: Set<Int> = mainVisibleTaskIds(),
+): Boolean {
+    var stableOk = 0
+    repeat(40) {
+        // Chooser/resolver novo visível na principal também é vazamento, mesmo
+        // sem task do pacote-alvo (diff de snapshot de tasks visíveis).
+        val newOnMain = mainVisibleTaskIds() - mainVisibleBefore
+        val targetOnMain = targetRows(packageName, userId).any { it.displayId == Display.DEFAULT_DISPLAY }
+        if (newOnMain.isNotEmpty() && !targetOnMain) {
+            MikaLog.e(TAG, "virtual launch LEAK: new visible task(s) $newOnMain on main (chooser?) for $packageName")
+            return false
+        }
+        when (VirtualLaunchGuard.postLaunch(targetRows(packageName, userId), Display.DEFAULT_DISPLAY, displayId)) {
+            // 3 polls estáveis visível-na-virtual: task velha atrás não aprova,
+            // e vazamento tardio dentro da janela ainda é pego.
+            VirtualLaunchGuard.PostLaunch.OK -> if (++stableOk >= 3) return true else Thread.sleep(100)
+            VirtualLaunchGuard.PostLaunch.NO_TASK_YET -> { stableOk = 0; Thread.sleep(100) }
+            VirtualLaunchGuard.PostLaunch.LEAKED_TO_MAIN -> {
+                MikaLog.e(TAG, "virtual launch LEAK: $packageName landed on main display; rescuing to $displayId")
+                moveExistingFromMain(displayId, packageName, userId)
+                return false
+            }
+        }
+    }
+    // Timeout: sem task-alvo e sem nada novo visível na principal = seletor na
+    // virtual ou app lento (quem espera a frente decide); vazado, nunca sucesso.
+    val leaked = targetRows(packageName, userId).any { it.displayId == Display.DEFAULT_DISPLAY } ||
+        (mainVisibleTaskIds() - mainVisibleBefore).isNotEmpty()
+    if (leaked) moveExistingFromMain(displayId, packageName, userId)
+    return !leaked
 }
 
 /**
@@ -282,6 +390,7 @@ internal fun ShellService.launchView(displayId: Int, action: String?, uri: Strin
     if (candidates.isEmpty()) return START_UNRESOLVED
     val handlers = candidates.map { it.first }.distinct()
     inUseCode(handlers, displayId) { linkInUseOnMain(handlers) }?.let { return it }
+    if (!handlers.all { moveExistingFromMain(displayId, it, myUser) }) return START_ERROR
     candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
     val options = launchOptions(displayId).toBundle()
     val ok = try {
@@ -303,6 +412,7 @@ internal fun ShellService.launchShare(displayId: Int, packageName: String, text:
     val candidates = activitiesFor(intent, ShareIntent.TYPE) ?: return START_ERROR
     if (candidates.isEmpty()) return START_UNRESOLVED
     inUseCode(listOf(packageName), displayId) { inUseOnMainScreen(packageName) }?.let { return it }
+    if (!moveExistingFromMain(displayId, packageName, myUser)) return START_ERROR
     candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
     val options = launchOptions(displayId).toBundle()
     val ok = try {
@@ -322,6 +432,7 @@ internal fun ShellService.launchShareFile(displayId: Int, packageName: String, u
     val candidates = activitiesFor(intent, mime) ?: return START_ERROR
     if (candidates.isEmpty()) return START_UNRESOLVED
     inUseCode(listOf(packageName), displayId) { inUseOnMainScreen(packageName) }?.let { return it }
+    if (!moveExistingFromMain(displayId, packageName, myUser)) return START_ERROR
     candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
     val options = launchOptions(displayId).toBundle()
     val ok = try {
@@ -344,6 +455,7 @@ internal fun ShellService.launchSystemAction(displayId: Int, intent: Intent, asM
     if (candidates.isEmpty()) return START_UNRESOLVED
     val handlers = candidates.map { it.first }.distinct()
     inUseCode(handlers, displayId) { linkInUseOnMain(handlers) }?.let { return it }
+    if (!handlers.all { moveExistingFromMain(displayId, it, myUser) }) return START_ERROR
     val options = launchOptions(displayId)
     val asShell = try {
         startAsShell(intent, intent.type, options.toBundle(), USER_CURRENT, "${intent.action}")
