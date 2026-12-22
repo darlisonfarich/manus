@@ -325,19 +325,10 @@ internal fun ShellService.keptOnMain(packageName: String, userId: Int): List<Any
     }
 }
 
-/** 把留在主屏后面的那个任务挪回 Mika 的屏;没有、或挪不了返回 false(调用方照常启动)。 */
-internal fun ShellService.resumeKept(displayId: Int, packageName: String, userId: Int): Boolean {
-    val row = runCatching { keptOnMain(packageName, userId).firstOrNull() }.getOrNull() ?: return false
-    val id = TASK_INFO.getField("taskId").getInt(row)
-    if (!moveRoot(id, displayId)) return false
-    // 收尾时没来得及取消隐藏的,挪回来补一次。
-    val token = runCatching { TASK_INFO.getField("token").get(row) }.getOrNull()
-    if (token != null && !transact { wct -> wctCall(wct, "setHidden", token, false) }) {
-        MikaLog.w(TAG, "task $id is still hidden after moving it back to display $displayId")
-    }
-    synchronized(kept) { kept.remove(id) }
-    return true
-}
+/** REMOVIDO (Sam v3): kept oculta na principal nunca e movida p/ virtual.
+ * Mover task da tela do dono = exposicao/TOCTOU; lancamento recusa fail-closed
+ * via preLaunchRefusal. Funcao mantida so como trava explicita sem efeito. */
+internal fun ShellService.resumeKept(displayId: Int, packageName: String, userId: Int): Boolean = false
 
 /** 冷启动前关掉上次任务留在主屏后面的那份(Mika 自己留下的,不是用户的状态)。 */
 internal fun ShellService.dropKept(packageName: String, userId: Int) {

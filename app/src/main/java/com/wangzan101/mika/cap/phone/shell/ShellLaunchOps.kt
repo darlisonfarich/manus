@@ -88,13 +88,12 @@ internal fun ShellService.start(displayId: Int, packageName: String, userId: Int
     if (!ownDisplay(displayId)) return START_ERROR
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
     inUseCode(listOf(packageName), displayId, userId) { inUseOnMainScreen(packageName, userId) }?.let { return it }
-    // 上次任务留下的那个任务还在主屏后面:整个挪回来,接着那一页做,不另开一个从头来
-    if (resumeKept(displayId, packageName, userId)) {
-        return verifyOnVirtual(displayId, packageName, userId, mainVisibleBefore)
-    }
+    // resumeKept REMOVIDO (Sam v3): kept oculta na principal NUNCA e movida;
+    // preLaunchRefusal abaixo recusa fail-closed (exposicao zero).
     // Guarda anti-vazamento (Dev99): task existente atrás na principal ressurge nela
     // ao lançar. Move pra virtual ANTES do intent e verifica; falhou = não lança.
     preLaunchRefusal(packageName, userId)?.let { return it }
+    val beforeRows = runCatching { targetRows(packageName, userId) }.getOrElse { return START_ERROR }
     val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
     intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     val options = launchOptions(displayId).toBundle()
@@ -113,8 +112,7 @@ internal fun ShellService.start(displayId: Int, packageName: String, userId: Int
         exec("am", "start", *user, "--display", "$displayId", "-n", flat) == 0
     }
     if (!ok) return START_ERROR
-    // Display final verificado antes de sucesso: vazou pra principal = resgata e erro.
-    verifyOnVirtual(displayId, packageName, userId, mainVisibleBefore)
+    verifyOnVirtual(displayId, packageName, userId, mainVisibleBefore, beforeRows)
 }
 
 /** Tasks da cópia-alvo ([packageName]+[userId]) em todos os displays, p/ [VirtualLaunchGuard]. */
@@ -124,6 +122,7 @@ internal fun ShellService.targetRows(packageName: String, userId: Int): List<Vir
     // Inspecao cega = recusar: sem userId legivel nao da pra separar clone 999
     // nem provar ausencia na principal. Lanca; chamador fail-closed.
     val userField = TASK_INFO.getField("userId")
+    val idField = TASK_INFO.getField("taskId")
     val rows = allTasks().filter {
         packageName in packagesOf(it) && userField.getInt(it) == userId
     }
@@ -133,7 +132,7 @@ internal fun ShellService.targetRows(packageName: String, userId: Int): List<Vir
     return rows.map {
         val display = displayField.getInt(it)
         val firstOnDisplay = seenDisplays.add(display)
-        VirtualLaunchGuard.Row(display, visibleField?.getBoolean(it) ?: firstOnDisplay)
+        VirtualLaunchGuard.Row(display, visibleField?.getBoolean(it) ?: firstOnDisplay, idField.getInt(it), userField.getInt(it))
     }
 }
 
@@ -159,8 +158,25 @@ internal fun ShellService.preLaunchRefusal(packageName: String, userId: Int): In
 
 /** Idem p/ handlers de link/share/system: qualquer um na principal recusa tudo. */
 internal fun ShellService.handlersRefusal(handlers: Collection<String>): Int? {
-    for (h in handlers) preLaunchRefusal(h, myUser)?.let { return it }
+    // Clone/link/share (Sam v3): handler em QUALQUER usuario (incl. clone 999)
+    // na principal recusa; lancar como myUser nao prova que clone nao ressurge.
+    for (h in handlers) {
+        val rows = try { targetRowsAnyUser(h) } catch (t: Throwable) {
+            MikaLog.e(TAG, "virtual launch: cannot inspect handler $h (any user); refusing", t); return START_ERROR }
+        if (rows.any { it.displayId == Display.DEFAULT_DISPLAY }) return START_TARGET_ON_MAIN
+    }
     return null
+}
+
+/** Tasks do pacote em qualquer usuario, com identidade (taskId+userId). */
+internal fun ShellService.targetRowsAnyUser(packageName: String): List<VirtualLaunchGuard.Row> {
+    val displayField = TASK_INFO.getField("displayId"); val idField = TASK_INFO.getField("taskId")
+    val userField = TASK_INFO.getField("userId")
+    val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
+    val rows = allTasks().filter { packageName in packagesOf(it) }
+    val seen = HashSet<Int>()
+    return rows.map { val d = displayField.getInt(it)
+        VirtualLaunchGuard.Row(d, visibleField?.getBoolean(it) ?: seen.add(d), idField.getInt(it), userField.getInt(it)) }
 }
 
 /**
@@ -173,7 +189,10 @@ internal fun ShellService.handlersRefusal(handlers: Collection<String>): Int? {
 internal fun ShellService.verifyOnVirtual(
     displayId: Int, packageName: String, userId: Int,
     mainVisibleBefore: Set<Int> = mainVisibleTaskIds(),
+    beforeRows: List<VirtualLaunchGuard.Row> = emptyList(),
 ): Int {
+    val beforeIds = beforeRows.map { it.taskId }.toSet()
+    val beforeVisibleVirtual = beforeRows.filter { it.displayId == displayId && it.visible }.map { it.taskId }.toSet()
     var stableOk = 0
     val deadline = System.currentTimeMillis() + 10_000
     while (System.currentTimeMillis() < deadline) {
@@ -183,7 +202,7 @@ internal fun ShellService.verifyOnVirtual(
             MikaLog.e(TAG, "virtual launch LEAK: $packageName targetOnMain=${rows.any { it.displayId == Display.DEFAULT_DISPLAY }} newVisibleOnMain=$newOnMain; not touching owner screen, do-not-retry")
             return START_LEAKED_TO_MAIN
         }
-        when (VirtualLaunchGuard.postLaunch(rows, Display.DEFAULT_DISPLAY, displayId)) {
+        when (VirtualLaunchGuard.postLaunch(rows, Display.DEFAULT_DISPLAY, displayId, beforeIds, beforeVisibleVirtual)) {
             VirtualLaunchGuard.PostLaunch.OK -> if (++stableOk >= 80) return START_OK else Thread.sleep(25)
             VirtualLaunchGuard.PostLaunch.NO_TASK_YET -> { stableOk = 0; Thread.sleep(25) }
             VirtualLaunchGuard.PostLaunch.LEAKED_TO_MAIN -> return START_LEAKED_TO_MAIN
@@ -203,7 +222,7 @@ internal fun ShellService.verifyHandlersOnVirtual(
         val newOnMain = runCatching { mainVisibleTaskIds() - mainVisibleBefore }.getOrElse { return START_LAUNCH_UNKNOWN }
         var anyMain = false; var anyVirtualVisible = false
         for (h in handlers) {
-            val rows = runCatching { targetRows(h, myUser) }.getOrElse { return START_LAUNCH_UNKNOWN }
+            val rows = runCatching { targetRowsAnyUser(h) }.getOrElse { return START_LAUNCH_UNKNOWN }
             if (rows.any { it.displayId == Display.DEFAULT_DISPLAY }) anyMain = true
             if (rows.any { it.displayId == displayId && it.visible }) anyVirtualVisible = true
         }
@@ -429,10 +448,11 @@ internal fun ShellService.launchShare(displayId: Int, packageName: String, text:
     val candidates = activitiesFor(intent, ShareIntent.TYPE) ?: return START_ERROR
     if (candidates.isEmpty()) return START_UNRESOLVED
     inUseCode(listOf(packageName), displayId) { inUseOnMainScreen(packageName) }?.let { return it }
-    preLaunchRefusal(packageName, myUser)?.let { return it }
+    handlersRefusal(listOf(packageName))?.let { return it }
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
+    val beforeRows = runCatching { targetRows(packageName, myUser) }.getOrElse { return START_ERROR }
     candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
-    preLaunchRefusal(packageName, myUser)?.let { return it }
+    handlersRefusal(listOf(packageName))?.let { return it }
     val options = launchOptions(displayId).toBundle()
     val ok = try {
         startAsShell(intent, ShareIntent.TYPE, options, USER_CURRENT, "share")
@@ -441,7 +461,7 @@ internal fun ShellService.launchShare(displayId: Int, packageName: String, text:
         exec(*ShareIntent.amArgs(displayId, packageName, text, intent.component?.flattenToShortString()).toTypedArray()) == 0
     }
     if (!ok) return START_ERROR
-    verifyOnVirtual(displayId, packageName, myUser, mainVisibleBefore)
+    verifyOnVirtual(displayId, packageName, myUser, mainVisibleBefore, beforeRows)
 }
 
 /** [ShellService.startShareFile] 的实现。 */
@@ -452,10 +472,11 @@ internal fun ShellService.launchShareFile(displayId: Int, packageName: String, u
     val candidates = activitiesFor(intent, mime) ?: return START_ERROR
     if (candidates.isEmpty()) return START_UNRESOLVED
     inUseCode(listOf(packageName), displayId) { inUseOnMainScreen(packageName) }?.let { return it }
-    preLaunchRefusal(packageName, myUser)?.let { return it }
+    handlersRefusal(listOf(packageName))?.let { return it }
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
+    val beforeRows = runCatching { targetRows(packageName, myUser) }.getOrElse { return START_ERROR }
     candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
-    preLaunchRefusal(packageName, myUser)?.let { return it }
+    handlersRefusal(listOf(packageName))?.let { return it }
     val options = launchOptions(displayId).toBundle()
     val ok = try {
         startAsShell(intent, mime, options, USER_CURRENT, "share file")
@@ -464,7 +485,7 @@ internal fun ShellService.launchShareFile(displayId: Int, packageName: String, u
         exec(*ShareIntent.amArgsFile(displayId, packageName, target, mime, text, intent.component?.flattenToShortString()).toTypedArray()) == 0
     }
     if (!ok) return START_ERROR
-    verifyOnVirtual(displayId, packageName, myUser, mainVisibleBefore)
+    verifyOnVirtual(displayId, packageName, myUser, mainVisibleBefore, beforeRows)
 }
 
 /** [ShellService.startSystemAction] 的实现。 */

@@ -15,7 +15,7 @@ package com.wangzan101.mika.cap.phone.shell
 object VirtualLaunchGuard {
 
     /** Uma task do pacote-alvo (mesma cópia/usuário) num display. */
-    data class Row(val displayId: Int, val visible: Boolean)
+    data class Row(val displayId: Int, val visible: Boolean, val taskId: Int = -1, val userId: Int = -1)
 
     enum class PreLaunch { PROCEED, MOVE_FROM_MAIN, IN_USE_ON_MAIN }
 
@@ -29,11 +29,17 @@ object VirtualLaunchGuard {
         else -> PreLaunch.PROCEED
     }
 
-    fun postLaunch(rows: List<Row>, mainDisplay: Int, virtualDisplay: Int): PostLaunch = when {
-        // Qualquer task-alvo restando na principal (visível ou atrás) é vazamento/
-        // risco de ressurgir nela: resgata. Sucesso exige visível NA virtual.
+    // Identidade: sucesso exige task visivel na virtual cuja identidade foi
+    // lancada agora (id fora de beforeTaskIds) ou ja era a visivel da virtual
+    // antes (reuso declarado em beforeVisibleVirtualIds). Presenca de task
+    // velha atras/outra nao aprova. Sem snapshot (sets vazios) = comportamento
+    // antigo, chamadores novos sempre passam snapshot.
+    fun postLaunch(rows: List<Row>, mainDisplay: Int, virtualDisplay: Int,
+                   beforeTaskIds: Set<Int> = emptySet(),
+                   beforeVisibleVirtualIds: Set<Int> = emptySet()): PostLaunch = when {
         rows.any { it.displayId == mainDisplay } -> PostLaunch.LEAKED_TO_MAIN
-        rows.any { it.displayId == virtualDisplay && it.visible } -> PostLaunch.OK
+        rows.any { it.displayId == virtualDisplay && it.visible &&
+            (beforeTaskIds.isEmpty() || it.taskId !in beforeTaskIds || it.taskId in beforeVisibleVirtualIds) } -> PostLaunch.OK
         rows.isEmpty() -> PostLaunch.NO_TASK_YET
         // Task na virtual ainda não visível (subindo) ou noutro display: espera.
         else -> PostLaunch.NO_TASK_YET

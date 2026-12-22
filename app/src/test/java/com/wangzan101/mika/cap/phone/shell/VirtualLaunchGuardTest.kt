@@ -6,7 +6,7 @@ import org.junit.Test
 class VirtualLaunchGuardTest {
     private val main = 0
     private val virtual = 59
-    private fun row(display: Int, visible: Boolean = false) = VirtualLaunchGuard.Row(display, visible)
+    private fun row(display: Int, visible: Boolean = false, id: Int = -1, user: Int = 0) = VirtualLaunchGuard.Row(display, visible, id, user)
 
     @Test fun noExistingTaskProceeds() {
         assertEquals(VirtualLaunchGuard.PreLaunch.PROCEED, VirtualLaunchGuard.preLaunch(emptyList(), main))
@@ -52,5 +52,19 @@ class VirtualLaunchGuardTest {
             VirtualLaunchGuard.PostLaunch.LEAKED_TO_MAIN,
             VirtualLaunchGuard.postLaunch(listOf(row(main)), main, virtual),
         )
+    }
+
+    @Test fun postLaunchIdentityOldTaskDoesNotApprove() {
+        // Task velha (id 7, ja existia atras) visivel na virtual nao prova lancamento.
+        assertEquals(VirtualLaunchGuard.PostLaunch.NO_TASK_YET,
+            VirtualLaunchGuard.postLaunch(listOf(row(virtual, true, 7)), main, virtual, setOf(7), emptySet()))
+        // Task nova (id 8) aprova; reuso da ja visivel na virtual aprova declarado.
+        assertEquals(VirtualLaunchGuard.PostLaunch.OK,
+            VirtualLaunchGuard.postLaunch(listOf(row(virtual, true, 8)), main, virtual, setOf(7), emptySet()))
+        assertEquals(VirtualLaunchGuard.PostLaunch.OK,
+            VirtualLaunchGuard.postLaunch(listOf(row(virtual, true, 7)), main, virtual, setOf(7), setOf(7)))
+        // Clone 999 na principal = vazamento/recusa igual.
+        assertEquals(VirtualLaunchGuard.PreLaunch.IN_USE_ON_MAIN,
+            VirtualLaunchGuard.preLaunch(listOf(row(main, false, 9, 999)), main))
     }
 }
