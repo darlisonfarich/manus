@@ -4,7 +4,7 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: [main, feat/migracao-upstream]
   workflow_dispatch:
 
 permissions:
@@ -81,7 +81,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
-      MUSE_MANUS_SIGNING_CONFIGURED: ${{ github.event_name != 'pull_request' && secrets.MUSE_MANUS_KEYSTORE_B64 != '' && secrets.MUSE_MANUS_KEYSTORE_PASSWORD != '' && secrets.MUSE_MANUS_KEY_ALIAS != '' && secrets.MUSE_MANUS_KEY_PASSWORD != '' }}
+      MUSE_MANUS_SIGNING_CONFIGURED: ${{ github.event_name != 'pull_request' && github.repository == 'darlisonfarich/manus' && secrets.MUSE_MANUS_KEYSTORE_B64 != '' && secrets.MUSE_MANUS_KEYSTORE_PASSWORD != '' && secrets.MUSE_MANUS_KEY_ALIAS != '' && secrets.MUSE_MANUS_KEY_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-java@v6
@@ -137,7 +137,7 @@ jobs:
           retention-days: 7
       # The project key is optional so fork PRs and repositories without secrets retain the debug flow.
       # Signing env vars are read by the fork signingConfig in app/build.gradle.kts; upstream
-      # signReleaseApks stays inert here (its mikaRelease* properties are never set in this CI).
+      # upstream signReleaseApks/mikaRelease* is disabled in the fork and fails the build if present.
       - name: Build and check project-signed update APKs
         if: ${{ env.MUSE_MANUS_SIGNING_CONFIGURED == 'true' }}
         env:
@@ -153,15 +153,24 @@ jobs:
           printf '%s' "$MUSE_MANUS_KEYSTORE_B64" | base64 --decode > "$keystore"
           chmod 600 "$keystore"
           export MUSE_MANUS_KEYSTORE_FILE="$keystore"
-          ./gradlew :app:assembleRelease -PmuseManusVersionCode=96 --stacktrace
+          ./gradlew :app:assembleRelease -PmuseManusVersionCode=96 -PmuseManusUpdateCheckOlder=true --stacktrace
           mkdir -p "$RUNNER_TEMP/apk-update-check"
           cp app/build/outputs/apk/release/*-universal-release.apk "$RUNNER_TEMP/apk-update-check/older.apk"
           ./gradlew :app:assembleRelease -PmuseManusVersionCode=97 --stacktrace
           cp app/build/outputs/apk/release/*-universal-release.apk "$RUNNER_TEMP/apk-update-check/newer.apk"
+          # ABI splits only turn on for perf/release tasks, so the debug build is
+          # app-debug.apk (no "universal" in the name). Resolve exactly one file.
+          debug_apk=app/build/outputs/apk/debug/app-debug.apk
+          if [[ ! -f "$debug_apk" ]]; then
+            mapfile -t debug_candidates < <(find app/build/outputs/apk/debug -maxdepth 1 -name '*debug*.apk' | sort)
+            [[ ${#debug_candidates[@]} -eq 1 ]] || { echo "Expected exactly one debug APK, found: ${debug_candidates[*]:-none}" >&2; exit 1; }
+            debug_apk=${debug_candidates[0]}
+          fi
+          test -f "$debug_apk"
           bash tools/ci/check-apk-update-compatibility.sh \
             "$RUNNER_TEMP/apk-update-check/older.apk" \
             "$RUNNER_TEMP/apk-update-check/newer.apk" \
-            app/build/outputs/apk/debug/*universal*debug*.apk
+            "$debug_apk"
           rm -f "$RUNNER_TEMP/apk-update-check/older.apk" "$RUNNER_TEMP/apk-update-check/newer.apk"
       - name: Upload project-signed release APK
         if: ${{ env.MUSE_MANUS_SIGNING_CONFIGURED == 'true' }}

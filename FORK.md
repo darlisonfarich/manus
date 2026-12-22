@@ -25,9 +25,31 @@ Mudar qualquer um quebra atualização por cima, pareamento ou dados salvos:
 - **Assinatura:** release só é assinado com a chave do projeto quando os secrets
   `MUSE_MANUS_*` estão presentes (CI fora de PR). Sem secrets, o release sai
   `*-unsigned.apk` e o fluxo debug continua — PR de fork nunca recebe a chave.
-- **versionCode:** padrão no `app/build.gradle.kts`, sobrescrevível com
-  `-PmuseManusVersionCode=<n>` (o CI usa isso no check de compatibilidade de update).
-  Nunca publicar versionCode menor ou igual ao já instalado.
+- **versionCode:** padrão 97 no `app/build.gradle.kts`, sobrescrevível com
+  `-PmuseManusVersionCode=<n>` apenas para `>= 97` (build recusa menor; a única
+  exceção é o 96 sintético do check de update do CI, com
+  `-PmuseManusUpdateCheckOlder=true`). `versionName` deriva do código (`0.1.<n>`).
+  Quem publica incrementa o código a cada release; nunca reusar código já instalado.
+- **Certificado pinado:** o check de compatibilidade de update exige o SHA-256
+  `2606cffcbb001a8d63b0f64eaad713cc4f537ec6389de8cdd0a921838822f855` e
+  `applicationId com.darlisonfarich.musemanus` nos dois APKs — chave errada nos
+  secrets reprova no CI, não na instalação.
+- **Backup:** `allowBackup=false` (como o fork era; decisão de privacidade do dono).
+  Conversa/memória/pareamento não vão para backup/migração em claro.
+- **Assinatura upstream desativada:** `signReleaseApks`/`mikaRelease*` removidos;
+  se as propriedades aparecerem, o build falha alto. Só assina a chave do projeto
+  (`MUSE_MANUS_*`, CI fora de PR e só no repo do fork).
+- **AIDL do helper — faixa reservada 71–88:** as transações próprias do fork
+  (renumeradas das antigas 51–68, que colidem com o upstream) vivem em **71–88**,
+  faixa reservada do fork: merge com upstream nunca pode reusar/renumerar esses
+  números nem ressuscitar número aposentado. **Handshake obrigatório antes do
+  host:** antes de qualquer chamada ao helper residente, o app novo tem que provar
+  o dialeto/protocolo do helper usando só transações idênticas nos dois dialetos;
+  helper incompatível (velho sobrevivendo ao update por cima, ou novo num rollback)
+  é recusado e substituído — nunca "falar mesmo assim" chamando 51–70, e se a
+  troca falhar o comportamento é fail-closed (recusar o que depende do helper),
+  nunca degradar chamando transação ambígua. Nenhum host/stream entra antes desse
+  handshake provado nos dois sentidos (app novo × helper velho e o inverso).
 - **Upstream primeiro:** correções genéricas vão para o upstream quando possível;
   aqui só fica o que é identidade Manus ou funcionalidade do fork (Gadget Link etc.).
 - **Não renomear** pacotes, classes ou arquivos do upstream só por branding —

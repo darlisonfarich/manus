@@ -10,6 +10,16 @@ older_apk=$1
 newer_apk=$2
 debug_apk=$3
 
+# Pinned identity of the Manus already installed on the owner's device (FORK.md).
+# Comparing the two CI-built APKs only with each other is tautological: a wrong
+# key in the MUSE_MANUS_* secrets would pass and still not update in place.
+EXPECTED_CERT_SHA256="2606cffcbb001a8d63b0f64eaad713cc4f537ec6389de8cdd0a921838822f855"
+EXPECTED_APPLICATION_ID="com.darlisonfarich.musemanus"
+
+for apk in "$older_apk" "$newer_apk" "$debug_apk"; do
+  [[ -f "$apk" ]] || { echo "APK not found: $apk" >&2; exit 1; }
+done
+
 cert_digest() {
   apksigner verify --print-certs "$1" \
     | sed -n 's/^Signer #1 certificate SHA-256 digest: //p' \
@@ -20,11 +30,27 @@ version_code() {
   apkanalyzer manifest version-code "$1"
 }
 
+application_id() {
+  apkanalyzer manifest application-id "$1"
+}
+
+for apk in "$older_apk" "$newer_apk"; do
+  actual_id=$(application_id "$apk")
+  [[ "$actual_id" == "$EXPECTED_APPLICATION_ID" ]] || {
+    echo "applicationId mismatch in $apk: '$actual_id' != '$EXPECTED_APPLICATION_ID'" >&2
+    exit 1
+  }
+done
+
 older_cert=$(cert_digest "$older_apk")
 newer_cert=$(cert_digest "$newer_apk")
 debug_cert=$(cert_digest "$debug_apk")
 [[ -n "$older_cert" && "$older_cert" == "$newer_cert" ]] || {
   echo "Project-signed APK certificates do not match" >&2
+  exit 1
+}
+[[ "$newer_cert" == "$EXPECTED_CERT_SHA256" ]] || {
+  echo "Signer certificate is not the pinned Manus certificate: $newer_cert != $EXPECTED_CERT_SHA256" >&2
   exit 1
 }
 [[ -n "$debug_cert" && "$debug_cert" != "$newer_cert" ]] || {
