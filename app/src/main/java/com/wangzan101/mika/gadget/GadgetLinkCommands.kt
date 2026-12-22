@@ -12,6 +12,10 @@ import com.darlisonfarich.gadgetlink.commands.NowPlaying
 import com.darlisonfarich.gadgetlink.commands.ParamSpec
 import com.darlisonfarich.gadgetlink.commands.ParamType
 import com.darlisonfarich.gadgetlink.commands.PhoneMacro
+import com.darlisonfarich.gadgetlink.commands.PhoneUnlockCommands
+import com.darlisonfarich.gadgetlink.commands.UnlockEngine
+import com.darlisonfarich.gadgetlink.commands.UnlockOutcome
+import com.wangzan101.mika.MikaApp
 import com.darlisonfarich.gadgetlink.commands.PhoneTaskCommands
 import com.darlisonfarich.gadgetlink.commands.Reconcile
 import com.darlisonfarich.gadgetlink.commands.RunBatch
@@ -180,13 +184,6 @@ object GadgetLinkCommands {
             GadgetPhoneReadCommands.specFromStub("phone.media", immediate = true) { params ->
                 CommandResult.Ok(host.media(GadgetPhoneReadCommands.str(params, "action").orEmpty()))
             },
-            GadgetPhoneReadCommands.specFromStub("phone.wake") {
-                CommandResult.Ok(runBlocking { host.wake() })
-            },
-            // Sem parâmetros: unlock só pela credencial local configurada (DeviceAccess).
-            GadgetPhoneReadCommands.specFromStub("phone.unlock") {
-                CommandResult.Ok(runBlocking { host.unlock() })
-            },
             GadgetPhoneReadCommands.specFromStub("phone.touch_overlays", immediate = true) { params ->
                 CommandResult.Ok(host.touchOverlays(
                     GadgetPhoneReadCommands.bool(params, "show_touches"),
@@ -206,8 +203,27 @@ object GadgetLinkCommands {
             },
             StreamControl.startSpec(start = { args -> GadgetStream.start(host, args) }, note = note),
             StreamControl.stopSpec(stop = { GadgetStream.stop() }, note = note),
-        ) + PhoneTaskCommands.specs(GadgetTaskEngine(context))
+        ) + PhoneTaskCommands.specs(GadgetTaskEngine(context)) + PhoneUnlockCommands.specs(unlockEngine(context), note)
         return CommandCatalog(LinkTestCommands.all() + phone)
+    }
+
+    /** Adaptador unlock/wake estrito (zero param, recusa param, trava do motor local). */
+    private fun unlockEngine(context: Context): UnlockEngine {
+        val app = context.applicationContext
+        check(app is MikaApp) { "phone.unlock requires MikaApp" }
+        val access = app.deviceAccess.access
+        fun allowed() = !GadgetPhoneAccess.quitRequested(app) && GadgetLink.linkEnabled(app) &&
+            GadgetPhoneAccess.controlEnabled(app) && GadgetPhoneAccess.writesEnabled(app)
+        fun outcome(r: com.wangzan101.mika.core.device.DeviceAccessResult) = UnlockOutcome(
+            status = r.status, awake = r.state?.interactive,
+            locked = r.state?.let { it.keyguardShowing || it.deviceLocked },
+            credentialConfigured = r.credentialConfigured, attemptBlocked = r.attemptBlocked)
+        return object : UnlockEngine {
+            override fun wake(): UnlockOutcome =
+                if (!allowed()) UnlockOutcome("disabled") else outcome(runBlocking { access.wake() })
+            override fun unlock(): UnlockOutcome =
+                outcome(runBlocking { access.unlock { allowed() } })
+        }
     }
 
     /** Portão local explícito, fail-closed. Motivo curto vai no detail do local_gate_denied. */

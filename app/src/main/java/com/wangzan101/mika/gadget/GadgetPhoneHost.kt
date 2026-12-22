@@ -458,40 +458,6 @@ class GadgetPhoneHost private constructor(private val app: Context) {
 
     // ------------------------------------------------- grupo B: sistema/mídia
 
-    /** phone.wake: só acorda a tela principal pelo motor DeviceAccess; não desbloqueia. */
-    suspend fun wake(): JsonObject {
-        checkAccess(writes = true)
-        val r = (app as MikaApp).deviceAccess.access.wake()
-        return deviceResult(r)
-    }
-
-    /**
-     * phone.unlock: SOMENTE credencial configurada localmente no aparelho (DeviceAccess:
-     * interruptor remoto local + credencial do cofre local + trava de tentativa). Nenhum
-     * parâmetro é aceito — senha digitada/remota não existe nesta rota. [authorized]
-     * reconfere o portão do link durante todo o fluxo (fail-closed).
-     */
-    suspend fun unlock(): JsonObject {
-        checkAccess(writes = true)
-        val r = (app as MikaApp).deviceAccess.access.unlock(authorized = {
-            runCatching { checkAccess(writes = true) }.isSuccess
-        })
-        return deviceResult(r)
-    }
-
-    private fun deviceResult(r: com.wangzan101.mika.core.device.DeviceAccessResult): JsonObject = buildJsonObject {
-        put("ok", r.status in setOf("awake", "unlocked", "state"))
-        put("status", r.status)
-        put("enabled", r.enabled)
-        put("credentialConfigured", r.credentialConfigured)
-        put("attemptBlocked", r.attemptBlocked)
-        put("performedUnlock", r.performedUnlock)
-        r.state?.let { st ->
-            put("screenOn", st.interactive); put("locked", st.keyguardShowing || st.deviceLocked)
-            put("secure", st.secure); put("helper", st.helperAvailable)
-        }
-    }
-
     /**
      * Print de um app: com package, abre na virtual (user=999 = clone declarado, via
      * openAppCopy) e fotografa; sem package, fotografa a virtual atual. target=main
