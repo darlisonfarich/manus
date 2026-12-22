@@ -64,7 +64,7 @@ class PhoneGroupATest {
             """{"paths":[[[1,2],["3",4]]]}""",
             """{"paths":[[[1,2],[3,4]],[[1,2],[3,4]],[[1,2],[3,4]]]}""",
             """{"paths":[[[1,2,3],[3,4]]]}""",
-        )) assertNull(PhoneGroupA.gesturePaths(params(bad)), bad)
+        )) assertNull(bad, PhoneGroupA.gesturePaths(params(bad)))
     }
 
     @Test fun `duracao faixa fechada`() {
