@@ -80,12 +80,12 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REPOSITORY" != "darlisonfarich/manus" ]]; then
-            echo "Refusing to build a signed Dev release outside darlisonfarich/manus." >&2
+            echo "::error::wrong repository $GITHUB_REPOSITORY"
             exit 1
           fi
           for name in MUSE_MANUS_KEYSTORE_B64 MUSE_MANUS_KEYSTORE_PASSWORD MUSE_MANUS_KEY_ALIAS MUSE_MANUS_KEY_PASSWORD; do
             if [[ -z "${!name:-}" ]]; then
-              echo "Required signing secret $name is missing or empty; refusing to build unsigned/debug-signed." >&2
+              echo "::error::signing secret missing: $name"
               exit 1
             fi
           done
