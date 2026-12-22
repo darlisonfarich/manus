@@ -30,6 +30,8 @@ class DownloadUrlsTest {
             "http://github.com/darlisonfarich/manus/releases/download/build-97-abc1234/muse-manus-97-abc1234.apk",
             "https://github.com.evil.test/darlisonfarich/manus/releases/download/build-97-abc1234/muse-manus-97-abc1234.apk",
             "https://github.com/other/Mika/releases/download/v0.2.0/Mika.apk",
+            "https://github.com/wangzan101/Mika/releases/download/v0.2.0/Mika.apk",
+            "https://github.com/wangzan101/Mika/releases/download/voice-models-v1/evil.apk",
             "https://github.com/darlisonfarich/manus/releases/download/%2e%2e/%2E%2e/%2e%2e/%2e%2e/other/x.apk",
             "https://github.com/darlisonfarich/manus/releases/download/build-97-abc1234/muse-manus-97-abc1234.zip",
             "https://user:pass@github.com/darlisonfarich/manus/releases/download/build-97-abc1234/muse-manus-97-abc1234.apk",
@@ -68,6 +70,11 @@ class DownloadUrlsTest {
             // 上游只认固定提交,不认会变的分支。
             "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/main/base-tokens.txt",
             "https://github.com/other/Mika/releases/download/voice-models-v1/x",
+            "https://github.com/wangzan101/Mika/releases/download/voice-models-v2/x",
+            "https://github.com/wangzan101/Mika/releases/download/voice-models-v1/x?y=1",
+            "https://github.com/wangzan101/Mika/releases/download/voice-models-v1/x#frag",
+            "https://github.com:8443/wangzan101/Mika/releases/download/voice-models-v1/x",
+            "https://github.com/wangzan101/Mika/releases/download/voice-models-v1/%2e%2e/%2e%2e/other/x",
             "https://raw.githubusercontent.com/openai/whisper/main/LICENSE",
         )) rejects { DownloadUrls.requireTrusted(url, url, mirrors, null) }
         for ((url, official, allowed) in listOf(
