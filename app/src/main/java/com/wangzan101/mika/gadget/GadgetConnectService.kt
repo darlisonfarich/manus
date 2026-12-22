@@ -461,7 +461,6 @@ class GadgetConnectService : Service() {
             stopSelf()
             return false
         }
-        }
         val gen = linkGate.next() // esta geração é a atual; anteriores ignoradas
         val state = GadgetLink.state(this)
         val identity = try {

@@ -53,7 +53,7 @@ object GadgetBackgroundState {
  * do antigo, sem a parte de background-launch (sem uso nestes arquivos). Fica no pacote gadget até o core
  * ganhar o objeto de verdade; quem chama não muda.
  */
-internal object BackgroundSurvival {
+object BackgroundSurvival {
     enum class StartDecision { Run, Stop }
 
     /** stop explícito sempre para; start explícito roda; restart do sistema só com link ligado + pareamento. */
