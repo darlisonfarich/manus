@@ -41,6 +41,8 @@ jobs:
           path: |
             core/build/test-results/test
             core/build/reports/tests/test
+            gadgetlink/build/test-results/test
+            gadgetlink/build/reports/tests/test
           retention-days: 7
           if-no-files-found: ignore
 

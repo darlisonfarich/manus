@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 PY="${PYTHON:-python3}"
 
 core() {
-  ./gradlew :core:test --stacktrace
+  ./gradlew :core:test :gadgetlink:test --stacktrace
 }
 
 cli() {
