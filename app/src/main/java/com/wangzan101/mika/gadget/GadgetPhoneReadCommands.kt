@@ -62,6 +62,7 @@ internal object GadgetPhoneReadCommands {
         required: Map<String, ParamSpec>? = null,
         optional: Map<String, ParamSpec>? = null,
         immediate: Boolean = false,
+        writes: Boolean? = null,
         handler: (JsonObject) -> CommandResult,
     ): CommandSpec {
         val stub = PhoneCatalog.stubs().firstOrNull { it.name == name }
@@ -73,7 +74,7 @@ internal object GadgetPhoneReadCommands {
             // approval_token é do gate antigo (não existe no candidato): fora do contrato.
             optional = (optional ?: stub.optional).filterKeys { it != "approval_token" },
             timeoutMs = stub.timeoutMs,
-            writes = stub.writes,
+            writes = writes ?: stub.writes,
             implemented = true,
             immediate = immediate,
             handler = handler,
@@ -103,4 +104,18 @@ internal object GadgetPhoneReadCommands {
     fun bool(params: JsonObject, key: String): Boolean? =
         (params[key] as? JsonPrimitive)?.takeIf { !it.isString }
             ?.let { runCatching { it.content.toBooleanStrict() }.getOrNull() }
+
+    /** Spec manual p/ comando sem stub no PhoneCatalog (close_app/print_app do grupo A). */
+    fun specManual(
+        name: String,
+        description: String,
+        required: Map<String, ParamSpec> = emptyMap(),
+        optional: Map<String, ParamSpec> = emptyMap(),
+        timeoutMs: Long = 30_000L,
+        writes: Boolean = true,
+        handler: (JsonObject) -> CommandResult,
+    ): CommandSpec = CommandSpec(
+        name = name, description = description, required = required, optional = optional,
+        timeoutMs = timeoutMs, writes = writes, implemented = true, handler = handler,
+    )
 }

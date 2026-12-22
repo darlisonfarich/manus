@@ -23,7 +23,13 @@ import kotlinx.coroutines.runBlocking
  *  - linktest.* (ping/echo_verify/response_size_probe, sem efeito no aparelho);
  *  - phone.status, phone.get_tree, phone.get_screenshot (virtual/main);
  *  - phone.open_app (virtual/main), phone.tap, phone.volume (nível com read-back);
- *  - phone.now_playing e phone.macro (motor do módulo gadgetlink sobre o host fino).
+ *  - grupo A: phone.cancel, phone.close_app, phone.list_apps, phone.press_back,
+ *    phone.press_key, phone.print_app, phone.type_text, phone.scroll, phone.swipe,
+ *    phone.gesture (virtual padrão; main só explícito; user=999 = clone declarado);
+ *  - phone.now_playing e phone.macro (motor do módulo gadgetlink sobre o host fino);
+ *  - Grupo C: phone.run_task/list_tasks/task_status/wait_task/steer_task/answer_task/
+ *    cancel_task sobre o motor Mika (RemoteTaskService, escopo gadgetlink; sem modelo
+ *    = model_not_configured; pagamento/confirmação nunca aprovados pelo link).
  * Nada de SMS, contatos, saúde ou chamadas: não há spec, não há handler, não há rota.
  * As specs phone.* reusam os metadados do PhoneCatalog (ver GadgetPhoneReadCommands).
  *
@@ -86,6 +92,82 @@ object GadgetLinkCommands {
                     GadgetPhoneReadCommands.str(params, "direction"),
                 ))
             },
+            // Grupo A — sessão/apps. Handler único: host.act reconfere o gate a cada chamada.
+            GadgetPhoneReadCommands.specFromStub("phone.cancel", writes = false) { params ->
+                CommandResult.Ok(runBlocking { host.act("phone.cancel", params) })
+            },
+            GadgetPhoneReadCommands.specManual(
+                "phone.close_app",
+                "Close one app for real via the helper (force-stop by default; force_stop=false uses am kill). user=999 closes the clone copy; omit user for the main copy. The link session and other apps stay.",
+                required = mapOf(
+                    "package" to ParamSpec(ParamType.STRING, "Exact Android application package name"),
+                    "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for this action. Never reuse for a different operation. [max 64 chars]"),
+                ),
+                optional = mapOf(
+                    "user" to ParamSpec(ParamType.INTEGER, "Android user id of the copy to close (999 = clone); omit for the main copy"),
+                    "force_stop" to ParamSpec(ParamType.BOOLEAN, "true (default) force-stops; false only kills background processes"),
+                ),
+            ) { params -> CommandResult.Ok(runBlocking { host.act("phone.close_app", params) }) },
+            GadgetPhoneReadCommands.specFromStub(
+                "phone.list_apps",
+                optional = mapOf(
+                    "query" to ParamSpec(ParamType.STRING, "Filter by package or label substring (case-insensitive)"),
+                    "limit" to ParamSpec(ParamType.INTEGER, "Max apps returned [1-1000], default 500"),
+                ),
+            ) { params -> CommandResult.Ok(runBlocking { host.act("phone.list_apps", params) }) },
+            GadgetPhoneReadCommands.specFromStub(
+                "phone.press_back",
+                optional = mapOf("target" to GadgetPhoneReadCommands.screenParam),
+            ) { params -> CommandResult.Ok(runBlocking { host.act("phone.press_back", params) }) },
+            GadgetPhoneReadCommands.specFromStub(
+                "phone.press_key",
+                optional = mapOf("target" to GadgetPhoneReadCommands.screenParam),
+            ) { params -> CommandResult.Ok(runBlocking { host.act("phone.press_key", params) }) },
+            GadgetPhoneReadCommands.specManual(
+                "phone.print_app",
+                "Screenshot of an app: with package, opens it in the virtual display first (user=999 opens the clone copy) and returns a JPEG; without package, screenshots the current virtual screen. target=main only when explicit.",
+                optional = mapOf(
+                    "package" to ParamSpec(ParamType.STRING, "Exact Android application package name to open before the screenshot"),
+                    "user" to ParamSpec(ParamType.INTEGER, "Android user id of the copy to open (999 = clone, virtual only); omit for the main copy"),
+                    "cold" to ParamSpec(ParamType.BOOLEAN, "Restart the app first (default false)"),
+                    "target" to GadgetPhoneReadCommands.screenParam,
+                    "request_id" to ParamSpec(ParamType.STRING, "Unique UUID idempotency key for this action. Never reuse for a different operation. [max 64 chars]"),
+                ),
+            ) { params -> CommandResult.Ok(runBlocking { host.act("phone.print_app", params) }) },
+            GadgetPhoneReadCommands.specFromStub("phone.type_text") { params ->
+                CommandResult.Ok(runBlocking { host.act("phone.type_text", params) })
+            },
+            GadgetPhoneReadCommands.specFromStub(
+                "phone.scroll",
+                optional = mapOf(
+                    "amount" to ParamSpec(ParamType.INTEGER, "Amount 1-20 (default 3) [1-20]"),
+                    "x" to ParamSpec(ParamType.INTEGER, "Normalized X [0-999]"),
+                    "y" to ParamSpec(ParamType.INTEGER, "Normalized Y [0-999]"),
+                    "distance" to ParamSpec(ParamType.INTEGER, "Normalized distance [1-900]"),
+                    "durationMs" to ParamSpec(ParamType.INTEGER, "Gesture duration ms [50-5000]"),
+                    "screen" to GadgetPhoneReadCommands.screenParam,
+                ),
+            ) { params -> CommandResult.Ok(runBlocking { host.act("phone.scroll", params) }) },
+            GadgetPhoneReadCommands.specFromStub(
+                "phone.swipe",
+                optional = mapOf(
+                    "startX" to ParamSpec(ParamType.INTEGER, "Start X [0-999]"),
+                    "startY" to ParamSpec(ParamType.INTEGER, "Start Y [0-999]"),
+                    "endX" to ParamSpec(ParamType.INTEGER, "End X [0-999]"),
+                    "endY" to ParamSpec(ParamType.INTEGER, "End Y [0-999]"),
+                    "direction" to ParamSpec(ParamType.STRING, "up, down, left or right (instead of endpoints)"),
+                    "distance" to ParamSpec(ParamType.INTEGER, "Normalized distance [1-900]"),
+                    "durationMs" to ParamSpec(ParamType.INTEGER, "Gesture duration ms [50-5000]"),
+                    "screen" to GadgetPhoneReadCommands.screenParam,
+                ),
+            ) { params -> CommandResult.Ok(runBlocking { host.act("phone.swipe", params) }) },
+            GadgetPhoneReadCommands.specFromStub(
+                "phone.gesture",
+                optional = mapOf(
+                    "durationMs" to ParamSpec(ParamType.INTEGER, "Gesture duration ms [50-5000]"),
+                    "screen" to GadgetPhoneReadCommands.screenParam,
+                ),
+            ) { params -> CommandResult.Ok(runBlocking { host.act("phone.gesture", params) }) },
             NowPlaying.spec(reader = { host.nowPlaying() }, note = note),
             PhoneMacro.spec(device = { host.macroDevice() }, note = note),
         ) + PhoneTaskCommands.specs(GadgetTaskEngine(context))
