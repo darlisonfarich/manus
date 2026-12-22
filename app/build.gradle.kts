@@ -195,6 +195,21 @@ android {
             signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += "release"
         }
+        // Manus Dev2 (build 103): coexistente com o .dev da 99 (assinatura debug
+        // efemera) SEM desinstalar nada. Pacote proprio .dev2, mesma chave fixa
+        // DEV do projeto quando o CI a fornece; updates .dev2 instalam por cima.
+        // Dados/pareamento da 99 ficam no sandbox dela: inacessiveis daqui
+        // (allowBackup=false), entao o pareamento GadgetLink comeca novo.
+        // ./gradlew :app:assembleDev2
+        create("dev2") {
+            initWith(getByName("release"))
+            applicationIdSuffix = ".dev2"
+            versionNameSuffix = "-dev2"
+            resValue("string", "app_name", "Manus Dev2")
+            buildConfigField("boolean", "DEV_VARIANT", "true")
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += "release"
+        }
         // 本地日志检查包：并排安装，允许 adb run-as，首次启动即记录详细 Trace。
         create("logs") {
             initWith(getByName("perf"))
@@ -224,6 +239,7 @@ android {
         }
         buildTypes.getByName("release").signingConfig = signingConfigs.getByName("project")
         buildTypes.getByName("dev").signingConfig = signingConfigs.getByName("project")
+        buildTypes.getByName("dev2").signingConfig = signingConfigs.getByName("project")
     }
 
     buildFeatures {

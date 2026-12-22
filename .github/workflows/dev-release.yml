@@ -1,16 +1,20 @@
 name: Manus Dev Release
 
-# Publica o Manus Dev (variante .dev lado a lado) como pre-release.
-# Disparo: push de tag build-dev-102-<sha7>, onde <sha7> sao os 7 primeiros
-# caracteres do commit apontado pela tag (validado no job, fail-closed).
-# Build 102 e assinada com a chave fixa DEV (propria, nao producao) (secrets MUSE_MANUS_*):
-# updates seguintes instalam por cima, sem desinstalar. A transicao da 99
-# (Android Debug efemera) exige desinstalar uma ultima vez. Sem --clobber:
-# o job falha sem sobrescrever.
+# Publica o Manus Dev como pre-release, parametrizado pela tag (fail-closed):
+#   build-dev-102-<sha7>  -> buildType dev,  pacote .dev,  versionCode 102
+#   build-dev2-103-<sha7> -> buildType dev2, pacote .dev2, versionCode 103
+# <sha7> = 7 primeiros caracteres do commit da tag (validado no job).
+# Assinatura: chave fixa DEV (propria, nao producao; secrets MUSE_MANUS_*),
+# fingerprint pinado conferido no job; updates da MESMA variante instalam
+# por cima, sem desinstalar. A .dev2 coexiste com a .dev da 99 (debug
+# efemera): instala SEM desinstalar a 99; dados/pareamento nao migram entre
+# pacotes (sandbox proprio, allowBackup=false) -> pareamento novo na .dev2.
+# Sem --clobber: o job falha sem sobrescrever release existente.
 on:
   push:
     tags:
       - "build-dev-102-*"
+      - "build-dev2-103-*"
 
 permissions:
   contents: write
@@ -21,7 +25,7 @@ concurrency:
 
 jobs:
   dev-release:
-    name: Build assembleDev and publish pre-release
+    name: Build Dev variant and publish pre-release
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:
@@ -34,11 +38,25 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          if [[ ! "$tag" =~ ^build-dev-102-([0-9a-f]{7})$ ]]; then
-            echo "Tag '$tag' does not match build-dev-102-<sha7> (7 lowercase hex chars)." >&2
+          if [[ "$tag" =~ ^build-dev-102-([0-9a-f]{7})$ ]]; then
+            variant=dev; build_number=102; suffix=dev; label="Manus Dev"
+          elif [[ "$tag" =~ ^build-dev2-103-([0-9a-f]{7})$ ]]; then
+            variant=dev2; build_number=103; suffix=dev2; label="Manus Dev2"
+          else
+            echo "Tag '$tag' matches neither build-dev-102-<sha7> nor build-dev2-103-<sha7>." >&2
             exit 1
           fi
           sha7="${BASH_REMATCH[1]}"
+          {
+            echo "variant=$variant"
+            echo "build_number=$build_number"
+            echo "suffix=$suffix"
+            echo "label=$label"
+            echo "package=com.darlisonfarich.musemanus.$suffix"
+            echo "version_name=0.1.$build_number-$suffix"
+            echo "gradle_task=assemble${variant^}"
+            echo "compile_task=compile${variant^}Kotlin"
+          } >> "$GITHUB_OUTPUT"
           if [[ "$sha7" != "${GITHUB_SHA:0:7}" ]]; then
             echo "Tag suffix '$sha7' does not match the tagged commit ${GITHUB_SHA:0:7}." >&2
             exit 1
@@ -62,7 +80,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :gadgetlink:test :core:test :app:compileDevKotlin --stacktrace 2>&1 | tee /tmp/build.log || {
+          ./gradlew :gadgetlink:test :core:test :app:${{ steps.meta.outputs.compile_task }} --stacktrace 2>&1 | tee /tmp/build.log || {
             grep -E "^e: |error:|FAILED" /tmp/build.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
@@ -93,7 +111,7 @@ jobs:
           chmod 600 "$keystore"
           export MUSE_MANUS_KEYSTORE_FILE="$keystore"
           set -o pipefail
-          ./gradlew :app:assembleDev -PmuseManusVersionCode=102 --stacktrace 2>&1 | tee /tmp/assemble.log || {
+          ./gradlew :app:${{ steps.meta.outputs.gradle_task }} -PmuseManusVersionCode=${{ steps.meta.outputs.build_number }} --stacktrace 2>&1 | tee /tmp/assemble.log || {
             grep -E 'FAILURE:|What went wrong|Execution failed|error:|FAILED' -A3 /tmp/assemble.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
@@ -105,14 +123,18 @@ jobs:
           path: /tmp/assemble.log
           if-no-files-found: ignore
       # Prova antes de publicar: exatamente um APK, certificado do assinante
-      # igual ao pinado (a chave do Manus ja instalado) e badging com pacote
-      # .dev, versionCode 102 e versionName 0.1.102-dev. Qualquer divergencia
-      # aborta sem publicar nada.
+      # igual ao pinado (chave fixa DEV) e badging com pacote/versionCode/
+      # versionName da variante da tag. Qualquer divergencia aborta sem publicar.
       - name: Verify APK signature and badging
+        env:
+          VARIANT: ${{ steps.meta.outputs.variant }}
+          EXPECTED_PACKAGE: ${{ steps.meta.outputs.package }}
+          EXPECTED_VERSION_CODE: ${{ steps.meta.outputs.build_number }}
+          EXPECTED_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t apks < <(find app/build/outputs/apk/dev -name '*.apk' -type f | sort)
+          mapfile -t apks < <(find "app/build/outputs/apk/$VARIANT" -name '*.apk' -type f | sort)
           if [[ ${#apks[@]} -ne 1 ]]; then
             echo "Expected exactly one Dev APK, found ${#apks[@]}:" >&2
             printf '%s\n' "${apks[@]}" >&2
@@ -135,16 +157,16 @@ jobs:
           pkg="$(extract name)"
           version_code="$(extract versionCode)"
           version_name="$(extract versionName)"
-          [[ "$pkg" == "com.darlisonfarich.musemanus.dev" ]] || {
-            echo "Package mismatch: got '$pkg', expected 'com.darlisonfarich.musemanus.dev'." >&2
+          [[ "$pkg" == "$EXPECTED_PACKAGE" ]] || {
+            echo "Package mismatch: got '$pkg', expected '$EXPECTED_PACKAGE'." >&2
             exit 1
           }
-          [[ "$version_code" == "102" ]] || {
-            echo "versionCode mismatch: got '$version_code', expected '102'." >&2
+          [[ "$version_code" == "$EXPECTED_VERSION_CODE" ]] || {
+            echo "versionCode mismatch: got '$version_code', expected '$EXPECTED_VERSION_CODE'." >&2
             exit 1
           }
-          [[ "$version_name" == "0.1.102-dev" ]] || {
-            echo "versionName mismatch: got '$version_name', expected '0.1.102-dev'." >&2
+          [[ "$version_name" == "$EXPECTED_VERSION_NAME" ]] || {
+            echo "versionName mismatch: got '$version_name', expected '$EXPECTED_VERSION_NAME'." >&2
             exit 1
           }
           expected_cert="b9f6be7f270ef124a867b2b7f6ac04cfe1d1bb874e35454c10bd7ca0f875dfc3"
@@ -154,10 +176,17 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SHA7: ${{ steps.meta.outputs.sha7 }}
+          VARIANT: ${{ steps.meta.outputs.variant }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          SUFFIX: ${{ steps.meta.outputs.suffix }}
+          LABEL: ${{ steps.meta.outputs.label }}
+          PACKAGE: ${{ steps.meta.outputs.package }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          GRADLE_TASK: ${{ steps.meta.outputs.gradle_task }}
         shell: bash
         run: |
           set -euo pipefail
-          mapfile -t apks < <(find app/build/outputs/apk/dev -name '*.apk' -type f | sort)
+          mapfile -t apks < <(find "app/build/outputs/apk/$VARIANT" -name '*.apk' -type f | sort)
           if [[ ${#apks[@]} -ne 1 ]]; then
             echo "Expected exactly one Dev APK, found ${#apks[@]}:" >&2
             printf '%s\n' "${apks[@]}" >&2
@@ -165,29 +194,29 @@ jobs:
           fi
           mkdir -p dist
           mkdir -p dist
-          mapfile -t apks < <(find app/build/outputs/apk/dev -name '*.apk' -type f | sort)
+          mapfile -t apks < <(find "app/build/outputs/apk/$VARIANT" -name '*.apk' -type f | sort)
           [[ ${#apks[@]} -eq 1 ]] || { echo "::error::expected 1 apk got ${#apks[@]}"; exit 1; }
-          asset="dist/muse-manus-dev-102-${SHA7}.apk"
+          asset="dist/muse-manus-${SUFFIX}-${BUILD_NUMBER}-${SHA7}.apk"
           cp "${apks[0]}" "$asset"
           sha256="$(sha256sum "$asset" | cut -d' ' -f1)"
           size="$(stat -c%s "$asset")"
           echo "asset=$asset sha256=$sha256 size=$size"
           notes="$(cat <<EOF
-          Manus Dev — variante lado a lado (pacote com.darlisonfarich.musemanus.dev), nao substitui o Manus de producao.
+          ${LABEL} — variante lado a lado (pacote ${PACKAGE}), nao substitui o Manus de producao nem o Manus Dev (.dev) ja instalado.
 
-          ⚠️ INSTALACAO: vindo da build 99 (Android Debug efemera), desinstale o Manus Dev uma ULTIMA vez antes de instalar esta. Da 100 em diante a assinatura e fixa: updates instalam por cima, sem desinstalar e sem perder dados/pareamento.
+          ✅ INSTALACAO SEM DESINSTALAR NADA: pacote proprio, coexiste com a build 99 (.dev, Android Debug efemera) e com a producao. Assinatura fixa DEV: updates seguintes DESTA variante (.${SUFFIX}) instalam por cima, sem desinstalar e sem perder dados/pareamento dela.
 
-          - GadgetLink LIGADO nesta build: o pareamento com o POCO comeca do zero (gere um pareamento novo; nenhum pareamento anterior e reaproveitado).
+          - GadgetLink LIGADO: dados/pareamento da 99 ficam no sandbox do pacote .dev (allowBackup=false, inacessiveis a outro pacote), entao o pareamento com o POCO comeca do zero NESTA variante — gere um pareamento novo; a 99 continua instalada e pareada como reserva ate voce decidir remove-la.
           - Base: commit ${GITHUB_SHA} (tag ${GITHUB_REF_NAME})
-          - Build: ./gradlew :app:assembleDev -PmuseManusVersionCode=102 (GitHub Actions)
-          - APK: muse-manus-dev-102-${SHA7}.apk, ${size} bytes
+          - Build: ./gradlew :app:${GRADLE_TASK} -PmuseManusVersionCode=${BUILD_NUMBER} (GitHub Actions)
+          - APK: muse-manus-${SUFFIX}-${BUILD_NUMBER}-${SHA7}.apk, ${size} bytes
           - SHA-256: ${sha256}
-          - versionCode 102, versionName 0.1.102-dev, label "Manus Dev"
+          - versionCode ${BUILD_NUMBER}, versionName ${VERSION_NAME}, label "${LABEL}"
           - Assinatura: chave fixa DEV (propria, nao producao) (certificado SHA-256 b9f6be7f270ef124a867b2b7f6ac04cfe1d1bb874e35454c10bd7ca0f875dfc3, conferido no job) — updates seguintes por cima, sem desinstalar
           EOF
           )"
           gh release create "$GITHUB_REF_NAME" "$asset" \
             --repo "$GITHUB_REPOSITORY" \
             --prerelease \
-            --title "Manus Dev 0.1.102-dev (${GITHUB_REF_NAME})" \
+            --title "${LABEL} ${VERSION_NAME} (${GITHUB_REF_NAME})" \
             --notes "$notes"
