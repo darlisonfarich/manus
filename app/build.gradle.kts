@@ -33,6 +33,11 @@ val museManusVersionCode: Int = run {
 // (com.darlisonfarich.musemanus) and could update over the installed Manus.
 // Refuse instead; use assembleDev for the side-by-side Dev build.
 if (providers.gradleProperty("devInstall").isPresent) {
+    // First line only: catch the obvious typed names early. This is NOT the real
+    // guard — camelCase abbreviations (:app:aR), tasks outside this list
+    // (connectedReleaseAndroidTest, makeApkFromBundleForRelease,
+    // extractApksForRelease) and indirect dependencies all escape a name check
+    // on what was typed. The resolved-graph inspection below is the guard.
     val releasePackaging = gradle.startParameter.taskNames.map { it.substringAfterLast(':') }.filter { task ->
         task in setOf("assemble", "bundle", "build") ||
             Regex("(?i)^(assemble|bundle|package|install|sign|publish).*release.*$").matches(task)
@@ -44,6 +49,43 @@ if (providers.gradleProperty("devInstall").isPresent) {
                 ": it would build the production package com.darlisonfarich.musemanus. " +
                 "Use :app:assembleDev for the side-by-side Manus Dev build, or drop -PdevInstall for a release build."
         )
+    }
+
+    // Real fail-closed guard: inspect the RESOLVED task graph, so abbreviations,
+    // unlisted tasks and indirect dependencies are all seen by their real names.
+    // Scoped to this (:app) project: library modules legitimately build their
+    // release AAR variant as a dependency of dev/perf (matchingFallbacks) and
+    // that never produces the production APK. Any :app task with "Release" in
+    // its name aborts unless it is provably only compilation/test/lint or a
+    // non-packaging precursor of those (resources/manifest/dex merging etc. —
+    // harmless alone, and if a packaging task is also in the graph it aborts).
+    // Unknown Release tasks abort: when in doubt, refuse.
+    gradle.taskGraph.whenReady {
+        val dangerous = Regex(
+            "(?i)(package|assemble|install|connected|sign|makeApk|extractApks|publish|deploy|upload).*release" +
+                "|bundle.*release(?!classes)" +
+                "|release.*(apk|aab)"
+        )
+        val safeOnly = Regex(
+            "(?i)^(pre|generate|process|merge|compile|ksp|kapt|javaPreCompile|test|lint|check|verify" +
+                "|extractDeepLinks|create.*Manifest|write|desugar|dex|transform|collect|strip|validate" +
+                "|report|jacoco|bundle.*Classes|sourceSets|androidTest|unitTest).*release.*$" +
+                "|(?i)^.*release.*(UnitTest|Lint|Classes).*$"
+        )
+        val offending = allTasks
+            .filter { it.project == project && it.name.contains("Release") }
+            .map { it.name }
+            .filter { dangerous.containsMatchIn(it) || !safeOnly.matches(it) }
+            .distinct().sorted()
+        if (offending.isNotEmpty()) {
+            throw GradleException(
+                "-PdevInstall cannot be combined with release packaging/installation task(s) " +
+                    offending.joinToString(", ") +
+                    " (resolved task graph): it would build/install the production package " +
+                    "com.darlisonfarich.musemanus. Use :app:assembleDev for the side-by-side " +
+                    "Manus Dev build, or drop -PdevInstall for a release build."
+            )
+        }
     }
 }
 
