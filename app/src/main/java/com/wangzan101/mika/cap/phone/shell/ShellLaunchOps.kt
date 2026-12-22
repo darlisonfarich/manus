@@ -153,6 +153,17 @@ internal fun ShellService.moveExistingFromMain(displayId: Int, packageName: Stri
             userField?.let { f -> runCatching { f.getInt(it) }.getOrNull() } == userId &&
             displayField.getInt(it) == Display.DEFAULT_DISPLAY
     }
+    // Sam 2026-12-22: nunca mover task visível/top da principal (mexe na tela do
+    // dono). Corrida check->move: revalida aqui, tudo-ou-nada, antes de mover.
+    val visibleField = runCatching { TASK_INFO.getField("isVisible") }.getOrNull()
+    val mainTasks = tasksOn(Display.DEFAULT_DISPLAY)
+    val anyVisible = onMain.any { row ->
+        visibleField?.getBoolean(row) ?: (mainTasks.firstOrNull()?.let { idField.getInt(it) } == idField.getInt(row))
+    }
+    if (anyVisible) {
+        MikaLog.e(TAG, "virtual launch: $packageName visible on main; refusing to move/launch (fail-closed)")
+        return false
+    }
     for (row in onMain) {
         val id = idField.getInt(row)
         MikaLog.w(TAG, "virtual launch: moving existing task $id of $packageName from main to display $displayId before launch")
@@ -182,7 +193,7 @@ internal fun ShellService.verifyOnVirtual(
     mainVisibleBefore: Set<Int> = mainVisibleTaskIds(),
 ): Boolean {
     var stableOk = 0
-    repeat(40) {
+    repeat(320) {
         // Chooser/resolver novo visível na principal também é vazamento, mesmo
         // sem task do pacote-alvo (diff de snapshot de tasks visíveis).
         val newOnMain = mainVisibleTaskIds() - mainVisibleBefore
@@ -192,13 +203,17 @@ internal fun ShellService.verifyOnVirtual(
             return false
         }
         when (VirtualLaunchGuard.postLaunch(targetRows(packageName, userId), Display.DEFAULT_DISPLAY, displayId)) {
-            // 3 polls estáveis visível-na-virtual: task velha atrás não aprova,
+            // 20 polls/25ms estáveis (~500ms, janela 8s) visível-na-virtual: task velha atrás não aprova,
             // e vazamento tardio dentro da janela ainda é pego.
-            VirtualLaunchGuard.PostLaunch.OK -> if (++stableOk >= 3) return true else Thread.sleep(100)
-            VirtualLaunchGuard.PostLaunch.NO_TASK_YET -> { stableOk = 0; Thread.sleep(100) }
+            VirtualLaunchGuard.PostLaunch.OK -> if (++stableOk >= 20) return true else Thread.sleep(25)
+            VirtualLaunchGuard.PostLaunch.NO_TASK_YET -> { stableOk = 0; Thread.sleep(25) }
             VirtualLaunchGuard.PostLaunch.LEAKED_TO_MAIN -> {
-                MikaLog.e(TAG, "virtual launch LEAK: $packageName landed on main display; rescuing to $displayId")
-                moveExistingFromMain(displayId, packageName, userId)
+                // Resgatar task VISÍVEL arrancaria a tela do dono e não desfaz a
+                // exposição: só move se vazou atrás; visível = erro honesto, sem tocar.
+                val visibleLeak = targetRows(packageName, userId)
+                    .any { it.displayId == Display.DEFAULT_DISPLAY && it.visible }
+                MikaLog.e(TAG, "virtual launch LEAK: $packageName on main visible=$visibleLeak; " + if (visibleLeak) "not touching owner screen" else "rescuing hidden task")
+                if (!visibleLeak) moveExistingFromMain(displayId, packageName, userId)
                 return false
             }
         }
@@ -207,7 +222,9 @@ internal fun ShellService.verifyOnVirtual(
     // virtual ou app lento (quem espera a frente decide); vazado, nunca sucesso.
     val leaked = targetRows(packageName, userId).any { it.displayId == Display.DEFAULT_DISPLAY } ||
         (mainVisibleTaskIds() - mainVisibleBefore).isNotEmpty()
-    if (leaked) moveExistingFromMain(displayId, packageName, userId)
+    if (leaked && targetRows(packageName, userId).none { it.displayId == Display.DEFAULT_DISPLAY && it.visible }) {
+        moveExistingFromMain(displayId, packageName, userId)
+    }
     return !leaked
 }
 
