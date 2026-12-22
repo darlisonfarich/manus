@@ -217,6 +217,7 @@ android {
     if (listOf(projectKeystore, projectStorePassword, projectKeyAlias, projectKeyPassword).all { !it.isNullOrBlank() }) {
         signingConfigs.create("project") {
             storeFile = file(projectKeystore!!)
+            if (projectKeystore.endsWith(".p12")) storeType = "PKCS12"
             storePassword = projectStorePassword
             keyAlias = projectKeyAlias
             keyPassword = projectKeyPassword
