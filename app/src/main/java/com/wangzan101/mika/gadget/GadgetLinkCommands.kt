@@ -13,6 +13,10 @@ import com.darlisonfarich.gadgetlink.commands.ParamSpec
 import com.darlisonfarich.gadgetlink.commands.ParamType
 import com.darlisonfarich.gadgetlink.commands.PhoneMacro
 import com.darlisonfarich.gadgetlink.commands.PhoneTaskCommands
+import com.darlisonfarich.gadgetlink.commands.PhoneUnlockCommands
+import com.darlisonfarich.gadgetlink.commands.UnlockEngine
+import com.darlisonfarich.gadgetlink.commands.UnlockOutcome
+import com.wangzan101.mika.MikaApp
 import java.io.File
 import kotlinx.coroutines.runBlocking
 
@@ -23,7 +27,9 @@ import kotlinx.coroutines.runBlocking
  *  - linktest.* (ping/echo_verify/response_size_probe, sem efeito no aparelho);
  *  - phone.status, phone.get_tree, phone.get_screenshot (virtual/main);
  *  - phone.open_app (virtual/main), phone.tap, phone.volume (nível com read-back);
- *  - phone.now_playing e phone.macro (motor do módulo gadgetlink sobre o host fino).
+ *  - phone.now_playing e phone.macro (motor do módulo gadgetlink sobre o host fino);
+ *  - phone.wake/phone.unlock (motor antigo DeviceAccess: só permissão/credencial
+ *    locais do aparelho, zero parâmetros no fio, trava após falha — ver PhoneUnlockCommands).
  * Nada de SMS, contatos, saúde ou chamadas: não há spec, não há handler, não há rota.
  * As specs phone.* reusam os metadados do PhoneCatalog (ver GadgetPhoneReadCommands).
  *
@@ -88,8 +94,33 @@ object GadgetLinkCommands {
             },
             NowPlaying.spec(reader = { host.nowPlaying() }, note = note),
             PhoneMacro.spec(device = { host.macroDevice() }, note = note),
-        ) + PhoneTaskCommands.specs(GadgetTaskEngine(context))
+        ) + PhoneTaskCommands.specs(GadgetTaskEngine(context)) + PhoneUnlockCommands.specs(unlockEngine(context), note)
         return CommandCatalog(LinkTestCommands.all() + phone)
+    }
+
+    /**
+     * Adaptador fino sobre o motor antigo (MikaApp.deviceAccess): wake só acorda;
+     * unlock usa só a credencial local cifrada e mantém a trava persistente após
+     * falha até reconfigurar no aparelho. [authorized] reconfere o portão do link
+     * durante o unlock; wake confere antes (não desbloqueia nem abre app).
+     * Só status nomeado + flags saem daqui — diagnóstico/credencial nunca.
+     */
+    private fun unlockEngine(context: Context): UnlockEngine {
+        val app = context.applicationContext
+        check(app is MikaApp) { "phone.unlock requires MikaApp" }
+        val access = app.deviceAccess.access
+        fun allowed() = !GadgetPhoneAccess.quitRequested(app) && GadgetLink.linkEnabled(app) &&
+            GadgetPhoneAccess.controlEnabled(app) && GadgetPhoneAccess.writesEnabled(app)
+        fun outcome(r: com.wangzan101.mika.core.device.DeviceAccessResult) = UnlockOutcome(
+            status = r.status, awake = r.state?.interactive,
+            locked = r.state?.let { it.keyguardShowing || it.deviceLocked },
+            credentialConfigured = r.credentialConfigured, attemptBlocked = r.attemptBlocked)
+        return object : UnlockEngine {
+            override fun wake(): UnlockOutcome =
+                if (!allowed()) UnlockOutcome("disabled") else outcome(runBlocking { access.wake() })
+            override fun unlock(): UnlockOutcome =
+                outcome(runBlocking { access.unlock { allowed() } })
+        }
     }
 
     /** Portão local explícito, fail-closed. Motivo curto vai no detail do local_gate_denied. */
