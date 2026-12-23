@@ -57,7 +57,7 @@ jobs:
             echo "version_name=0.1.$build_number-$suffix"
             echo "gradle_task=assemble${variant^}"
             echo "compile_task=compile${variant^}Kotlin"
-            echo "test_task=test${variant^}UnitTest"
+            echo "test_task=testDebugUnitTest"
           } >> "$GITHUB_OUTPUT"
           if [[ "$sha7" != "${GITHUB_SHA:0:7}" ]]; then
             echo "Tag suffix '$sha7' does not match the tagged commit ${GITHUB_SHA:0:7}." >&2
