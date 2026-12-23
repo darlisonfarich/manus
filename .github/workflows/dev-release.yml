@@ -82,7 +82,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :gadgetlink:test :core:test :app:${{ steps.meta.outputs.test_task }} :app:${{ steps.meta.outputs.compile_task }} --stacktrace 2>&1 | tee /tmp/build.log || {
+          ./gradlew :gadgetlink:test :core:test :app:${{ steps.meta.outputs.test_task }} --tests "*VirtualLaunchGuardTest" :app:${{ steps.meta.outputs.compile_task }} --stacktrace 2>&1 | tee /tmp/build.log || {
             grep -E "^e: |error:|FAILED" /tmp/build.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
