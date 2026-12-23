@@ -267,4 +267,7 @@ class ShizukuShellUserService : IMikaShell.Stub {
             return pm.getApplicationInfo(BuildConfig.APPLICATION_ID, 0).uid
         }
     }
+    override fun saveLinkRescue(data: ByteArray?): Boolean = delegate.saveLinkRescue(data)
+    override fun loadLinkRescue(): ByteArray? = delegate.loadLinkRescue()
+    override fun clearLinkRescue(): Boolean = delegate.clearLinkRescue()
 }

@@ -1,4 +1,5 @@
 [versions]
+blockstore = "16.4.0"
 protobuf = "4.36.2"
 kotlin = "2.1.20"
 agp = "8.7.3"
@@ -29,6 +30,7 @@ sqliteJdbc = "3.47.1.0"
 webrtc = "150.7871.10"
 
 [libraries]
+play-services-blockstore = { module = "com.google.android.gms:play-services-auth-blockstore", version.ref = "blockstore" }
 protobuf-lite = { module = "com.google.protobuf:protobuf-javalite", version.ref = "protobuf" }
 otel-proto = { module = "io.opentelemetry.proto:opentelemetry-proto", version.ref = "otelProto" }
 compose-bom = { module = "androidx.compose:compose-bom", version.ref = "composeBom" }

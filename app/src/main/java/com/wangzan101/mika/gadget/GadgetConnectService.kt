@@ -461,6 +461,19 @@ class GadgetConnectService : Service() {
             stopSelf()
             return false
         }
+        // PairingRescue: copia volta ANTES de sortear identidade nova. Gate com
+        // TTL ja existente (rescuePending/rescueActive): callback perdido expira
+        // e o begin segue com bypass curto, sem travar o link.
+        if (!bypassRescue && PairingRescue.pending(this)) {
+            rescuePending = true; rescuePendingSinceMs = SystemClock.elapsedRealtime()
+            val gen0 = ++rescueGeneration
+            PairingRescue.restoreThen(this) {
+                if (destroyed || gen0 != rescueGeneration) return@restoreThen
+                rescuePending = false; rescuePendingSinceMs = 0L
+                if (GadgetLink.linkEnabled(applicationContext)) begin(force = true, bypassRescue = true)
+            }
+            return true // resgate em voo: nao e falha, supervisor sobe no callback
+        }
         val gen = linkGate.next() // esta geração é a atual; anteriores ignoradas
         val state = GadgetLink.state(this)
         val identity = try {

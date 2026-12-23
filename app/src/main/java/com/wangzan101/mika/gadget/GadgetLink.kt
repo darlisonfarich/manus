@@ -63,7 +63,7 @@ object GadgetLink {
     /** O estado do link; cada gravação ou remoção regrava a cópia de resgate do pareamento ([PairingRescue.mirror]). */
     fun state(context: Context): GadgetState {
         val app = context.applicationContext
-        return GadgetState(stateDir(app)) {}
+        return GadgetState(stateDir(app)) { PairingRescue.mirror(app) }
     }
 
     /** Android 12+: anunciar e servir GATT são runtime ("Dispositivos próximos"). SCAN não é usado. */
@@ -319,7 +319,7 @@ object GadgetLink {
             "yes (saved ${saved?.let { SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.ROOT).format(Date(it * 1000)) } ?: "?"}, $host)"
         }
         // Build 65: what each rescue copy did last, on a fixed line the event log can never push out.
-        lines += "link rescue" to "off (Dev: pareamento local, sem copia de resgate)"
+        lines += "link rescue" to PairingRescue.diagnosticsLine { SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date(it)) }
         val missing = missingPermissions(context)
         lines += "link permissions" to if (missing.isEmpty()) "ok" else "missing ${missing.joinToString { it.substringAfterLast('.') }}"
         lines += "link bluetooth" to if (bluetoothOn(context)) "on" else "off"

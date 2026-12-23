@@ -177,6 +177,14 @@ interface IMikaShell {
     // reverifica tasks+recents. Bundle: closed, taskIds, recentsBefore/After, note, t0/t1.
     Bundle closeAppVerified(String packageName, int userId, boolean forceStop) = 71;
 
+    // PairingRescue (Dev2): copia de resgate do pareamento guardada pelo ajudante
+    // (shell, uid 2000) fora dos dados do app, arquivo 0600 em dir 0700, teto de
+    // tamanho, nome derivado do uid permitido (nunca de texto do chamador).
+    // Numeros NOVOS 72-74: 57-59 da build antiga colidem com metodos atuais.
+    boolean saveLinkRescue(in byte[] data) = 72;
+    byte[] loadLinkRescue() = 73;
+    boolean clearLinkRescue() = 74;
+
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
 }

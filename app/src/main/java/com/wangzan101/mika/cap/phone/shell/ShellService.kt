@@ -68,6 +68,28 @@ class ShellService(
     /** Mika 所在的用户:本来那份 App 装在这里;别的用户里的是另一份(分身、工作资料)。 */
     internal val myUser = allowedUid / PER_USER_RANGE
 
+    // PairingRescue: arquivo shell-only fora dos dados do app (sobrevive a
+    // desinstalar). Nome so do allowedUid (onTransact ja recusa outro chamador):
+    // Dev2 (.dev2) e .dev tem uids distintos, copias nunca se misturam.
+    private val rescueDir = File(stateDir, "mika_link_rescue")
+    private val rescueFile = File(rescueDir, "rescue_$allowedUid.bin")
+    override fun saveLinkRescue(data: ByteArray?): Boolean = try {
+        if (data == null || data.isEmpty() || data.size > RESCUE_MAX_BYTES) false else synchronized(rescueFile) {
+            rescueDir.mkdirs(); android.system.Os.chmod(rescueDir.path, 0b111_000_000) // 0700
+            val tmp = File(rescueDir, rescueFile.name + ".tmp")
+            tmp.outputStream().use { out -> out.write(data); out.fd.sync() }
+            android.system.Os.chmod(tmp.path, 0b110_000_000) // 0600
+            tmp.renameTo(rescueFile)
+        }
+    } catch (t: Throwable) { Log.e(TAG, "saveLinkRescue failed", t); false }
+    override fun loadLinkRescue(): ByteArray? = try {
+        if (!rescueFile.isFile || rescueFile.length() !in 1..RESCUE_MAX_BYTES.toLong()) null
+        else rescueFile.readBytes().takeIf { it.size <= RESCUE_MAX_BYTES }
+    } catch (t: Throwable) { Log.e(TAG, "loadLinkRescue failed", t); null }
+    override fun clearLinkRescue(): Boolean = try {
+        !rescueFile.exists() || rescueFile.delete()
+    } catch (t: Throwable) { Log.e(TAG, "clearLinkRescue failed", t); false }
+
     // 不能用 getSystemService:那样拿到的 DisplayManager 绑的是系统上下文,包名与 shell uid 对不上
     @SuppressLint("PrivateApi")
     internal val displayManager: DisplayManager =
@@ -721,6 +743,8 @@ class ShellService(
     }
 
     companion object {
+        /** PairingRescue: copia tem poucos KiB; teto do que o ajudante grava/devolve. */
+        const val RESCUE_MAX_BYTES = 64 * 1024
         internal const val TAG = "MikaShell"
         internal const val INJECT_EVENTS = "android.permission.INJECT_EVENTS"
         internal const val MAX_TASKS = 100

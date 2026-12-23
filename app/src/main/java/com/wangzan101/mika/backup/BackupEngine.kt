@@ -121,6 +121,9 @@ class BackupEngine(
      */
     private val excludedDirs = listOf(
         "sandbox", "library-attachments", "voice-models", "call-recordings", "runs/*/screens",
+        // PairingRescue: identidade/pareamento/token do gadget-link NUNCA no ZIP
+        // (exportar vazaria o pareamento; importar ressuscitaria link desfeito).
+        "gadgetlink",
     )
 
     private fun excluded(dir: File): Boolean {

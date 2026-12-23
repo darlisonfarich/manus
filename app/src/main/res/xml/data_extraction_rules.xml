@@ -56,6 +56,8 @@
         <!-- 云备份有大小上限:运行记录(含截图)只随设备迁移带走 -->
         <exclude domain="file" path="runs/" />
         <exclude domain="external" path="runs/" />
+            <exclude domain="file" path="gadgetlink/" />
+        <exclude domain="sharedpref" path="link_rescue.xml" />
     </cloud-backup>
     <device-transfer>
         <!-- 服务商 API Key -->
@@ -104,5 +106,7 @@
         <exclude domain="sharedpref" path="task_recovery.xml" />
         <!-- 网页登录状态(Cookie)和网页缓存:登录凭据、体积大 -->
         <exclude domain="root" path="app_webview/" />
+            <exclude domain="file" path="gadgetlink/" />
+        <exclude domain="sharedpref" path="link_rescue.xml" />
     </device-transfer>
 </data-extraction-rules>

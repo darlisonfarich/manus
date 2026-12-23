@@ -100,6 +100,10 @@ fun GadgetLinkControls(reload: () -> Unit = {}) {
     Column(Modifier.fillMaxWidth().padding(top = 12.dp)) {
         Text("Pareamento — ${phase.label}", style = MikaType.Caption, color = c.ink3)
         Text("Muse — ${GadgetLink.linkLabel(linkState, GadgetLink.linkDetail)}", style = MikaType.Caption, color = c.ink3)
+        Text(
+            "Aviso: desinstalar apaga os dados do app. A cópia de resgate do pareamento (neste aparelho, sem nuvem) tenta voltar na reinstalação — confira em Diagnóstico, linha \"link rescue\" (stored/restored). Desfazer o pareamento apaga a cópia: ela não ressuscita link desfeito.",
+            style = MikaType.Caption, color = c.ink3, modifier = Modifier.padding(top = 4.dp),
+        )
         Row(Modifier.fillMaxWidth().padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             MikaButton(
                 if (running) "Fechar pareamento" else "Abrir pareamento",

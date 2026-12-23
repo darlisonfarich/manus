@@ -528,6 +528,16 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
         // o Android não manda BOOT_COMPLETED para app recém-instalado/atualizado nem quando o
         // HyperOS segura o broadcast). Sem duplicar: resume confere link ligado + pareamento
         // salvo e o serviço ignora begin com supervisor vivo/em voo.
+        // PairingRescue: instalacao limpa traz a copia (Block Store) ANTES de
+        // qualquer identidade nova; pareado, religa sozinho. Depois, cada subida
+        // do ajudante grava/traz a segunda copia (helper shell-only).
+        runCatching { com.wangzan101.mika.gadget.PairingRescue.onAppStart(this) }
+        scope.launch {
+            val helpers = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Main) { phone.hub.shell }
+            helpers.collect { helper ->
+                if (helper != null) runCatching { com.wangzan101.mika.gadget.PairingRescue.onHelperUp(this@MikaApp) }
+            }
+        }
         runCatching {
             if (!com.wangzan101.mika.gadget.GadgetConnectService.isLive()) {
                 com.wangzan101.mika.gadget.GadgetLink.resumeLinkAfterBoot(this, "app_create")

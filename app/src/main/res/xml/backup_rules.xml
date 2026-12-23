@@ -54,4 +54,6 @@
     <exclude domain="root" path="app_webview/" />
     <exclude domain="file" path="runs/" />
     <exclude domain="external" path="runs/" />
+    <exclude domain="file" path="gadgetlink/" />
+    <exclude domain="sharedpref" path="link_rescue.xml" />
 </full-backup-content>
