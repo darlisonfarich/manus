@@ -58,6 +58,7 @@ import com.wangzan101.mika.core.screen.uistate.UiTreeNode
 import com.wangzan101.mika.settings.AccessibilityState
 import com.wangzan101.mika.settings.SystemStatus
 import com.wangzan101.mika.shell.IMikaShell
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -89,9 +90,9 @@ class AndroidSelfCheck(context: Context, private val status: () -> SystemStatus)
     @Volatile private var screen: AndroidScreen? = null
     @Volatile private var web: Web? = null
 
-    /** 开跑时主屏最上面的任务;之后每到一个节点再看一次,变了的节点记下来。 */
-    private var mainBefore: Int? = null
-    private val mainChanged = mutableListOf<String>()
+    /** 开跑时主屏最上面的任务;之后每到一个节点再看一次,变了的节点记下来。几项并行跑,这几处会在不同线程上读写。 */
+    @Volatile private var mainBefore: Int? = null
+    private val mainChanged = CopyOnWriteArrayList<String>()
     /** 虚拟屏没有自己的焦点:主屏被动到时按已知限制报部分支持。 */
     @Volatile private var focusShared = false
 
@@ -367,7 +368,7 @@ class AndroidSelfCheck(context: Context, private val status: () -> SystemStatus)
 
     // ---------- 3 内置助手 ----------
 
-    private var helperUid = -1
+    @Volatile private var helperUid = -1
 
     private suspend fun helper(): CheckOutcome {
         val st = status().builtinShell

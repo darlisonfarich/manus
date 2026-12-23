@@ -53,7 +53,7 @@ Mika 在一块单独的后台屏上操作 App，安卓 12 起可以使用手机�
 可以，服务商选「自定义」，填局域网地址即可，见[模型与登录](models.md#用自己电脑或局域网里跑的模型)。
 
 **没有 API Key 能用吗？**
-可以用 ChatGPT（Plus / Pro）、xAI / Grok、OpenRouter 账号登录，见[模型与登录](models.md#用账号登录不用填-key)。
+可以用 ChatGPT（Go / Plus / Pro / Business）、xAI / Grok、OpenRouter 账号登录，见[模型与登录](models.md#用账号登录不用填-key)。
 
 ## 电脑上使用
 

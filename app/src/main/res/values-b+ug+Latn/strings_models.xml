@@ -111,7 +111,7 @@
     <string name="chatgpt_manage_usage">Ishlitish miqdarini bashqurush</string>
     <string name="chatgpt_plan_note">Plus ning her 5 sa\'etlik ishlitish miqdari yürüshlük mulazimetni ishlitidighan bashqa epliringiz bilen ortaq.</string>
     <string name="chatgpt_revoke_unconfirmed">Bu tëlëfonda chëkinildi, lëkin ChatGPT terep jezmlimidi. ChatGPT tengshikidin Mukani üzüwetsingizmu bolidu.</string>
-    <string name="chatgpt_fail_denied">Kirish bikar qilindi. Eger hoquq bërish bëtide «lazimliq ijazetni ishletkili bolmaydu» dep eskertilse: yürüshlük mulazimet ishlitish chëkini ishlitish üchün ChatGPT Go / Plus / Pro / Business kërek, heqsiz hësabat bashqa mulazimet teminligüchining API Key ni ishletse bolidu. ChatGPT Business da xizmet boshluqi bashqurghuchisi bashqa eplerde pilanni ishlitishke yene ruxset qilishi kérek (bashqurush supisi › External access).</string>
+    <string name="chatgpt_fail_denied">Kirish bikar qilindi. Eger ijazet bërish bëtide «lazimliq ijazetni ishletkili bolmaydu» dep eskertilse: yürüshlük mulazimet ishlitish chëkini ishlitish üchün ChatGPT Go / Plus / Pro / Business kërek, heqsiz hësabat bashqa mulazimet teminligüchining API Key ni ishletse bolidu. ChatGPT Business da xizmet boshluqi bashqurghuchisi bashqa eplerde pilanni ishlitishke yene ruxset qilishi kërek (bashqurush supisi › External access).</string>
     <string name="chatgpt_fail_mismatch">Kirishtin qaytqan uchur bu qëtimqisi bilen mas kelmidi, yene bir qëtim sinang.</string>
     <string name="chatgpt_fail_no_client">ChatGPT Mukani tizimlashni tamamlimidi, yene bir qëtim sinang.</string>
     <string name="chatgpt_fail_timed_out">Kirish waqti ötüp ketti, yene bir qëtim sinang.</string>
@@ -120,7 +120,7 @@
     <string name="chatgpt_fail_region">Nöwettiki tor turushluq rayonni OpenAI qollimaydu, bashqa torgha almashturup qayta sinang.</string>
     <string name="chatgpt_fail_blocked">Telepni OpenAI ning mudapi\'esi tosuwaldi, bashqa torgha almashturung yaki sel turup qayta sinang.</string>
     <string name="chatgpt_fail_id_token">ChatGPT hësabatingizni sëlishturup tekshürgili bolmidi, yene bir qëtim sinang.</string>
-    <string name="chatgpt_fail_no_plan">Mukaning ChatGPT yürüshlük mulazimitingizni ishlitishige yol qoyulmidi. Qayta kirip yürüshlük mulazimet ishlitish chëkini ishlitishke yol qoyung (Go / Plus / Pro / Business kërek). ChatGPT Business da xizmet boshluqi bashqurghuchisi bashqa eplerde pilanni ishlitishke yene ruxset qilishi kérek (bashqurush supisi › External access).</string>
+    <string name="chatgpt_fail_no_plan">Mukaning ChatGPT yürüshlük mulazimitingizni ishlitishige yol qoyulmidi. Qayta kirip yürüshlük mulazimet ishlitish chëkini ishlitishke yol qoyung (Go / Plus / Pro / Business kërek). ChatGPT Business da xizmet boshluqi bashqurghuchisi bashqa eplerde pilanni ishlitishke yene ruxset qilishi kërek (bashqurush supisi › External access).</string>
     <string name="chatgpt_fail_network">ChatGPT gha ulan\'ghili bolmidi, torni tekshürüp qayta sinang.</string>
     <string name="chatgpt_page_title">Muka</string>
     <string name="chatgpt_page_done">Kirish muweppeqiyetlik boldi, Mukagha qayting.</string>

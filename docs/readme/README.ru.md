@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5295b43dceb0 -->
+<!-- translated-from: README.md @ 4826ee1853c8 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -153,7 +153,7 @@
 
 Полный список готовых провайдеров и типов API, к которым подключается вариант «Свой», находится в разделе [And more](../../README.md#and-more) английского README и обновляется автоматически из исходного кода.
 
-Можно обойтись и без ключа — войти через аккаунт ChatGPT (Plus / Pro), xAI / Grok или OpenRouter. Как добавить модель и что нужно знать о каждом способе входа, описано в разделе [модели и вход](../models.en.md).
+Можно обойтись и без ключа — войти через аккаунт ChatGPT (Go / Plus / Pro / Business), xAI / Grok или OpenRouter. Как добавить модель и что нужно знать о каждом способе входа, описано в разделе [модели и вход](../models.en.md).
 
 </details>
 

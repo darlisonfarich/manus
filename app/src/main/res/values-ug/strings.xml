@@ -191,7 +191,7 @@
     <string name="star_feat_web">تور كۆرۈش</string>
     <string name="star_feat_code">كود ئىجرا قىلىش</string>
     <string name="star_feat_media">رەسىم ۋە سىن</string>
-    <string name="star_feat_call">تېلېفون قىلىش</string>
+    <string name="star_feat_call">تېلېفونغا جاۋاب بېرىش ۋە تېلېفون قىلىش</string>
     <string name="star_feat_data">تېلېفون سانلىق مەلۇماتى</string>
     <string name="star_ask">سىز بەرگەن Star تېخىمۇ كۆپ كىشىنىڭ مۇكانى تېپىشىغا ياردەم قىلىدۇ، شۇنداقلا بىزنى داۋاملاشتۇرۇشقا كۈچ بېرىدۇ.</string>
     <string name="star_go_github">GitHub دا Star بېرىش</string>

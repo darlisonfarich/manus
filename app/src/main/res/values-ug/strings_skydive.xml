@@ -9,7 +9,7 @@
     <string name="skydive_signin_note">بۇ OpenAI نىڭ ئۈچىنچى تەرەپكە رەسمىي ئېچىپ بەرگەن API سى ئەمەس، ھەر ۋاقىت ئىشلىمەس بولۇپ قېلىشى مۇمكىن</string>
     <string name="skydive_signin_failed">كىرىش تاماملانمىدى</string>
     <string name="skydive_noplan_title">بۇ ھېسابات Skydive نى ئىشلىتەلمەيدۇ</string>
-    <string name="skydive_noplan_body">بۇ ھېساباتقا Skydive تېخى ئېچىلمىغان ياكى Mika نەشرى بەك كونا بولۇشى مۇمكىن. Mika نى يېڭىلاپ قايتا سىناڭ ياكى باشقا ھېسابات ئىشلىتىڭ. Business ھېساباتى بولسا، كىرگەندە ئورنىڭىز بار خىزمەت بوشلۇقىنى تاللاڭ.</string>
+    <string name="skydive_noplan_body">بۇ ھېساباتقا Skydive تېخى ئېچىلمىغان ياكى مۇكا نەشرى بەك كونا بولۇشى مۇمكىن. مۇكانى يېڭىلاپ قايتا سىناڭ ياكى باشقا ھېسابات ئىشلىتىڭ. Business ھېساباتى بولسا، كىرگەندە ئورنىڭىز بار خىزمەت بوشلۇقىنى تاللاڭ.</string>
     <string name="skydive_switch_account">باشقا ھېسابات ئىشلىتىش</string>
     <string name="skydive_hint">سۆزلەڭ ياكى يېزىڭ. Skydive ئۇدۇل مۇشۇ ئېكراندا مەشغۇلات قىلىدۇ.</string>
     <string name="skydive_input">Skydive قا نېمە قىلىش كېرەكلىكىنى ئېيتىڭ</string>
@@ -54,7 +54,7 @@
     <string name="skydive_fullscreen">تولۇق ئېكران</string>
     <string name="skydive_exit_fullscreen">تولۇق ئېكراندىن چېكىنىش</string>
     <string name="skydive_signin_say">سۆزلەڭ ياكى يېزىڭ</string>
-    <string name="skydive_signin_say_eg">«خەرىتىنى ئېچىپ يېقىن ئەتراپتىكى قەھۋەخانا ئىزدەڭ»</string>
+    <string name="skydive_signin_say_eg">«小红书 نى ئېچىپ، ھەپتە ئاخىرى قەيەرگە بېرىپ ئوينىغىلى بولىدىغانلىقىنى ئىزدەڭ»</string>
     <string name="skydive_signin_pause">خالىغان ۋاقىتتا توختىتىڭ؛ ئېكراننى تەگسىڭىزلا ئۆزىڭىز مەشغۇلات قىلىسىز</string>
     <string name="skydive_signin_pause_eg">توختىتىلغاندا ئىشلىتىش چېكى ئىشلىتىلمەيدۇ</string>
     <string name="skydive_signin_own">ئۆزىڭىزنىڭ ChatGPT ھېساباتى ئىشلىتىلىدۇ</string>

@@ -53,7 +53,7 @@ Built-in automatic call recording or AI call assistants can take the call audio 
 Yes: pick "Custom" as the provider and enter its address on your local network; see [Models and sign-in](models.en.md#models-on-your-own-computer-or-lan).
 
 **Can I use Mika without an API key?**
-Yes, sign in with a ChatGPT (Plus / Pro), xAI / Grok or OpenRouter account; see [Models and sign-in](models.en.md#sign-in-with-an-account-no-key-needed).
+Yes, sign in with a ChatGPT (Go / Plus / Pro / Business), xAI / Grok or OpenRouter account; see [Models and sign-in](models.en.md#sign-in-with-an-account-no-key-needed).
 
 ## Using it from a computer
 

@@ -15,7 +15,6 @@ import com.wangzan101.mika.voice.cascade.CallUse
 import com.wangzan101.mika.voice.cascade.CascadeCallProvider
 import com.wangzan101.mika.calls.persona.PersonaCalls
 import com.wangzan101.mika.calls.persona.PersonaPrompt
-import com.wangzan101.mika.voice.model.VoiceErrorCategory
 import com.wangzan101.mika.voice.model.VoiceModelError
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -273,21 +272,10 @@ internal suspend fun CallRuntime.runWork(w: Work) {
         }
     } catch (e: VolcRealtimeException) {
         debugMediaException(w, e)
-        w.stopReason.record(when (e.kind) {
-            VolcRealtimeException.Kind.AUTH -> CallMsg.VOICE_AUTH_REJECTED()
-            VolcRealtimeException.Kind.RATE_LIMITED -> CallMsg.VOICE_QUOTA_REACHED()
-            VolcRealtimeException.Kind.TIMEOUT, VolcRealtimeException.Kind.NETWORK -> CallMsg.VOICE_CONNECTION_UNAVAILABLE()
-            VolcRealtimeException.Kind.BACKPRESSURE -> CallMsg.VOICE_BACKPRESSURE()
-            else -> CallMsg.VOICE_SERVICE_STOPPED()
-        })
+        w.stopReason.record(voiceStopReason(e.kind))
     } catch (e: VoiceModelError) {
         debugMediaException(w, e)
-        w.stopReason.record(when (e.category) {
-            VoiceErrorCategory.AUTH_FAILED -> CallMsg.VOICE_AUTH_REJECTED()
-            VoiceErrorCategory.RATE_LIMITED -> CallMsg.VOICE_QUOTA_REACHED()
-            VoiceErrorCategory.TIMEOUT, VoiceErrorCategory.NETWORK -> CallMsg.VOICE_CONNECTION_UNAVAILABLE()
-            else -> CallMsg.VOICE_SERVICE_STOPPED()
-        })
+        w.stopReason.record(voiceStopReason(e.category))
     } catch (e: Exception) {
         debugMediaException(w, e)
         if (w.mediaStage == MediaStage.SHELL_OPEN || w.mediaStage == MediaStage.PCM_BRIDGE) w.audioFailed = true

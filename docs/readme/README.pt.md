@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5295b43dceb0 -->
+<!-- translated-from: README.md @ 4826ee1853c8 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -153,7 +153,7 @@ A lista completa está na seção [And more](../../README.md#and-more) do README
 
 A lista completa de provedores predefinidos, e os tipos de API a que a opção "Personalizado" se conecta, está na seção [And more](../../README.md#and-more) do README em inglês e se atualiza automaticamente a partir do código.
 
-Você também pode dispensar a chave e entrar com uma conta do ChatGPT (Plus / Pro), xAI / Grok ou OpenRouter. Os passos para adicionar um modelo, e o que saber sobre cada tipo de login, estão em [modelos e login](../models.en.md).
+Você também pode dispensar a chave e entrar com uma conta do ChatGPT (Go / Plus / Pro / Business), xAI / Grok ou OpenRouter. Os passos para adicionar um modelo, e o que saber sobre cada tipo de login, estão em [modelos e login](../models.en.md).
 
 </details>
 

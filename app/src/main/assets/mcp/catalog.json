@@ -2288,6 +2288,58 @@
    "endpoint": "https://mcp.mux.com/mcp"
   },
   {
+   "id": "magic-hour",
+   "name": "Magic Hour",
+   "summary": {
+    "en": "Generate and edit images",
+    "zh": "生成和编辑图像",
+    "zh-Hant": "生成和編輯影像",
+    "ar": "إنشاء الصور وتحريرها",
+    "fa": "تولید و ویرایش تصاویر",
+    "ja": "画像の生成と編集",
+    "ko": "이미지 생성 및 편집",
+    "es": "Generar y editar imágenes",
+    "pt": "Gerar e editar imagens",
+    "ru": "Генерация и редактирование изображений",
+    "id": "Membuat dan mengedit gambar",
+    "tr": "Görüntü oluşturma ve düzenleme",
+    "vi": "Tạo và chỉnh sửa hình ảnh",
+    "ug": "رەسىم ھاسىل قىلىش ۋە تەھرىرلەش",
+    "ug-Latn": "Resim hasil qilish we tehrirlesh"
+   },
+   "category": "media",
+   "transport": "streamable-http",
+   "auth": "fields",
+   "officialSource": "https://docs.magichour.ai/integration/model-context-protocol",
+   "endpoint": "https://mcp.magichour.ai/?profile=core",
+   "fields": [
+    {
+     "id": "api_key",
+     "label": {
+      "en": "API Key",
+      "zh": "API 密钥",
+      "zh-Hant": "API 金鑰",
+      "ar": "مفتاح API",
+      "fa": "کلید API",
+      "ja": "API キー",
+      "ko": "API 키",
+      "es": "Clave de API",
+      "pt": "Chave de API",
+      "ru": "Ключ API",
+      "id": "Kunci API",
+      "tr": "API anahtarı",
+      "vi": "Khóa API",
+      "ug": "API ئاچقۇچى",
+      "ug-Latn": "API achquchi"
+     },
+     "secret": true,
+     "required": true,
+     "target": "bearer",
+     "name": ""
+    }
+   ]
+  },
+  {
    "id": "mapbox",
    "name": "Mapbox",
    "summary": {

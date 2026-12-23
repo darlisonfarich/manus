@@ -199,6 +199,11 @@ class ContextCompressor(
         val perStep = if (calls == 0) 0 else (notes / calls).coerceIn(NOTE_STEP_MIN, NOTE_STEP_MAX)
         val noted = if (calls == 0) 0 else minOf(calls, notes / perStep)
         var ordinal = 0
+        // 最近一次 phone_collect 那一轮折叠时原样保留(从未缩短的完整历史取):它读完的整张列表压缩后还在,模型不必重读;
+        // 只留最近一次;模型报超长的狠压缩照旧折
+        val lastCollect = if (aggressive || full.size != pruned.size) -1 else (0 until before).lastOrNull { k ->
+            tools.verb(rounds[k].first().parts.firstActionCall()?.name) == Verb.Collect
+        } ?: -1
         // 每段连续折叠的往返各得一条摘要,放在这一段原来的位置;中间保留的往返把段隔开
         var block: MutableList<String>? = null
         var blockAt = 0
@@ -214,6 +219,11 @@ class ContextCompressor(
             // 按真正执行的动作判断要不要保留,否则会把这轮连同用户回答一起折掉。
             val call = round.first().parts.firstActionCall()
             val withNote = call != null && ordinal++ >= calls - noted
+            if (k == lastCollect) {
+                closeBlock()
+                out += full.subList(start, end)
+                return@forEachIndexed
+            }
             if (tools.verb(call?.name) in PINNED_VERBS || (anchor >= 0 && k >= anchor && screenRounds[k] != ScreenKind.NONE)) {
                 closeBlock()
                 out += round

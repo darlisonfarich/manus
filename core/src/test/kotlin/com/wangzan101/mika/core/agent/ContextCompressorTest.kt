@@ -128,6 +128,17 @@ class ContextCompressorTest {
         assertTrue(s, "Step 1 phone_tap(按钮1) → applied" in s && "Step 28 phone_tap(按钮28) → applied" in s && "Step 29" !in s)
     }
 
+    @Test fun keepsTheLatestCollectRoundWhole() {
+        val rows = (1..60).joinToString(",") { "\"第${it}行 12月${it % 28 + 1}日\"" }
+        val older = round("phone_collect", "{}", "{\"ok\":true,\"rows\":[\"旧列表\"],\"pad\":\"$pad\"}")
+        val latest = round("phone_collect", "{}", "{\"ok\":true,\"complete\":true,\"rows\":[$rows]}")
+        val h = head + older + taps(5) + latest + taps(40)
+        val c = ContextCompressor(TOOLS).compress(h, contextTokens = justOver(h))
+        assertTrue("最近一次 collect 那一轮原样还在", c.messages.containsAll(latest))
+        assertTrue("第 60 行读到的字还在", c.messages.any { m -> m.parts.any { it is Part.ToolResult && "第60行" in it.content } })
+        assertTrue("更早的 collect 照旧折掉", !c.messages.containsAll(older))
+    }
+
     @Test fun keepsTheAskUserRoundEvenWhenATaskProgressCallComesFirst() {
         // #714 lets a round carry a task_progress call ahead of the one action that
         // actually runs. The compressor must judge the round by that action, not

@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5295b43dceb0 -->
+<!-- translated-from: README.md @ 4826ee1853c8 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -153,7 +153,7 @@ Daftar lengkapnya ada di bagian [And more](../../README.md#and-more) README baha
 
 Daftar lengkap penyedia bawaan, serta jenis API yang bisa dihubungkan lewat opsi "Kustom" (Custom), ada di bagian [And more](../../README.md#and-more) README bahasa Inggris dan diperbarui otomatis dari kode sumber.
 
-Anda juga bisa tidak memakai kunci dan masuk dengan akun ChatGPT (Plus / Pro), xAI / Grok, atau OpenRouter. Langkah menambahkan model, dan hal yang perlu diketahui tentang setiap cara masuk, ada di [model dan cara masuk](../models.en.md).
+Anda juga bisa tidak memakai kunci dan masuk dengan akun ChatGPT (Go / Plus / Pro / Business), xAI / Grok, atau OpenRouter. Langkah menambahkan model, dan hal yang perlu diketahui tentang setiap cara masuk, ada di [model dan cara masuk](../models.en.md).
 
 </details>
 

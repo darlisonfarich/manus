@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5295b43dceb0 -->
+<!-- translated-from: README.md @ 4826ee1853c8 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -153,7 +153,7 @@ Danh sách đầy đủ nằm trong mục [And more](../../README.md#and-more) c
 
 Danh sách đầy đủ các nhà cung cấp có sẵn và các loại API mà tùy chọn "Custom" (Tùy chỉnh) kết nối được nằm trong mục [And more](../../README.md#and-more) của README tiếng Anh, tự cập nhật từ mã nguồn.
 
-Bạn cũng có thể bỏ qua khóa và đăng nhập bằng tài khoản ChatGPT (Plus / Pro), xAI / Grok hoặc OpenRouter. Các bước thêm một mô hình, và những điều cần biết về từng cách đăng nhập, nằm trong [mô hình và đăng nhập](../models.en.md).
+Bạn cũng có thể bỏ qua khóa và đăng nhập bằng tài khoản ChatGPT (Go / Plus / Pro / Business), xAI / Grok hoặc OpenRouter. Các bước thêm một mô hình, và những điều cần biết về từng cách đăng nhập, nằm trong [mô hình và đăng nhập](../models.en.md).
 
 </details>
 

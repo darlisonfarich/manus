@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5295b43dceb0 -->
+<!-- translated-from: README.md @ 4826ee1853c8 -->
 
 <div align="center">
 
@@ -154,7 +154,7 @@
 
 內建的服務商預設和「自定義」能接的介面類型，完整清單見英文版 README 的 [And more](../../README.md#and-more) 一節，會隨程式碼自動更新。
 
-也可以不填 Key：用 ChatGPT（Plus / Pro）、xAI / Grok、OpenRouter 帳號登入。新增模型的步驟和各家登入的注意事項見[模型與登入](../models.md)。
+也可以不填 Key：用 ChatGPT（Go / Plus / Pro / Business）、xAI / Grok、OpenRouter 帳號登入。新增模型的步驟和各家登入的注意事項見[模型與登入](../models.md)。
 
 </details>
 

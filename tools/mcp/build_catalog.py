@@ -403,6 +403,8 @@ SERVICES = [
     # media & maps
     remote("cloudinary", "Cloudinary", "media", "https://asset-management.mcp.cloudinary.com/mcp", "https://cloudinary.com/documentation/cloudinary_llm_mcp", "media"),
     remote("mux", "Mux", "media", "https://mcp.mux.com/mcp", "https://www.mux.com/docs/integrations/mcp-server", "media"),
+    remote("magic-hour", "Magic Hour", "media", "https://mcp.magichour.ai/?profile=core", "https://docs.magichour.ai/integration/model-context-protocol", "media",
+           auth="fields", fields=BEARER_KEY),
     remote("mapbox", "Mapbox", "maps", "https://mcp.mapbox.com/mcp", "https://docs.mapbox.com/api/guides/mcp-server/", "maps"),
 ]
 

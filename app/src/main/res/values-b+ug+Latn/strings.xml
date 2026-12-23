@@ -191,9 +191,9 @@
     <string name="star_feat_web">Tor körüsh</string>
     <string name="star_feat_code">Kod ijra qilish</string>
     <string name="star_feat_media">Resim we sin</string>
-    <string name="star_feat_call">Tëlëfon qilish</string>
+    <string name="star_feat_call">Tëlëfon\'gha jawab bërish we tëlëfon qilish</string>
     <string name="star_feat_data">Tëlëfon sanliq melumati</string>
-    <string name="star_ask">Siz bergen Star tëximu köp kishining Mukani tépishigha yardem qilidu, shundaqla bizni dawamlashturushqa küch bëridu.</string>
+    <string name="star_ask">Siz bergen Star tëximu köp kishining Mukani tëpishigha yardem qilidu, shundaqla bizni dawamlashturushqa küch bëridu.</string>
     <string name="star_go_github">GitHub da Star bërish</string>
     <string name="star_done">Star bërip boldum</string>
     <string name="star_later">Këyinrek</string>

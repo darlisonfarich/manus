@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5295b43dceb0 -->
+<!-- translated-from: README.md @ 4826ee1853c8 -->
 
 <div align="center">
 
@@ -154,7 +154,7 @@
 
 内蔵のプロバイダープリセットと、「Custom」で接続できる API の種類は、英語版 README の [And more](../../README.md#and-more) に一覧があり、コードに合わせて自動で更新されます。
 
-API キーなしで、ChatGPT（Plus / Pro）、xAI / Grok、OpenRouter のアカウントでログインすることもできます。モデルの追加手順や、各サービスでログインするときの注意点は[モデルとログイン](../models.en.md)にまとめています。
+API キーなしで、ChatGPT（Go / Plus / Pro / Business）、xAI / Grok、OpenRouter のアカウントでログインすることもできます。モデルの追加手順や、各サービスでログインするときの注意点は[モデルとログイン](../models.en.md)にまとめています。
 
 </details>
 

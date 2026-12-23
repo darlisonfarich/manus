@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5295b43dceb0 -->
+<!-- translated-from: README.md @ 4826ee1853c8 -->
 
 <div align="center">
 
@@ -154,7 +154,7 @@ La lista completa está en la sección [And more](../../README.md#and-more) del 
 
 Los proveedores predefinidos y los tipos de API a los que se puede conectar con «Custom» aparecen en la sección [And more](../../README.md#and-more) del README en inglés, que se actualiza sola a partir del código.
 
-También puedes prescindir de la clave e iniciar sesión con una cuenta de ChatGPT (Plus / Pro), xAI / Grok u OpenRouter. Los pasos para añadir un modelo y lo que conviene saber de cada inicio de sesión están en [modelos e inicio de sesión](../models.en.md).
+También puedes prescindir de la clave e iniciar sesión con una cuenta de ChatGPT (Go / Plus / Pro / Business), xAI / Grok u OpenRouter. Los pasos para añadir un modelo y lo que conviene saber de cada inicio de sesión están en [modelos e inicio de sesión](../models.en.md).
 
 </details>
 
