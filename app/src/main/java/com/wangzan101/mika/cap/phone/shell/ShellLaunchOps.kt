@@ -12,6 +12,7 @@ import android.content.pm.ResolveInfo
 import android.net.Uri
 import android.os.Build
 import android.os.SystemClock
+import android.util.Log
 import android.os.Bundle
 import android.os.UserHandle
 import android.os.UserManager
@@ -212,7 +213,7 @@ internal fun ShellService.recentRows(userId: Int): List<VirtualLaunchGuard.Recen
 /** Dump de prova antes/durante/depois: taskId/display/user + recentes, com relogio. */
 internal fun ShellService.logTaskDump(phase: String, packageName: String, userId: Int,
     rows: List<VirtualLaunchGuard.Row>, recents: List<VirtualLaunchGuard.RecentRow>) {
-    MikaLog.i(TAG, "taskdump phase=$phase t=${SystemClock.elapsedRealtime()} pkg=$packageName user=$userId " +
+    Log.i(TAG, "taskdump phase=$phase t=${SystemClock.elapsedRealtime()} pkg=$packageName user=$userId " +
         "tasks=${rows.map { "${it.taskId}@d${it.displayId}/u${it.userId}/v${it.visible}" }} " +
         "recents=${recents.filter { it.packageName == packageName }.map { "${it.taskId}/u${it.userId}" }}")
 }
