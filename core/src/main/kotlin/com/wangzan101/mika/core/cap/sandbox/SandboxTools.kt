@@ -159,8 +159,7 @@ internal class SandboxTools(
             fail(e.code, e.message ?: e.code, e.recoverable)
         }
         // 任务中途用户在设置里开关了联网:下一个沙箱工具的结果里说一句,模型别按旧的状态做
-        val before = lastNetwork
-        lastNetwork = ready.network
+        val before = synchronized(this) { lastNetwork.also { lastNetwork = ready.network } }
         if (before == null || before == ready.network) return result
         val note = if (ready.network) NOTE_NETWORK_ON else NOTE_NETWORK_OFF
         return ToolExecution(JsonObject(result.content + ("networkNote" to JsonPrimitive(note))), changed = result.changed,

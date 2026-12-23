@@ -195,14 +195,14 @@ class ContextCompressor(
 
         val out = ArrayList<Message>(pruned.subList(0, starts.first()))
         // 要点预算平分给折叠的各步;步数多到每步分不到 [NOTE_STEP_MIN] 时,只给最近的那些步写要点
-        val calls = (0 until before).count { rounds[it].first().parts.firstActionCall() != null }
+        val calls = (0 until before).count { rounds[it].first().parts.actionCalls().isNotEmpty() }
         val perStep = if (calls == 0) 0 else (notes / calls).coerceIn(NOTE_STEP_MIN, NOTE_STEP_MAX)
         val noted = if (calls == 0) 0 else minOf(calls, notes / perStep)
         var ordinal = 0
         // 最近一次 phone_collect 那一轮折叠时原样保留(从未缩短的完整历史取):它读完的整张列表压缩后还在,模型不必重读;
         // 只留最近一次;模型报超长的狠压缩照旧折
         val lastCollect = if (aggressive || full.size != pruned.size) -1 else (0 until before).lastOrNull { k ->
-            tools.verb(rounds[k].first().parts.firstActionCall()?.name) == Verb.Collect
+            tools.verb(rounds[k].first().parts.actionCalls().firstOrNull()?.name) == Verb.Collect
         } ?: -1
         // 每段连续折叠的往返各得一条摘要,放在这一段原来的位置;中间保留的往返把段隔开
         var block: MutableList<String>? = null
@@ -215,9 +215,9 @@ class ContextCompressor(
         starts.takeWhile { it < cut }.forEachIndexed { k, start ->
             val end = starts.getOrElse(k + 1) { pruned.size }
             val round = pruned.subList(start, end)
-            // 一轮最多执行一个动作,但误写成调用的 task_progress 可能排在它前面:
-            // 按真正执行的动作判断要不要保留,否则会把这轮连同用户回答一起折掉。
-            val call = round.first().parts.firstActionCall()
+            // 进度可能在动作之前,混合回复里首个动作以外的调用会被跳过。
+            val actions = round.first().parts.actionCalls()
+            val call = actions.firstOrNull()
             val withNote = call != null && ordinal++ >= calls - noted
             if (k == lastCollect) {
                 closeBlock()
@@ -232,7 +232,10 @@ class ContextCompressor(
             val lines = block ?: mutableListOf<String>().also { block = it; blockAt = out.size }
             out += round.filter { isPinnedContext(it) || it.author == Author.User }.map(ContextBuilder::withoutRuntimeState)
             if (call != null) {
-                lines += line(k + 1, call, round)
+                val skipped = round.flatMap { it.parts }.filterIsInstance<Part.ToolResult>()
+                    .filter { it.isError && parse(it.content)?.get("error") == JsonPrimitive("parallel_tool_call_skipped") }
+                    .map { it.callId }.toSet()
+                for (action in actions) if (action.id !in skipped) lines += line(k + 1, action, round)
                 if (withNote) lines += note(full.subList(start, end), perStep)
                 folded++
             }
