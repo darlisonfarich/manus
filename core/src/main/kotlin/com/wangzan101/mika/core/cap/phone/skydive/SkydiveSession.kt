@@ -1,17 +1,7 @@
 package com.wangzan101.mika.core.cap.phone.skydive
 
-import com.wangzan101.mika.core.model.HttpSupport
+import com.wangzan101.mika.core.screen.uistate.ActionResult
 import com.wangzan101.mika.core.screen.uistate.ScreenPort
-import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.channels.ClosedReceiveChannelException
-import kotlinx.coroutines.withTimeoutOrNull
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
-import okhttp3.MediaType.Companion.toMediaType
-import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
 
 /** 一次 Skydive 会话怎么结束的。 */
 enum class SkydiveEnd {
@@ -23,7 +13,7 @@ enum class SkydiveEnd {
     Closed,
     /** 服务端报错(额度、参数……),见 [SkydiveOutcome.error]。 */
     Failed,
-    /** 403:这个账号的套餐用不了 Skydive。 */
+    /** 403:ChatGPT 拒绝了。可能是账号没有 Skydive 权限,也可能是 [SkydiveProtocol.CLIENT_VERSION] 太旧,应答里分不出来。 */
     NotEligible,
     /** 没登录或登录失效。 */
     SignInNeeded,
@@ -42,6 +32,8 @@ data class SkydiveOutcome(
     val error: String? = null,
     val sessionId: String? = null,
     val elapsedMs: Long = 0,
+    /** 启动前就绪手机屏失败(如 phone_unavailable);非空时 [SkydiveOperate] 按普通手机动作的不可用语义返回。 */
+    val screenFailure: ActionResult.Failed? = null,
 ) {
     companion object { const val MAX_LOG = 40 }
 }
@@ -63,75 +55,36 @@ class SkydiveSession(
         var executed = 0
         var failed = 0
         val said = StringBuilder()
-        val others = linkedSetOf<String>()
-        fun outcome(end: SkydiveEnd, error: String? = null, id: String? = null) = SkydiveOutcome(
-            end, log.toList(), executed, failed, said.toString().trim().take(MAX_SAID), others, error, id, now() - started,
-        )
-
-        val creds = try {
-            port.credentials()
-        } catch (e: SkydiveSignInNeeded) {
-            return outcome(SkydiveEnd.SignInNeeded, e.message)
+        val conn = when (val c = SkydiveConnection.open(port, screen, model, url, now)) {
+            is Connected.Failed -> return SkydiveOutcome(c.end, emptyList(), 0, 0, error = c.detail, sessionId = c.sessionId, elapsedMs = now() - started, screenFailure = c.screenFailure)
+            is Connected.Ok -> c.connection
         }
-        // 先读一次屏:手机屏还没建时建起来,也拿到屏幕大小
-        val snap = screen.peek()
-        port.open().use { link ->
-            val ok = when (val h = skydiveHandshake(port, link, creds, model, url)) {
-                null -> return outcome(SkydiveEnd.Failed, "bad_handshake_response")
-                is Handshake.Refused -> return outcome(h.end, h.detail)
-                is Handshake.Ok -> h
-            }
-            val sessionId = ok.sessionId
-            link.accept(ok.answer)
-            if (!link.awaitOpen(OPEN_TIMEOUT_MS)) return outcome(SkydiveEnd.Closed, "data_channel_not_open", sessionId)
-            val driver = SkydiveDriver(screen, link.videoWidth, link.videoHeight, snap.width.coerceAtLeast(1), snap.height.coerceAtLeast(1))
+        fun outcome(end: SkydiveEnd, error: String? = null) = SkydiveOutcome(
+            end, log.toList(), executed, failed, said.toString().trim().take(MAX_SAID), conn.otherEvents, error, conn.sessionId, now() - started,
+        )
+        conn.use {
             // 先说明这是手机(和实时操控页同一条说明),再交代要做的事
-            link.send(SkydiveProtocol.textAppend(SkydiveProtocol.PHONE_PRIMER + "\n\n" + goal))
+            conn.say(SkydiveProtocol.phonePrimer(port.launcher != null) + "\n\n" + goal)
             val deadline = started + maxMs
             while (true) {
                 val left = deadline - now()
-                if (left <= 0) return outcome(SkydiveEnd.TimedOut, id = sessionId)
-                val text = try {
-                    withTimeoutOrNull(left) { link.messages.receive() } ?: return outcome(SkydiveEnd.TimedOut, id = sessionId)
-                } catch (e: ClosedReceiveChannelException) {
-                    return outcome(SkydiveEnd.Closed, "connection_closed", sessionId)
-                }
-                when (val ev = SkydiveProtocol.parse(text)) {
-                    is ServerEvent.Commands -> {
-                        var stop = false
-                        val results = ev.commands.map { p ->
-                            if (p.command == Command.Stop) stop = true
-                            val code = try {
-                                driver.execute(p.command, now)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                "error_${e.javaClass.simpleName}".take(60)
-                            }
+                if (left <= 0) return outcome(SkydiveEnd.TimedOut)
+                when (val ev = conn.next(left)) {
+                    is Inbound.Commands -> {
+                        val stop = conn.execute(ev.commands, after = { c, code ->
                             if (code == null) executed++ else failed++
-                            describe(p.command, driver, code)?.let { line ->
+                            describe(c, conn.driver, code)?.let { line ->
                                 log.addLast(line)
                                 while (log.size > SkydiveOutcome.MAX_LOG) log.removeFirst()
                                 onAction(line)
                             }
-                            CommandResult(p.id, code == null, now(), code)
-                        }
-                        if (results.isNotEmpty()) link.send(SkydiveProtocol.results(results))
-                        if (stop) return outcome(SkydiveEnd.Done, id = sessionId)
+                        })
+                        if (stop) return outcome(SkydiveEnd.Done)
                     }
-                    is ServerEvent.Error -> {
-                        val detail = listOfNotNull(ev.code, ev.message).joinToString(": ").take(300)
-                        if (ev.code == "rate_limit_exceeded" || ev.code == "usage_limit_reached" || ev.code == "insufficient_quota") {
-                            return outcome(SkydiveEnd.Failed, detail, sessionId)
-                        }
-                        others += "error:${ev.code}"
-                    }
-                    ServerEvent.Closed -> return outcome(SkydiveEnd.Closed, "server_closed", sessionId)
-                    is ServerEvent.Other -> {
-                        if (ev.type.isNotEmpty()) others += ev.type
-                        skydiveSpokenText(ev.raw)?.let { said.append(it) }
-                    }
-                    ServerEvent.SessionCreated, ServerEvent.InputAccepted, is ServerEvent.Safety -> Unit
+                    is Inbound.Ended -> return outcome(ev.end, ev.detail)
+                    is Inbound.Said -> said.append(ev.text)
+                    Inbound.Quiet -> return outcome(SkydiveEnd.TimedOut)
+                    Inbound.Ignored -> Unit
                 }
             }
         }
@@ -141,7 +94,9 @@ class SkydiveSession(
         val (x, y) = d.toScreen(d.cursorX, d.cursorY)
         val line = when (c) {
             is Command.Click -> "tap ($x,$y)"
-            is Command.Release -> "swipe to ($x,$y)"
+            is Command.Release -> if (d.releasedDrag) "swipe to ($x,$y)" else return null
+            is Command.Hotkey -> "hotkey ${c.name}"
+            is Command.Hold -> "hold ${c.key}"
             is Command.Scroll -> "scroll at ($x,$y) by (${c.dx?.value?.toInt() ?: 0},${c.dy?.value?.toInt() ?: 0})"
             is Command.Text -> "type ${c.text.length} chars"
             is Command.Press -> "key ${c.key}"
@@ -155,7 +110,6 @@ class SkydiveSession(
     }
 
     companion object {
-        const val OPEN_TIMEOUT_MS = 15_000L
         const val MAX_SAID = 2000
     }
 }

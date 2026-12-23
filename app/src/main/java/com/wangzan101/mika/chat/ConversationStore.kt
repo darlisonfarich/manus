@@ -700,7 +700,7 @@ class ConversationStore private constructor(
 
     @Synchronized internal fun pendingMainChoice(id: String?): ModelChoice? = pendingSettings[id]?.main
 
-    /** 未物化对话暂存的整份设置（主模型、思考档位）；没有为 null。 */
+    /** 未物化对话暂存的整份设置；没有为 null。 */
     @Synchronized internal fun pendingSettings(id: String?): ConversationSettings? = pendingSettings[id]
 
     @Synchronized internal fun setPendingSettings(id: String?, settings: ConversationSettings) {
@@ -761,7 +761,10 @@ class ConversationStore private constructor(
                 else -> null
             }
         }
-        ConversationSettings(main, str(o, "effort")?.takeIf(String::isNotEmpty))
+        ConversationSettings(
+            main, str(o, "effort")?.takeIf(String::isNotEmpty),
+            autoRead = str(o, "autoRead")?.toBooleanStrictOrNull(),
+        )
     }.getOrDefault(ConversationSettings())
 
     /**
@@ -788,6 +791,7 @@ class ConversationStore private constructor(
                         })
                     }
                     settings.effort?.let { put("effort", it) }
+                    settings.autoRead?.let { put("autoRead", it) }
                 }
                 AtomicFiles.write(f, json.toString(), durable = false)
                 true

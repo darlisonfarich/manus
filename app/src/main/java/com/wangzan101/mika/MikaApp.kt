@@ -462,6 +462,17 @@ class MikaApp : Application(), WebOwner, SandboxOwner, TaskEnvironment.Owner, Ph
     val selfUi = com.wangzan101.mika.self.SelfUi()
 
     /** 更新镜像:用户可增删改排序;检查更新和下载都按它走,官方 GitHub 始终兜底。 */
+    /** Skydive 握手报的客户端版本;官方地址问不到时走和检查更新同一份镜像。 */
+    val skydiveVersions: com.wangzan101.mika.core.cap.phone.skydive.SkydiveClientVersions by lazy {
+        val prefs = getSharedPreferences("skydive_client", MODE_PRIVATE)
+        val official = com.wangzan101.mika.core.cap.phone.skydive.SkydiveProtocol.CLIENT_VERSION_URL
+        com.wangzan101.mika.core.cap.phone.skydive.SkydiveClientVersions(
+            ProviderStore.shortHttp,
+            urls = { (listOf(official) + com.wangzan101.mika.about.UpdateMirrors.candidates(official, updateMirrors.snapshot())).distinct() },
+            load = { prefs.getString("version", null) },
+            save = { prefs.edit().putString("version", it).apply() },
+        )
+    }
     val updateMirrors: com.wangzan101.mika.about.UpdateMirrorStore by lazy {
         com.wangzan101.mika.about.UpdateMirrorStore(java.io.File(filesDir, com.wangzan101.mika.about.UpdateMirrorStore.FILE))
     }

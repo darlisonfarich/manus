@@ -266,7 +266,7 @@ adb shell ps -A -o USER,PID,NAME | grep -i mika
 
 ## 第 8 步：添加模型
 
-告诉用户：在 Mika 里打开 设置 › 模型，添加一个服务商并填入自己的 API Key，点「测试并保存」；或者在添加服务商目录上方点「用账号登录」→ ChatGPT →「使用 ChatGPT 继续」，用 ChatGPT 账号登录（需要 Plus 或 Pro）。
+告诉用户：在 Mika 里打开 设置 › 模型，添加一个服务商并填入自己的 API Key，点「测试并保存」；或者在添加服务商目录上方点「用账号登录」→ ChatGPT →「使用 ChatGPT 继续」，用 ChatGPT 账号登录（需要 Go、Plus、Pro 或 Business；Business 要管理员允许在其他 App 使用套餐）。
 
 **这一步完全由用户在手机上操作。** 不要索要 Key，不要通过 adb 输入或发送 Key。
 

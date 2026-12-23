@@ -463,7 +463,7 @@ private fun Dock(state: SkydiveLive.State?, paused: Boolean, onKeyboard: () -> U
     val micOn by SkydiveController.mic.collectAsState()
     val mine by SkydiveController.micLevel.collectAsState()
     val theirs by SkydiveController.speakLevel.collectAsState()
-    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> if (ok) SkydiveController.setMic(true) }
+    val ask = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok -> if (ok) SkydiveController.setMic(context, true) }
     val working = state is SkydiveLive.State.Working
     val connecting = !paused && (state == null || state == SkydiveLive.State.Connecting)
     val needMic = !paused && !connecting && !micOn &&

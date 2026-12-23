@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5d9a4462343b -->
+<!-- translated-from: README.md @ 5295b43dceb0 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -77,7 +77,7 @@ Você também pode dizer:
 - **Web**: "Veja o que as pessoas dizem sobre estes fones e resuma prós e contras", "Baixe o PDF deste artigo e traduza para o português" <sub>(um navegador embutido de nível desktop que continua conectado, faz downloads e uploads)</sub>
 - **Arquivos**: "Transcreva esta gravação e transforme em ata de reunião", "Junte as tabelas destas capturas de tela em uma planilha do Excel" <sub>(cada conversa tem uma sandbox Linux que executa Python, Node e shell)</sub>
 - **Criar**: envie uma foto, "troque o fundo por uma praia"; "faça um vídeo de 5 segundos com esta foto" <sub>(imagens com OpenAI ou Gemini, vídeos com Volcengine Ark Seedance ou OpenAI, tudo com a sua própria chave)</sub>
-- **Ligações**: "Ligue para o técnico e pergunte a que horas ele pode vir consertar o ar-condicionado amanhã"; depois da ligação, rascunhe uma mensagem de acompanhamento <sub>(modo Padrão: reconhecimento de voz → seu modelo de chat → síntese de voz, com qualquer modelo; ou Tempo real com OpenAI Realtime ou Volcengine Ark Doubao)</sub>
+- **Ligações**: "Ligue para o técnico e pergunte a que horas ele pode vir consertar o ar-condicionado amanhã"; depois da ligação, rascunhe uma mensagem de acompanhamento <sub>(modo Padrão: reconhecimento de voz → seu modelo de chat → síntese de voz, com qualquer modelo; ou Tempo real com OpenAI Realtime, Volcengine Ark Doubao ou Google Gemini Live)</sub>
 - **Dados do celular**: "Passe a reunião de amanhã para as 4 e mande SMS para todos os convidados", "Qual era aquele código de verificação de agora há pouco?", "Ative o Não perturbe e desative amanhã às 7"
 - **Automação**: "Faça meus check-ins diários nestes apps de compras, e daqui pra frente todo dia às 8", "Me avise quando isto baixar mais de R$ 250"
 - **Miniapps**: "Faça um registro de quanta água eu bebo", "Quanta água eu bebi esta semana?" <sub>(pequenas ferramentas que o Mika cria no chat, cada uma com seus próprios dados e tela; tarefas agendadas e lembretes também podem registrar nelas)</sub>

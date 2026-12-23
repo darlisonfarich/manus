@@ -14,6 +14,7 @@ import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.cap.phone.a11y.injectClick
 import com.wangzan101.mika.cap.phone.a11y.SystemPickers
 import com.wangzan101.mika.cap.phone.a11y.breadthFirst
 import com.wangzan101.mika.cap.phone.a11y.selfAndAncestors
@@ -275,5 +276,8 @@ internal object WirelessPairingNavigator {
     private fun AccessibilityNodeInfo.canScrollForward(): Boolean =
         actionList.any { it.id == AccessibilityNodeInfo.ACTION_SCROLL_FORWARD }
 
-    private fun AccessibilityNodeInfo.runAction(action: Int): Boolean = runCatching { performAction(action) }.getOrDefault(false)
+    private fun AccessibilityNodeInfo.runAction(action: Int): Boolean = runCatching {
+        if (action == AccessibilityNodeInfo.ACTION_CLICK) injectClick(Display.DEFAULT_DISPLAY)
+        else performAction(action)
+    }.getOrDefault(false)
 }

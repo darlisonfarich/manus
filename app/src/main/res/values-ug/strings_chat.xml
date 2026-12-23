@@ -292,6 +292,11 @@
     <string name="chat_audio">ئۈن</string>
     <string name="chat_audio_play">قويۇش</string>
     <string name="chat_audio_stop">توختىتىش</string>
+    <string name="chat_auto_read">بۇ سۆھبەتتە ئاپتوماتىك ئوقۇش</string>
+    <string name="chat_auto_read_default">كۆڭۈلدىكى تەڭشەككە ئەگىشىش</string>
+    <string name="chat_auto_read_on">ئېچىش</string>
+    <string name="chat_auto_read_off">تاقاش</string>
+    <string name="chat_stop_reading">ئوقۇشنى توختىتىش</string>
     <string name="plus_clipboard">چاپلاش تاختىسى</string>
     <string name="plus_sub_teach">بىر قېتىم قىلىپ كۆرسىتىپ، ئۇنىڭغا ئۆگىتىڭ</string>
     <string name="plus_skills_empty">تېخى شەخسىي ماھارەت يوق. مۇكا مۇۋەپپەقىيەتلىك تاماملانغان ۋەزىپىلەردىن ئۆگەنگەن ماھارەتلەر بۇ يەردە كۆرۈنىدۇ.</string>

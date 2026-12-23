@@ -20,6 +20,13 @@ internal fun canRetryAt(exchanges: List<Exchange>, turn: Int, blocked: Boolean):
 private fun turnOf(key: String, prefix: String): Int? =
     if (key.startsWith(prefix)) key.removePrefix(prefix).toIntOrNull() else null
 
+/** 只认这条回答自己的完成状态，后面还有任务在跑也能读。 */
+internal fun readableReply(exchanges: List<Exchange>, key: String): Boolean {
+    val turn = turnOf(key, "r") ?: return false
+    val done = exchanges.getOrNull(turn)?.status as? ExchangeStatus.Done ?: return false
+    return done.answer.isNotBlank()
+}
+
 /**
  * 长按的这条消息能不能作为分支点:只有 Mika 的回答(`r<轮次>`)且 [canBranchAt] 成立时返回轮次,否则 null。
  * 用户的话、插话、状态卡、过程行都不算。

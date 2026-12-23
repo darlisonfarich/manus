@@ -8,8 +8,8 @@
     <string name="skydive_signin_running">ブラウザでログイン中…</string>
     <string name="skydive_signin_note">OpenAI が第三者向けに公開した API ではないため、いつ使えなくなるかわかりません</string>
     <string name="skydive_signin_failed">ログインが完了しませんでした</string>
-    <string name="skydive_noplan_title">ChatGPT がこのアカウントの Skydive 利用を今は許可していません</string>
-    <string name="skydive_noplan_body">今は Skydive の利用枠がないのかもしれません。少し待って再試行するか、別のアカウントを使ってください。</string>
+    <string name="skydive_noplan_title">このアカウントでは Skydive を使えません</string>
+    <string name="skydive_noplan_body">このアカウントではまだ Skydive が開放されていないか、Mika のバージョンが古い可能性があります。Mika を更新して再試行するか、別のアカウントを使ってください。Business アカウントの場合は、サインイン時にシートのあるワークスペースを選んでください。</string>
     <string name="skydive_switch_account">別のアカウントにする</string>
     <string name="skydive_hint">話すか入力すると、Skydive がこの画面で直接操作します</string>
     <string name="skydive_input">Skydive にやることを伝える</string>
@@ -58,7 +58,7 @@
     <string name="skydive_signin_pause">いつでも一時停止、画面に触れれば交代</string>
     <string name="skydive_signin_pause_eg">一時停止中は利用枠を使いません</string>
     <string name="skydive_signin_own">あなたの ChatGPT アカウントを使います</string>
-    <string name="skydive_signin_own_eg">プランは問いません。無料アカウントでも Skydive の枠があれば使えます</string>
+    <string name="skydive_signin_own_eg">Skydive が開放された Pro・Plus・Business アカウントで使えます</string>
     <string name="skydive_signin_retry">もう一度</string>
     <string name="skydive_entry">Mika で ChatGPT の Skydive を使う</string>
     <string name="skydive_entry_new">新着</string>

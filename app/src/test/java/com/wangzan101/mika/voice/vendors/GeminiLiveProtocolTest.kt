@@ -1,6 +1,13 @@
 package com.wangzan101.mika.voice.vendors
 
 import java.util.Base64
+import java.util.concurrent.CopyOnWriteArrayList
+import com.wangzan101.mika.calls.VolcRealtimeEvent
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
@@ -9,6 +16,11 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
+import okhttp3.Protocol
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okio.ByteString
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -18,6 +30,18 @@ import org.junit.Test
 
 /** Frame shapes verified against the live BidiGenerateContent API (2026-12); see PR notes. */
 class GeminiLiveProtocolTest {
+    private class RecordingWebSocket : WebSocket {
+        private val request = Request.Builder().url("https://example.test/live").build()
+        val sent = CopyOnWriteArrayList<String>()
+
+        override fun request() = request
+        override fun queueSize() = 0L
+        override fun send(text: String): Boolean = sent.add(text)
+        override fun send(bytes: ByteString): Boolean = true
+        override fun close(code: Int, reason: String?): Boolean = true
+        override fun cancel() = Unit
+    }
+
     @Test fun setupPutsVoiceUnderGenerationConfigAndEnablesTranscription() {
         val setup = Json.parseToJsonElement(GeminiLiveProtocol.setup("gemini-3.8-live", "prompt", "Kore"))
             .jsonObject["setup"]!!.jsonObject
@@ -105,6 +129,39 @@ class GeminiLiveProtocolTest {
         assertNull(GeminiLiveProtocol.functionCall(buildJsonObject { put("text", "hi") }))
         assertNull(GeminiLiveProtocol.functionCall(buildJsonObject { put("functionCall", buildJsonObject { put("args", 1) }) }))
         assertNull(GeminiLiveProtocol.functionCall(null))
+    }
+
+    @Test fun toolCallCancellationReadsOnlyTheCancelledIds() {
+        val frame = GeminiLiveProtocol.parse("""{"toolCallCancellation":{"ids":["c1","c2",7]}}""")!!
+        assertEquals(listOf("c1", "c2"), GeminiLiveProtocol.toolCallCancellation(frame))
+        assertNull(GeminiLiveProtocol.toolCallCancellation(buildJsonObject { put("serverContent", buildJsonObject {}) }))
+    }
+
+    @Test fun cancelledPendingCallCannotSendAStaleResponseAndOtherCallSurvives() = runBlocking {
+        val session = GeminiLiveSession("model", "Kore", "", emptyList())
+        val socket = RecordingWebSocket()
+        val response = Response.Builder().request(socket.request()).protocol(Protocol.HTTP_1_1)
+            .code(101).message("Switching Protocols").build()
+        val events = Channel<VolcRealtimeEvent>(Channel.UNLIMITED)
+        val collector = launch { session.events.collect { events.send(it) } }
+        try {
+            session.listener.onOpen(socket, response)
+            session.listener.onMessage(socket, """{"setupComplete":{}}""")
+            session.listener.onMessage(socket, """{"toolCall":{"functionCalls":[{"id":"c1","name":"dispatch_task","args":{}},{"id":"c2","name":"open_app","args":{}}]}}""")
+            assertEquals(VolcRealtimeEvent.UserSpeaking, withTimeout(1_000) { events.receive() })
+            assertEquals("c1", (withTimeout(1_000) { events.receive() } as VolcRealtimeEvent.FunctionCall).callId)
+            assertEquals("c2", (withTimeout(1_000) { events.receive() } as VolcRealtimeEvent.FunctionCall).callId)
+
+            session.listener.onMessage(socket, """{"toolCallCancellation":{"ids":["c1"]}}""")
+            assertEquals(setOf("c1"), (withTimeout(1_000) { events.receive() } as VolcRealtimeEvent.ToolCallCancellation).callIds)
+            assertFalse(session.sendToolResult("c1", buildJsonObject { put("ok", true) }))
+            assertTrue(session.sendToolResult("c2", buildJsonObject { put("ok", true) }))
+            assertEquals(1, socket.sent.count { it.contains("\"toolResponse\"") })
+        } finally {
+            session.close()
+            collector.join()
+            events.close()
+        }
     }
 
     @Test fun toolResponseFrameCarriesIdNameAndResult() {

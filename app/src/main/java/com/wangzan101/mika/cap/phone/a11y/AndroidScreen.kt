@@ -168,7 +168,10 @@ class AndroidScreen(
     internal fun treeHash() = capture.treeHash()
 
     suspend fun accessPackages(): List<String?> = capture.accessPackages()
-    suspend fun ensureDisplay() { capture.ensureDisplay() }
+    override suspend fun ensureDisplay(): ActionResult {
+        capture.ensureDisplay()
+        return ActionResult.Ok()
+    }
 
     // 读屏、截图、认字的耗时记进这一步的计时(见 StepTimer;等界面里的不另记)
     override suspend fun snapshot(): ScreenSnapshot = StepTimer.measure(StepTimer.Part.Read) { capture.snapshot() }
@@ -185,7 +188,7 @@ class AndroidScreen(
     override val splashMemory: com.wangzan101.mika.core.screen.uistate.SplashMemory get() = SplashButtons.of(a11y)
     override suspend fun clickSkip(key: Int): Boolean = splash.click(key).also { if (it) markEventClock() }
     override suspend fun pageContent(cap: Int): Int? = splash.content(cap)
-    override suspend fun tapSkip(x: Int, y: Int): Boolean = withContext(Dispatchers.IO) { hasDisplay && tapAt(x, y).also { if (it) markEventClock() } }
+    override suspend fun tapSkip(x: Int, y: Int): Boolean = withContext(Dispatchers.IO) { hasDisplay && tapAt(x, y).sent.also { if (it) markEventClock() } }
     override fun uiChanges(): Flow<Unit> = kotlinx.coroutines.flow.flow {
         if (hasDisplay) emitAll(a11y.eventsFor(displayId).filter { it.eventType and IGNORED_EVENTS == 0 }.map { })
     }
@@ -225,6 +228,7 @@ class AndroidScreen(
     override suspend fun idleScroll(fraction: Double): Boolean = actions.idleScroll(fraction)
     override suspend fun back(): ActionResult = keyed { actions.back() }
     override suspend fun pressKey(keyCode: Int): ActionResult = keyed { actions.pressKey(keyCode) }
+    override suspend fun pressChord(modifiers: Set<com.wangzan101.mika.core.screen.uistate.KeyModifier>, keyCode: Int): ActionResult = keyed { actions.pressChord(modifiers, keyCode) }
 
 
     /** 打字 / 粘贴 / 清空,见 [TextInput]。 */
@@ -330,7 +334,7 @@ class AndroidScreen(
             screenWidth, screenHeight,
             quiet = { q, cap -> eventClock().let { it.mark(); it.awaitQuiet(q, cap) } },
             // 慢拖:按节奏走时末尾减速到停、松手不甩,免得转过头;慢拖拖不动时换成快快划一下
-            drag = { points, slow -> drag(points, if (slow) WHEEL_DRAG_MS else WHEEL_SWIPE_MS, bow = false) },
+            drag = { points, slow -> drag(points, if (slow) WHEEL_DRAG_MS else WHEEL_SWIPE_MS, bow = false).sent },
             ocr = { readVisibleText() },
             imeShown = { textInput.imeBox() != null },
             back = { injectKey(KeyEvent.KEYCODE_BACK) },
@@ -413,11 +417,11 @@ class AndroidScreen(
      */
     internal suspend fun verified(
         relocatedTo: String? = null,
-        fallback: (suspend (EventClock) -> Boolean)? = null,
+        fallback: (suspend (EventClock) -> GestureDelivery)? = null,
         retryWhenUnchanged: Boolean = true,
         /** 这一下落在屏幕上的位置(像素);给了就在粗格子判「没变」后再比一比它周围的一小块画面(见 [spotSettled])。 */
         spot: Pair<Int, Int>? = null,
-        action: suspend () -> Boolean,
+        action: suspend () -> GestureDelivery,
     ): ActionResult {
         spill.lateSpill()?.let { return ActionResult.Failed("opened_elsewhere", spill.hintLateSpill(it.opened)) }
         val beforeTree = treeHash()
@@ -430,17 +434,21 @@ class AndroidScreen(
         val w = spill.armSpillWatch()
         val clock = eventClock()
         clock.mark()
-        val changed = if (StepTimer.measure(StepTimer.Part.Gesture) { action() }) {
+        var delivery = StepTimer.measure(StepTimer.Part.Gesture) { action() }
+        if (delivery == GestureDelivery.BLOCKED) return ActionResult.Failed("action_failed", "The window under the target changed before the touch landed, so nothing was touched. Read the screen again.")
+        val changed = if (delivery.sent) {
             val retry: (suspend () -> Boolean)? = if (backup != null) {
                 {
                     if (!handedOver() && ScreenReader.topPackage(windows()) == beforePkg && textInput.imeBounds() == beforeIme) {
-                        backup(clock)
+                        delivery = backup(clock)
+                        delivery.sent
                     } else false
                 }
             } else null
             awaitChange(clock, beforeTree, beforeFrame, retry)
-        } else if (fallback != null) {
-            if (fallback(clock)) awaitChange(clock, beforeTree, beforeFrame) else null
+        } else if (fallback != null && delivery == GestureDelivery.NOT_SENT) {
+            delivery = fallback(clock)
+            if (delivery.sent) awaitChange(clock, beforeTree, beforeFrame) else null
         } else {
             null
         } ?: return ActionResult.Failed("action_failed")
@@ -449,7 +457,12 @@ class AndroidScreen(
         // 从挪回来的任务里又打开了一个的,一并算进去
         val profile = spill.adoptFromAdopted(w)
         val spilled = spill.takeSpill(w)
-        return ok(changed = changed || settled || spilled?.opened?.pulledBack == true, relocatedTo = relocatedTo, spill = spilled, inProfile = profile)
+        val unconfirmed = delivery == GestureDelivery.UNCONFIRMED
+        return ok(
+            changed = changed || settled || spilled?.opened?.pulledBack == true, relocatedTo = relocatedTo, spill = spilled, inProfile = profile,
+            verification = if (unconfirmed) Verification.UNKNOWN else null,
+            hint = if (unconfirmed) "The gesture may have taken effect. Check the screen before trying again." else null,
+        )
     }
 
     // ---------- 开到用户主屏上的 ----------

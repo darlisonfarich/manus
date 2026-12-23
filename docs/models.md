@@ -99,7 +99,7 @@ Mika 不带模型，用你自己选的模型服务商：填一把 API Key，或�
 | 腾讯云 | 识别（含 8k 电话音质）、朗读 | SecretId、SecretKey |
 | 讯飞 | 识别、朗读 | App ID、API Key、APISecret |
 | OpenAI | 识别、朗读、实时通话 | API Key |
-| Google Gemini | 识别、朗读 | API Key |
+| Google Gemini | 识别、朗读、实时通话 | API Key |
 | Azure Speech | 识别、朗读 | API Key，地域（如 eastasia） |
 | ElevenLabs | 识别、朗读 | API Key |
 | Deepgram | 识别、朗读 | API Key |
@@ -112,7 +112,7 @@ Mika 不带模型，用你自己选的模型服务商：填一把 API Key，或�
 
 在「添加服务商」目录上方点「用账号登录」，弹出的面板里是能登录的三家，点一家先看说明，再去浏览器里登录，登录后回到 Mika，能看到账号、可用的模型，可以直接设为主模型。
 
-- **ChatGPT**（Plus 或 Pro，用你的套餐额度）：点「使用 ChatGPT 继续」，在浏览器里登录。
+- **ChatGPT**（Go、Plus、Pro 或 Business，用你的套餐额度；Business 要工作区管理员在管理后台 › External access 里允许在其他 App 使用套餐。要换账号或工作区，先退出登录再登录）：点「使用 ChatGPT 继续」，在浏览器里登录。
 - **xAI / Grok**（SuperGrok 或 X Premium+ 订阅）：浏览器里打开 xAI 的确认页，核对手机上显示的短码后同意。这项登录借用 xAI 官方命令行工具的公开登录入口，不是 xAI 专门给 Mika 开的，xAI 可能限制这种用法；有的订阅档位登录后仍不能调用（提示 403），那时改用 xAI 的 API Key。
 - **OpenRouter**：OpenRouter 官方给第三方应用的授权。同意后 OpenRouter 给 Mika 一把属于你的 Key（名字是 Mika），用量从你的 OpenRouter 余额里扣；不想用了，在 OpenRouter 的 Keys 页面删掉它。
 

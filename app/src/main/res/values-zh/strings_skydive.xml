@@ -8,8 +8,8 @@
     <string name="skydive_signin_running">在浏览器里登录…</string>
     <string name="skydive_signin_note">不是 OpenAI 官方开放的接口，可能随时失效</string>
     <string name="skydive_signin_failed">登录没完成</string>
-    <string name="skydive_noplan_title">ChatGPT 暂时不让这个账号用 Skydive</string>
-    <string name="skydive_noplan_body">可能是这个账号现在没有 Skydive 额度。过一会儿再试，或者换一个账号。</string>
+    <string name="skydive_noplan_title">这个账号用不了 Skydive</string>
+    <string name="skydive_noplan_body">可能是这个账号还没有开放 Skydive，也可能是 Mika 版本太旧。先更新 Mika 再试，或者换一个账号。Business 账号登录时，要选有席位的那个工作区。</string>
     <string name="skydive_switch_account">换个账号</string>
     <string name="skydive_hint">说一句或打一句，Skydive 直接在这块屏上做</string>
     <string name="skydive_input">告诉 Skydive 做什么</string>
@@ -58,7 +58,7 @@
     <string name="skydive_signin_pause">随时暂停，碰一下屏就换你来</string>
     <string name="skydive_signin_pause_eg">暂停时不占你的额度</string>
     <string name="skydive_signin_own">用你自己的 ChatGPT 账号</string>
-    <string name="skydive_signin_own_eg">不限套餐，免费账号有 Skydive 额度也能用</string>
+    <string name="skydive_signin_own_eg">Pro、Plus、Business 账号，开放了 Skydive 就能用</string>
     <string name="skydive_signin_retry">再试一次</string>
     <string name="skydive_entry">在 Mika 里用 ChatGPT 的 Skydive</string>
     <string name="skydive_entry_new">新</string>

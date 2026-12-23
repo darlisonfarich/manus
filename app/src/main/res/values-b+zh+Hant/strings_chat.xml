@@ -279,6 +279,11 @@
     <string name="chat_audio">音訊</string>
     <string name="chat_audio_play">播放</string>
     <string name="chat_audio_stop">停止</string>
+    <string name="chat_auto_read">本對話自動朗讀</string>
+    <string name="chat_auto_read_default">跟隨預設</string>
+    <string name="chat_auto_read_on">開啟</string>
+    <string name="chat_auto_read_off">關閉</string>
+    <string name="chat_stop_reading">停止朗讀</string>
     <string name="plus_clipboard">剪貼簿</string>
     <string name="plus_sub_teach">做一遍，讓它學會</string>
     <string name="plus_skills_empty">還沒有個人技能。Mika 從做成的任務裡學會的技能會出現在這裡。</string>

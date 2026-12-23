@@ -318,6 +318,11 @@
     <string name="chat_audio">Аудио</string>
     <string name="chat_audio_play">Воспроизвести</string>
     <string name="chat_audio_stop">Остановить</string>
+    <string name="chat_auto_read">Авточтение в этом чате</string>
+    <string name="chat_auto_read_default">По умолчанию</string>
+    <string name="chat_auto_read_on">Включить</string>
+    <string name="chat_auto_read_off">Выключить</string>
+    <string name="chat_stop_reading">Остановить чтение</string>
     <string name="plus_clipboard">Буфер обмена</string>
     <string name="plus_sub_teach">Покажите один раз — Mika запомнит</string>
     <string name="plus_skills_empty">Личных навыков пока нет. Навыки, которым Mika научится на выполненных задачах, появятся здесь.</string>

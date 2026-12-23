@@ -28,7 +28,14 @@ object SkydiveProtocol {
     const val URL = "https://chatgpt.com/realtime/sd"
     const val DATA_CHANNEL = "skydive_v1"
     const val USER_AGENT = "Skydive/1.0 (macOS) SkydiveEvents/1"
-    const val CLIENT_VERSION = "26.1212.21740"
+    /**
+     * 官方 macOS Skydive.app 的版本号(`ChatGPT.app/Contents/Resources/Skydive.app` 的 CFBundleShortVersionString)。
+     * 服务端按它放行:太旧时后来才开放的套餐(如 Plus)握手回 403,应答和「账号没有权限」一模一样。
+     * 这里是内置的底;被拒时会再去 [CLIENT_VERSION_URL] 问一次有没有更新的,所以只改仓库里那个文件,装着旧版 Mika 的人也能用上。
+     */
+    const val CLIENT_VERSION = "26.1217.1002610"
+    /** 仓库里记着当前客户端版本号的文件:`{"client_version":"…"}`。 */
+    const val CLIENT_VERSION_URL = "https://raw.githubusercontent.com/wangzan101/Mika/main/docs/skydive-client.json"
     const val DEFAULT_MODEL = "sd-fast"
     const val FAST_MODEL = "sd-ultrafast"
 
@@ -36,18 +43,38 @@ object SkydiveProtocol {
      * 每次连上先发的一条说明(用户看不到):服务端以为这是一台 Mac,手机上有几件事和电脑不一样,不说它就会卡住。
      * 最要紧的一条:虚拟屏上点了输入框不会弹键盘、也不显示光标(键盘跟着用户的主屏走),它看不到点进去了就不敢打字。
      */
-    const val PHONE_PRIMER = "Setup note for this session (no action needed now, wait for the user's request): " +
+    private const val PHONE_PRIMER = "Setup note for this session (no action needed now, wait for the user's request): " +
         "the screen you see is an Android phone, not a Mac. Tap things with a single click. " +
         "After you click a text field, just type with computer.text: no on-screen keyboard and no text cursor will appear there, that is normal and the field is focused. " +
         "To send a chat message, click the app's Send button; Enter usually only inserts a new line. " +
         "To go back, click the app's back arrow at the top left or press Escape. To scroll, drag or use the scroll wheel."
+    private const val WITH_LAUNCHER = " To open an app, press Cmd+Space, type its name and press Return; Home shows all apps."
+    private const val WITHOUT_LAUNCHER = " There is no home screen or app search here: work in the app that is shown."
+
+    /** [PHONE_PRIMER] 加上这块屏怎么开 App([launcher]:有没有自己的桌面页)。 */
+    fun phonePrimer(launcher: Boolean): String = PHONE_PRIMER + if (launcher) WITH_LAUNCHER else WITHOUT_LAUNCHER
 
     /** 握手请求头(令牌、账号之外的几项)。 */
-    val HEADERS = mapOf(
+    fun headers(clientVersion: String = CLIENT_VERSION) = mapOf(
         "User-Agent" to USER_AGENT,
-        "OAI-Client-Version" to CLIENT_VERSION,
+        "OAI-Client-Version" to clientVersion,
         "X-Skydive-Preview" to "1",
     )
+
+    /** 版本文件里的版本号;格式不对为 null。 */
+    fun parseClientVersion(body: String): String? =
+        runCatching { (JSON.parseToJsonElement(body) as? JsonObject)?.str("client_version") }.getOrNull()?.takeIf { VERSION.matches(it) }
+
+    /** 按点分的数字逐段比,[a] 比 [b] 新。 */
+    fun isNewer(a: String, b: String): Boolean {
+        val x = a.split('.').map { it.toLongOrNull() ?: 0 }
+        val y = b.split('.').map { it.toLongOrNull() ?: 0 }
+        for (i in 0 until maxOf(x.size, y.size)) {
+            val d = (x.getOrNull(i) ?: 0).compareTo(y.getOrNull(i) ?: 0)
+            if (d != 0) return d > 0
+        }
+        return false
+    }
 
     fun handshakeBody(offerSdp: String, model: String = DEFAULT_MODEL, reasoning: String = "low"): JsonObject = buildJsonObject {
         putJsonObject("session") {
@@ -137,7 +164,9 @@ object SkydiveProtocol {
         "computer.release" -> Command.Release
         "computer.scroll" -> Command.Scroll(c.coord("dx"), c.coord("dy"), c.coord("x"), c.coord("y"))
         "computer.sleep" -> Command.Sleep((c["ms"] as? JsonPrimitive)?.doubleOrNull?.toLong() ?: 0)
-        "computer.press", "computer.key" -> Command.Press(c.str("key") ?: c.str("name") ?: c.str("keys").orEmpty())
+        "computer.press", "computer.key" -> Command.Press(c.key())
+        "computer.hotkey" -> Command.Hotkey(c.key())
+        "computer.hold" -> Command.Hold(c.key())
         "computer.text", "computer.type" -> Command.Text(c.str("text").orEmpty())
         "computer.stop" -> Command.Stop
         "computer.wait" -> Command.Wait
@@ -149,6 +178,9 @@ object SkydiveProtocol {
 
     private fun JsonObject.str(key: String): String? = (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.contentOrNull
 
+    /** 按哪个键:有名字的键在 key 里(「cmd」「tab」),打得出来的字符在 character 里(「a」)。 */
+    private fun JsonObject.key(): String = str("key") ?: str("character") ?: str("name") ?: str("keys").orEmpty()
+
     /** 坐标三种写法:`{"absolute":n}`、`{"relative":n}`、直接一个数(绝对)。 */
     private fun JsonObject.coord(key: String): Coord? = when (val e: JsonElement? = this[key]) {
         is JsonPrimitive -> e.doubleOrNull?.let { Coord(it, relative = false) }
@@ -158,6 +190,7 @@ object SkydiveProtocol {
     }
 
     private val JSON = Json { ignoreUnknownKeys = true }
+    private val VERSION = Regex("""\d{1,9}(\.\d{1,9}){1,3}""")
 }
 
 /** 一个坐标分量:视频画面上的像素;[relative] 时是相对当前光标挪多少。 */
@@ -170,12 +203,17 @@ sealed interface Command {
     data class Move(val x: Coord?, val y: Coord?) : Command
     data class Click(val x: Coord?, val y: Coord?, val button: String?, val count: Int = 1) : Command
     data class Drag(val x: Coord?, val y: Coord?) : Command
+    /** 松开:鼠标左键和按住的键都是它。 */
     data object Release : Command
+    /** 按住一个键,到 [Release] 为止;组合键就是 hold cmd、press a、release。 */
+    data class Hold(val key: String) : Command
     data class Scroll(val dx: Coord?, val dy: Coord?, val x: Coord?, val y: Coord?) : Command
     data class Sleep(val ms: Long) : Command
     data class Press(val key: String) : Command
     data class Text(val text: String) : Command
     data class LongPress(val x: Coord?, val y: Coord?, val ms: Long?) : Command
+    /** Mac 的系统快捷键,按名字给:真机上见过 spotlight。 */
+    data class Hotkey(val name: String) : Command
     /** 系统键:back、home。 */
     data class Key(val name: String) : Command
     /** 模型认为做完了。 */

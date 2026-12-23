@@ -13,6 +13,15 @@ import com.wangzan101.mika.settings.ui.models.Page
 class ChatBranchTest {
     private fun exchange(status: ExchangeStatus) = Exchange("问", emptyList(), status, live = false)
 
+    @Test fun onlyFinishedAnswersWithTextAreReadableEvenWhileAnotherTurnRuns() {
+        val answer = exchange(ExchangeStatus.Done("答", null))
+        val rows = listOf(answer, answer.copy(deskReply = "答"), exchange(ExchangeStatus.Working),
+            exchange(ExchangeStatus.Done("  ", null)), exchange(ExchangeStatus.Failed("失败")), exchange(ExchangeStatus.Cancelled()))
+        assertTrue(readableReply(rows, "r0"))
+        assertTrue(readableReply(rows, "r1"))
+        for (key in listOf("u0", "m0-a", "r2", "r3", "r4", "r5", "r6")) assertFalse(readableReply(rows, key))
+    }
+
     @Test fun aFinishedAnswerCanBranch() {
         val exchanges = listOf(exchange(ExchangeStatus.Done("答", null)), exchange(ExchangeStatus.Working))
         assertEquals(0, branchableTurn(exchanges, "r0", blocked = false))

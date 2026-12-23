@@ -1,9 +1,7 @@
 package com.wangzan101.mika.core.cap.phone.skydive
 
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.channels.ClosedReceiveChannelException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -11,7 +9,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withTimeoutOrNull
 import com.wangzan101.mika.core.screen.uistate.ScreenPort
 
 /**
@@ -30,8 +27,6 @@ class SkydiveLive(
     private val now: () -> Long = System::currentTimeMillis,
     private val url: String = SkydiveProtocol.URL,
     private val quietMs: Long = QUIET_MS,
-    /** 连上后先发给 Skydive 的说明(手机和电脑不一样的地方);为 null 不发。 */
-    private val primer: String? = SkydiveProtocol.PHONE_PRIMER,
 ) {
     sealed interface State {
         data object Connecting : State
@@ -60,10 +55,9 @@ class SkydiveLive(
     /** 它最近说的一句(有文字的事件);没有为空。 */
     private val _said = MutableStateFlow("")
     val said: StateFlow<String> = _said.asStateFlow()
-    /** 收到过的、没处理的事件类型(诊断用)。 */
-    val otherEvents = linkedSetOf<String>()
 
-    private var link: SkydiveLink? = null
+    @Volatile private var conn: SkydiveConnection? = null
+    @Volatile private var closed = false
     private var loop: Job? = null
     @Volatile private var stopped = false
     @Volatile private var paused = false
@@ -71,48 +65,28 @@ class SkydiveLive(
     /** 连上;失败时 [state] 是 [State.Ended],返回 false。 */
     suspend fun start(): Boolean {
         _state.value = State.Connecting
-        val creds = try {
-            port.credentials()
-        } catch (e: SkydiveSignInNeeded) {
-            _state.value = State.Ended(SkydiveEnd.SignInNeeded); return false
+        val c = when (val r = SkydiveConnection.open(port, screen, model(), url, now)) {
+            is Connected.Failed -> { end(r.end, r.detail); return false }
+            is Connected.Ok -> r.connection
         }
-        val snap = screen.peek()
-        val l = try {
-            port.open()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            _state.value = State.Ended(SkydiveEnd.Failed, e.message); return false
-        }
-        link = l
-        try {
-            val ok = when (val h = skydiveHandshake(port, l, creds, model(), url)) {
-                null -> { end(SkydiveEnd.Failed, "bad_handshake_response"); return false }
-                is Handshake.Refused -> { end(h.end, h.detail); return false }
-                is Handshake.Ok -> h
-            }
-            l.accept(ok.answer)
-            if (!l.awaitOpen(SkydiveSession.OPEN_TIMEOUT_MS)) { end(SkydiveEnd.Closed, "data_channel_not_open"); return false }
-        } catch (e: CancellationException) {
-            l.close(); throw e
-        } catch (e: Exception) {
-            end(SkydiveEnd.Failed, e.message); return false
-        }
-        val driver = SkydiveDriver(screen, l.videoWidth, l.videoHeight, snap.width.coerceAtLeast(1), snap.height.coerceAtLeast(1))
-        primer?.let { l.send(SkydiveProtocol.textAppend(it)) }
+        // 连的时候页面已经关了
+        if (closed) { c.close(); return false }
+        conn = c
+        // 先说明手机和电脑不一样的地方
+        c.say(SkydiveProtocol.phonePrimer(port.launcher != null))
         _state.value = State.Idle()
-        loop = scope.launch { receive(l, driver) }
+        loop = scope.launch { receive(c) }
         return true
     }
 
     /** 说一句(第一句是要做的事,之后是插话);停下、暂停都解除。 */
     fun say(text: String) {
-        val l = link ?: return
+        val c = conn ?: return
         if (_state.value is State.Ended) return
         stopped = false
         paused = false
         _state.value = State.Working
-        l.send(SkydiveProtocol.textAppend(text))
+        c.say(text)
     }
 
     /** 停下:它再发来的指令都不执行,直到下一句话。 */
@@ -139,84 +113,51 @@ class SkydiveLive(
     }
 
     fun close() {
+        closed = true
         loop?.cancel()
-        link?.close()
-        link = null
+        conn?.close()
+        conn = null
         if (_state.value !is State.Ended) _state.value = State.Ended(SkydiveEnd.Closed)
     }
 
     private fun end(e: SkydiveEnd, detail: String?) {
-        link?.close()
-        link = null
+        conn?.close()
+        conn = null
         _pointer.value = null
         _state.value = State.Ended(e, detail)
     }
 
-    private suspend fun receive(l: SkydiveLink, driver: SkydiveDriver) {
+    private suspend fun receive(c: SkydiveConnection) {
         while (true) {
-            val text = try {
-                // 在做时它停了一阵不发指令,就当这一轮做完了:它不一定发 computer.stop
-                if (_state.value is State.Working) {
-                    withTimeoutOrNull(quietMs) { l.messages.receive() } ?: run {
-                        if (_state.value is State.Working) {
-                            _pointer.value = null
-                            _step.value = null
-                            _state.value = State.Idle(done = true)
-                        }
-                        null
-                    }
-                } else l.messages.receive()
-            } catch (e: ClosedReceiveChannelException) {
-                if (_state.value !is State.Ended) end(SkydiveEnd.Closed, "connection_closed")
-                return
-            } ?: continue
-            when (val ev = SkydiveProtocol.parse(text)) {
-                is ServerEvent.Commands -> {
-                    var finished = false
-                    val results = ev.commands.map { p ->
-                        val skip = when {
-                            paused -> "user_in_control"
-                            stopped -> "stopped_by_user"
-                            else -> null
-                        }
-                        if (p.command == Command.Stop) finished = true
-                        val code = skip ?: run {
+            // 在做时它停了一阵不发指令,就当这一轮做完了:它不一定发 computer.stop
+            when (val ev = c.next(if (_state.value is State.Working) quietMs else null)) {
+                Inbound.Quiet -> if (_state.value is State.Working) finishedTurn()
+                is Inbound.Commands -> {
+                    val finished = c.execute(
+                        ev.commands,
+                        skip = { if (paused) "user_in_control" else if (stopped) "stopped_by_user" else null },
+                        before = { cmd ->
                             if (_state.value !is State.Working) _state.value = State.Working
-                            describe(p.command)?.let { _step.value = it }
-                            val c = try {
-                                driver.execute(p.command, now)
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (e: Exception) {
-                                "error_${e.javaClass.simpleName}".take(60)
-                            }
-                            track(p.command, driver)
-                            c
-                        }
-                        CommandResult(p.id, code == null, now(), code)
-                    }
-                    if (results.isNotEmpty()) l.send(SkydiveProtocol.results(results))
-                    if (finished && !paused && !stopped) {
-                        _pointer.value = null
-                        _step.value = null
-                        _state.value = State.Idle(done = true)
-                    }
+                            describe(cmd)?.let { _step.value = it }
+                        },
+                        after = { cmd, _ -> track(cmd, c.driver) },
+                    )
+                    if (finished && !paused && !stopped) finishedTurn()
                 }
-                is ServerEvent.Error -> {
-                    val detail = listOfNotNull(ev.code, ev.message).joinToString(": ").take(300)
-                    if (ev.code == "rate_limit_exceeded" || ev.code == "usage_limit_reached" || ev.code == "insufficient_quota") {
-                        end(SkydiveEnd.Failed, detail); return
-                    }
-                    otherEvents += "error:${ev.code}"
+                is Inbound.Said -> _said.value = ev.text.take(300)
+                is Inbound.Ended -> {
+                    if (_state.value !is State.Ended) end(ev.end, ev.detail)
+                    return
                 }
-                ServerEvent.Closed -> { end(SkydiveEnd.Closed, "server_closed"); return }
-                is ServerEvent.Other -> {
-                    if (ev.type.isNotEmpty()) otherEvents += ev.type
-                    skydiveSpokenText(ev.raw)?.let { _said.value = it.take(300) }
-                }
-                ServerEvent.SessionCreated, ServerEvent.InputAccepted, is ServerEvent.Safety -> Unit
+                Inbound.Ignored -> Unit
             }
         }
+    }
+
+    private fun finishedTurn() {
+        _pointer.value = null
+        _step.value = null
+        _state.value = State.Idle(done = true)
     }
 
     companion object {
@@ -235,10 +176,11 @@ class SkydiveLive(
 
     private fun describe(c: Command): Step? = when (c) {
         is Command.Click -> Step(Step.Kind.Tap)
-        is Command.Release -> Step(Step.Kind.Swipe)
+        is Command.Drag -> Step(Step.Kind.Swipe)
         is Command.Scroll -> Step(Step.Kind.Scroll)
         is Command.Text -> Step(Step.Kind.Type, c.text.take(40))
         is Command.Press -> Step(Step.Kind.Key, c.key)
+        is Command.Hotkey -> Step(Step.Kind.Key, c.name)
         is Command.Key -> Step(Step.Kind.Key, c.name)
         is Command.LongPress -> Step(Step.Kind.LongPress)
         is Command.Sleep, Command.Wait -> Step(Step.Kind.Wait)

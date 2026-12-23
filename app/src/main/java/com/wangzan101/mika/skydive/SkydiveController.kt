@@ -67,6 +67,15 @@ internal object SkydiveController {
     /** 有动静了(说话、打字、碰屏、它在干活):自动暂停从现在重新算。 */
     private fun touch() { lastActivity = System.currentTimeMillis() }
 
+    private fun hasMicPermission(context: Context): Boolean =
+        androidx.core.content.ContextCompat.checkSelfPermission(context, android.Manifest.permission.RECORD_AUDIO) ==
+            android.content.pm.PackageManager.PERMISSION_GRANTED
+
+    private fun resetMic() {
+        mic.value = false
+        SkydiveWebRtc.setMicOn(false)
+    }
+
     /**
      * 暂停:断开 Skydive(画面不推、声音不传、不耗额度),虚拟屏和上面的 App 都留着,续上时还是原来的画面。
      */
@@ -80,6 +89,7 @@ internal object SkydiveController {
         job?.cancel()
         _live.value?.close()
         _live.value = null
+        resetMic()
         _stage.value?.context?.let { SkydiveWebRtc.routeToSpeaker(it, false) }
     }
 
@@ -153,6 +163,7 @@ internal object SkydiveController {
         connecting?.cancel()
         _live.value?.close()
         _live.value = null
+        resetMic()
         _problem.value = null
         _phase.value = Phase.Connecting
         connecting = scope.launch {
@@ -160,17 +171,21 @@ internal object SkydiveController {
             val stage = _stage.value ?: SkydiveStage.open(app, SkydiveHomeActivity::class.java.name)?.also { _stage.value = it }
             if (stage == null) { _phase.value = Phase.NoPhone; return@launch }
             val store = SkydiveAccountStore.get(app)
-            val port = stage.port(ProviderStore.shortHttp, { fresh -> store.tokens.get(fresh) }, mic = true)
+            val port = stage.port(
+                ProviderStore.shortHttp,
+                { fresh -> store.tokens.get(fresh) },
+                mic = skydiveMicForConnect(hasMicPermission(app)),
+            )
             val live = SkydiveLive(port, stage.screen, scope, model = { if (fast.value) SkydiveProtocol.FAST_MODEL else SkydiveProtocol.DEFAULT_MODEL })
             _live.value = live
             val ok = withContext(Dispatchers.IO) { live.start() }
             if (ok) {
                 SkydiveWebRtc.setSpeakerOn(voice.value)
                 SkydiveWebRtc.routeToSpeaker(app, true)
-                // 语音是主角:允许过麦克风就一进来就在听
-                if (androidx.core.content.ContextCompat.checkSelfPermission(app, android.Manifest.permission.RECORD_AUDIO) ==
-                    android.content.pm.PackageManager.PERMISSION_GRANTED) mic.value = true
-                SkydiveWebRtc.setMicOn(mic.value)
+                // 语音是主角:允许过麦克风就一进来就在听;没权限就保持关闭、不启底层录音
+                val micOn = skydiveMicForConnect(hasMicPermission(app))
+                mic.value = micOn
+                SkydiveWebRtc.setMicOn(micOn)
                 _phase.value = Phase.Live
                 touch()
                 // 自动暂停:说话、它在干活都算有动静;等着你说的时候一阵没动静就断开
@@ -198,6 +213,7 @@ internal object SkydiveController {
                 // 连接中途断了、服务端关了:页面换成「断开了」,给重新连接
                 ended(live.state.first { it is SkydiveLive.State.Ended } as SkydiveLive.State.Ended, store)
             } else {
+                resetMic()
                 ended(live.state.value as? SkydiveLive.State.Ended, store)
             }
         }
@@ -206,6 +222,7 @@ internal object SkydiveController {
     private fun ended(s: SkydiveLive.State.Ended?, store: SkydiveAccountStore) {
         // 暂停是我们自己断开的,不算出错
         if (_phase.value == Phase.Paused) return
+        resetMic()
         MikaLog.w(TAG, "skydive ended: ${s?.end} ${s?.detail?.take(120)}")
         _phase.value = when (s?.end) {
             SkydiveEnd.NotEligible -> Phase.NoPlan
@@ -223,27 +240,22 @@ internal object SkydiveController {
     @Volatile private var labels: List<Pair<String, String>>? = null
 
     /**
-     * 说一句。话里点了手机上某个 App 的名字(取最长的那个,比如「微信读书」不当成「微信」),而它不在屏的最上面,
-     * 就先由内置助手直接打开它,Skydive 一上来就在那个 App 里,不用回桌面一屏屏找。
+     * 说一句。话里提到了手机上装着的 App 时,把它的准确名字附上;开不开、开哪个由 Skydive 按意思决定,
+     * 它用 Cmd+空格 搜名字、回车就能打开。
      */
     fun say(text: String) {
         touch()
         _lastSaid.value = text
-        val stage = _stage.value
         val live = _live.value ?: return
-        if (stage == null) { live.say(text); return }
+        val context = _stage.value?.context
+        if (context == null) { live.say(text); return }
         scope.launch {
-            val pkg = withContext(Dispatchers.IO) {
-                val all = labels ?: appLabels(stage.context).also { labels = it }
-                namedApp(text, all)?.takeIf { it != stage.topPackage() }?.also { stage.openAppNow(it) }
+            val said = withContext(Dispatchers.IO) {
+                withAppHint(text, mentionedApps(text, labels ?: appLabels(context).also { labels = it }))
             }
-            if (pkg != null) kotlinx.coroutines.delay(OPEN_SETTLE_MS)
-            live.say(text)
+            live.say(said)
         }
     }
-
-    /** 打开 App 后等它起来再把话交给 Skydive,它看到的第一帧就是那个 App。 */
-    private const val OPEN_SETTLE_MS = 900L
 
     private fun appLabels(context: Context): List<Pair<String, String>> {
         val pm = context.packageManager
@@ -291,7 +303,12 @@ internal object SkydiveController {
             soundNoteJob = scope.launch { kotlinx.coroutines.delay(2000); _soundNote.value = null }
         }
     }
-    fun setMic(on: Boolean) { mic.value = on; SkydiveWebRtc.setMicOn(on) }
+    fun setMic(context: Context, on: Boolean) {
+        val next = skydiveMicAfterToggle(on, _phase.value, hasMicPermission(context)) ?: return
+        if (next) touch()
+        mic.value = next
+        SkydiveWebRtc.setMicOn(next)
+    }
 
     fun setFast(context: Context, on: Boolean) {
         if (fast.value == on) return
@@ -313,7 +330,24 @@ internal object SkydiveController {
         _live.value = null
         _stage.value?.close()
         _stage.value = null
-        mic.value = false
+        resetMic()
         _lastSaid.value = ""
     }
+}
+
+/** 实时操控建连时是否允许开启底层录音采集:只有已授予 RECORD_AUDIO 权限才开。 */
+internal fun skydiveMicForConnect(recordAudioGranted: Boolean): Boolean = recordAudioGranted
+
+/**
+ * 实时操控切换麦克风后的目标状态(返回 null 表示忽略此次切换):
+ * 关麦随时生效;开麦要求当前处于 [SkydiveController.Phase.Live] 且已授予 RECORD_AUDIO 权限。
+ */
+internal fun skydiveMicAfterToggle(
+    requested: Boolean,
+    phase: SkydiveController.Phase,
+    recordAudioGranted: Boolean,
+): Boolean? = when {
+    !requested -> false
+    phase == SkydiveController.Phase.Live && recordAudioGranted -> true
+    else -> null
 }

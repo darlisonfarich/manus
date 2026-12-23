@@ -292,6 +292,11 @@
     <string name="chat_audio">صوت</string>
     <string name="chat_audio_play">پخش</string>
     <string name="chat_audio_stop">توقف</string>
+    <string name="chat_auto_read">خواندن خودکار در این گفتگو</string>
+    <string name="chat_auto_read_default">پیروی از تنظیم پیش‌فرض</string>
+    <string name="chat_auto_read_on">روشن</string>
+    <string name="chat_auto_read_off">خاموش</string>
+    <string name="chat_stop_reading">توقف خواندن</string>
     <string name="plus_clipboard">تخته‌شمار</string>
     <string name="plus_sub_teach">یک بار نشان بده تا Mika یاد بگیرد</string>
     <string name="plus_skills_empty">هنوز مهارت شخصی نداری. مهارت‌هایی که Mika از کارهای انجام‌شده یاد می‌گیرد اینجا نمایش داده می‌شوند.</string>

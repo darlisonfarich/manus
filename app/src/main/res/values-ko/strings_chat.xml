@@ -279,6 +279,11 @@
     <string name="chat_audio">오디오</string>
     <string name="chat_audio_play">재생</string>
     <string name="chat_audio_stop">중지</string>
+    <string name="chat_auto_read">이 대화에서 자동으로 읽어주기</string>
+    <string name="chat_auto_read_default">기본 설정 따르기</string>
+    <string name="chat_auto_read_on">켜기</string>
+    <string name="chat_auto_read_off">끄기</string>
+    <string name="chat_stop_reading">읽기 중지</string>
     <string name="plus_clipboard">클립보드</string>
     <string name="plus_sub_teach">한 번 보여 주면 Mika가 배웁니다</string>
     <string name="plus_skills_empty">아직 개인 스킬이 없습니다. 완료한 작업에서 Mika가 배운 스킬이 여기에 표시됩니다.</string>

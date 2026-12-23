@@ -292,6 +292,11 @@
     <string name="chat_audio">Ün</string>
     <string name="chat_audio_play">Qoyush</string>
     <string name="chat_audio_stop">Toxtitish</string>
+    <string name="chat_auto_read">Bu söhbette aptomatik oqush</string>
+    <string name="chat_auto_read_default">Köngüldiki tengshekke egishish</string>
+    <string name="chat_auto_read_on">Ëchish</string>
+    <string name="chat_auto_read_off">Taqash</string>
+    <string name="chat_stop_reading">Oqushni toxtitish</string>
     <string name="plus_clipboard">Chaplash taxtisi</string>
     <string name="plus_sub_teach">Bir qëtim qilip körsitip, uninggha ögiting</string>
     <string name="plus_skills_empty">Tëxi shexsiy maharet yoq. Muka muweppeqiyetlik tamamlan\'ghan wezipilerdin ögen\'gen maharetler bu yerde körünidu.</string>

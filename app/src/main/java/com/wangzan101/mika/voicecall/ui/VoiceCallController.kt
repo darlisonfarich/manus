@@ -62,6 +62,7 @@ import com.wangzan101.mika.voicecall.deskReportSpeech
 import com.wangzan101.mika.voicecall.typedDeskResult
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import android.graphics.Bitmap
 import com.wangzan101.mika.voicecall.VoiceCallTaskLink
 import com.wangzan101.mika.voicecall.VoiceCallConversation
@@ -75,6 +76,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonPrimitive
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * 一通通话的页面侧持有物:会话、前台有没有任务在办([busy])、免提、转写、上屏的对话流,以及页面此刻显不显;
@@ -312,6 +314,7 @@ class VoiceCallController(
         val idleMinutes = VoiceModelEnvironment.get(deps.context).catalog.state.value.selections.idleMinutes
         val callScope = CoroutineScope(SupervisorJob(deps.scope.coroutineContext[kotlinx.coroutines.Job]) + Dispatchers.Default)
         this.callScope = callScope
+        val deskToolJobs = ConcurrentHashMap<String, Job>()
         session = VoiceCallSession(
             scope = callScope,
             audio = AndroidVoiceCallAudio(deps.context),
@@ -380,10 +383,16 @@ class VoiceCallController(
             idleLine = tr(R.string.voicecall_idle_line),
             requestGate = gate,
             onDeskCall = { callId, name, args ->
-                callScope.launch {
+                val job = callScope.launch(start = CoroutineStart.LAZY) {
                     val result = bridge.onFunctionCall(callId, name, args)
                     startedTask(result)?.let(transcript::onTask)
                 }
+                deskToolJobs[callId] = job
+                job.invokeOnCompletion { deskToolJobs.remove(callId, job) }
+                job.start()
+            },
+            onDeskCallCancellation = { callIds ->
+                callIds.forEach { deskToolJobs[it]?.cancel() }
             },
             onTypedText = { text ->
                 callScope.launch {

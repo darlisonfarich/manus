@@ -266,7 +266,7 @@ You will normally see `shell ... com.wangzan101.mika:helper` and `u0_aXXX ... co
 
 ## Step 8: Add a model
 
-Tell the user: in Mika, open Settings › Model, add a provider, enter their own API key and tap "Test and save"; or, above the provider directory, tap "Sign in with an account" › ChatGPT › "Continue with ChatGPT" and sign in with a ChatGPT account (Plus or Pro required).
+Tell the user: in Mika, open Settings › Model, add a provider, enter their own API key and tap "Test and save"; or, above the provider directory, tap "Sign in with an account" › ChatGPT › "Continue with ChatGPT" and sign in with a ChatGPT account (Go, Plus, Pro or Business required; on Business the admin must allow plan use in other apps).
 
 **The user does this step entirely on the phone.** Do not ask for the key, and do not type or send it over adb.
 

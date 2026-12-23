@@ -35,9 +35,9 @@ internal class ScreenActions(private val screen: AndroidScreen) {
         // 落点附近的画面也看一眼:勾上个复选框这种小变化,整屏的粗格子看不出来
         val clear = screen.clearOfKeyboard(rect)
         val spot = (clear ?: rect).let { it.centerX() to it.centerY() }
-        val touchFallback: suspend (EventClock) -> Boolean = { clock ->
+        val touchFallback: suspend (EventClock) -> GestureDelivery = { clock ->
             // 键盘可能是点了之后才弹的,补点前再看一次;整个被盖住就不补,免得打到键上
-            screen.clearOfKeyboard(rect)?.let { clock.mark(); touchIn(it) } ?: false
+            screen.clearOfKeyboard(rect)?.let { clock.mark(); touchIn(it) } ?: GestureDelivery.BLOCKED
         }
         if (target == null) {
             if (clear == null) return@withContext COVERED
@@ -46,14 +46,14 @@ internal class ScreenActions(private val screen: AndroidScreen) {
         val outward = ClickFallback.mayBeOutward(ScreenReader.labelOf(node), node.viewIdResourceName) ||
             ClickFallback.mayBeOutward(ScreenReader.labelOf(target), target.viewIdResourceName)
         screen.verified(relocatedTo = relocatedTo, fallback = touchFallback, retryWhenUnchanged = !outward, spot = spot) {
-            target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            target.injectClick(screen.displayId).delivery()
         }
     }
 
     suspend fun tapXY(x: Int, y: Int): ActionResult = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
         if (screen.underKeyboard(x, y)) return@withContext COVERED
-        screen.verified(fallback = { clock -> screen.clickNodeAt(x, y, clock) }, spot = x to y) { screen.tapAt(x, y) }
+        screen.verified(fallback = { clock -> screen.clickNodeAt(x, y, clock).delivery() }, spot = x to y) { screen.tapAt(x, y) }
     }
 
     suspend fun doubleTapRef(ref: String, snapshotId: String): ActionResult = withContext(Dispatchers.IO) {
@@ -86,9 +86,9 @@ internal class ScreenActions(private val screen: AndroidScreen) {
         // 菜单开了画面就变了,不会补,也就不会把刚开的菜单点掉
         screen.verified(
             relocatedTo = relocatedTo,
-            fallback = { clock -> if (at == null || screen.underKeyboard(at.first, at.second)) false else { clock.mark(); screen.holdAt(at, holdMs) } },
+            fallback = { clock -> if (at == null || screen.underKeyboard(at.first, at.second)) GestureDelivery.BLOCKED else { clock.mark(); screen.holdAt(at, holdMs) } },
             spot = spot,
-        ) { target.performAction(AccessibilityNodeInfo.ACTION_LONG_CLICK) }
+        ) { target.injectClick(screen.displayId, AccessibilityNodeInfo.ACTION_LONG_CLICK).delivery() }
     }
 
     suspend fun longPressXY(x: Int, y: Int, holdMs: Long): ActionResult = withContext(Dispatchers.IO) {
@@ -98,9 +98,12 @@ internal class ScreenActions(private val screen: AndroidScreen) {
     }
 
     // 双击只能是一次手势里的两笔:分两次下发,中间的回调延迟可能超过系统认双击的时限
-    internal suspend fun doubleTapAt(at: Pair<Int, Int>): Boolean {
+    internal suspend fun doubleTapAt(at: Pair<Int, Int>): GestureDelivery {
+        val valid = screen.gestureTarget(at)
         delay(screen.pacing.approach())
-        return screen.a11y.taps(screen.displayId, at.first.toFloat(), at.second.toFloat(), 2, screen.pacing.doublePress(), screen.pacing.doubleGap())
+        return screen.a11y.tapsResult(
+            screen.displayId, at.first.toFloat(), at.second.toFloat(), 2, screen.pacing.doublePress(), screen.pacing.doubleGap(), valid,
+        )
     }
 
     suspend fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long = DEFAULT_SWIPE_MS): ActionResult = withContext(Dispatchers.IO) {
@@ -114,8 +117,9 @@ internal class ScreenActions(private val screen: AndroidScreen) {
         screen.verified {
             // 一根手指照着画好的路径走,按节奏排快慢;几根手指一起动的只让时长浮动一点
             if (paths.size == 1) return@verified screen.drag(paths.single(), durationMs, bow = false)
+            val valid = screen.gestureTarget(*paths.map { it.first() }.toTypedArray())
             delay(screen.pacing.approach())
-            screen.a11y.gesture(screen.displayId, paths.map(screen::pathOf), screen.pacing.duration(durationMs))
+            screen.a11y.gestureResult(screen.displayId, paths.map(screen::pathOf), screen.pacing.duration(durationMs), valid)
         }
     }
 
@@ -138,7 +142,7 @@ internal class ScreenActions(private val screen: AndroidScreen) {
             return@withContext if (r is ActionResult.Ok && relocatedTo != null) r.copy(relocated = true, relocatedTo = relocatedTo) else r
         }
         val action = if (down) AccessibilityNodeInfo.ACTION_SCROLL_FORWARD else AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
-        screen.verified(relocatedTo = relocatedTo) { node.performAction(action) }
+        screen.verified(relocatedTo = relocatedTo) { node.performAction(action).delivery() }
     }
 
     /**
@@ -159,7 +163,7 @@ internal class ScreenActions(private val screen: AndroidScreen) {
         // 往下看(fraction 为正)手指往上划
         val (from, to) = if (fraction > 0) mid + dist / 2 to mid - dist / 2 else mid - dist / 2 to mid + dist / 2
         screen.markEventClock()
-        screen.drag(listOf(cx to from, cx to to), AndroidScreen.IDLE_SCROLL_MS, bow = true)
+        screen.drag(listOf(cx to from, cx to to), AndroidScreen.IDLE_SCROLL_MS, bow = true).sent
     }
 
     suspend fun back(): ActionResult = withContext(Dispatchers.IO) {
@@ -167,23 +171,30 @@ internal class ScreenActions(private val screen: AndroidScreen) {
         // 按键注入 → 点屏上返回控件。逐级降级,不把某个设备上的单点失败当整体不可用。
         // 不再退回 performGlobalAction(GLOBAL_ACTION_BACK):它作用在服务当前聚焦的屏,焦点在主屏时会把主屏退掉一层(#789)。
         screen.verified(fallback = { clock -> tapBackControl(clock) }) {
-            screen.injectKey(KeyEvent.KEYCODE_BACK)
+            screen.injectKey(KeyEvent.KEYCODE_BACK).delivery()
         }
     }
 
-    /** back 注入没生效时,点屏上可见的返回控件。认不到返回控件就 false,不硬点。 */
-    internal suspend fun tapBackControl(clock: EventClock): Boolean {
-        val c = BackAffordance.find(screen.peek().elements, screen.screenWidth, screen.screenHeight) ?: return false
+    /** back 注入没生效时,点屏上可见的返回控件。认不到返回控件就返回未发出。 */
+    internal suspend fun tapBackControl(clock: EventClock): GestureDelivery {
+        val c = BackAffordance.find(screen.peek().elements, screen.screenWidth, screen.screenHeight) ?: return GestureDelivery.NOT_SENT
         clock.mark()
         return screen.tapAt(c.centerX, c.centerY)
     }
 
     suspend fun pressKey(keyCode: Int): ActionResult = withContext(Dispatchers.IO) {
         if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
-        screen.verified { screen.injectKey(keyCode) }
+        screen.verified { screen.injectKey(keyCode).delivery() }
     }
 
-    private suspend fun touchIn(rect: Rect): Boolean =
+    /** 内置助手现在只会按住 Ctrl。 */
+    suspend fun pressChord(modifiers: Set<com.wangzan101.mika.core.screen.uistate.KeyModifier>, keyCode: Int): ActionResult = withContext(Dispatchers.IO) {
+        if (!screen.hasDisplay) return@withContext AndroidScreen.NO_APP_OPEN
+        if (modifiers != setOf(com.wangzan101.mika.core.screen.uistate.KeyModifier.Control)) return@withContext ActionResult.Failed(com.wangzan101.mika.core.screen.uistate.CHORD_UNSUPPORTED)
+        screen.verified { (screen.injectCtrlKey(keyCode) >= com.wangzan101.mika.cap.phone.shell.AsciiTextKeys.DISPATCHED).delivery() }
+    }
+
+    private suspend fun touchIn(rect: Rect): GestureDelivery =
         screen.touch(screen.pacing.within(rect.left, rect.top, rect.right, rect.bottom))
 
     private companion object {

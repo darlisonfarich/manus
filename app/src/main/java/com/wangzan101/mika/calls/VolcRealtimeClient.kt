@@ -94,6 +94,8 @@ sealed interface VolcRealtimeEvent {
     data object AssistantTextEnded : VolcRealtimeEvent
     /** Only an enabled, validated tool call can reach the phone bridge. */
     data class FunctionCall(val callId: String, val name: String, val arguments: JsonObject) : VolcRealtimeEvent
+    /** The provider cancelled these calls before their results were accepted. */
+    data class ToolCallCancellation(val callIds: Set<String>) : VolcRealtimeEvent
     data class Failed(val error: VolcRealtimeException) : VolcRealtimeEvent
     data object Closed : VolcRealtimeEvent
 }

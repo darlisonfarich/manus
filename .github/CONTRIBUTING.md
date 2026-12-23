@@ -63,7 +63,7 @@ The developer docs index and reading order are in [`docs/dev/README.en.md`](../d
 - [`docs/dev/roadmap.md`](../docs/dev/roadmap.md): done, next, known issues and deferred items.
 - [`docs/dev/knowledge-format.en.md`](../docs/dev/knowledge-format.en.md): format of app and website knowledge and skills.
 - [`docs/dev/skill-scripts.md`](../docs/dev/skill-scripts.md): sandbox scripts that come with knowledge and skills.
-- User-facing guides: [features in detail](../docs/features.en.md), [models and sign-in](../docs/models.en.md), [What Mika asks first](../docs/modes.en.md), [phone control setup](../docs/setup-guide.en.md), [FAQ](../docs/faq.en.md), [use Mika from a computer](../docs/computer.en.md), [computer CLI / Skill](../docs/computer-install.en.md), [computer access (MCP)](../docs/mcp.en.md), [disclaimer, data and privacy](../docs/disclaimer.en.md).
+- User-facing guides: [features in detail](../docs/features.en.md), [models and sign-in](../docs/models.en.md), [Autonomous and Ask](../docs/modes.en.md), [phone control setup](../docs/setup-guide.en.md), [FAQ](../docs/faq.en.md), [use Mika from a computer](../docs/computer.en.md), [computer CLI / Skill](../docs/computer-install.en.md), [computer access (MCP)](../docs/mcp.en.md), [disclaimer, data and privacy](../docs/disclaimer.en.md).
 
 ### Releases and updates (maintainers)
 

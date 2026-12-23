@@ -1,5 +1,6 @@
 package com.wangzan101.mika.core.cap.phone.skydive
 
+import com.wangzan101.mika.core.screen.uistate.ActionResult
 import kotlinx.coroutines.channels.ReceiveChannel
 import okhttp3.OkHttpClient
 import java.io.Closeable
@@ -19,8 +20,23 @@ interface SkydivePort {
     /** 当前令牌;[fresh] 时先刷新(上次被拒)。没登录抛 [SkydiveSignInNeeded]。 */
     suspend fun credentials(fresh: Boolean = false): SkydiveCredentials
 
+    /** 这块屏有没有自己的桌面(找 App、回主页);没有为 null,相应的指令如实回「做不到」。 */
+    val launcher: SkydiveLauncher? get() = null
+
+    /** 握手报给服务端的客户端版本。 */
+    val clientVersion: String get() = SkydiveProtocol.CLIENT_VERSION
+
+    /** 握手被拒后问一次有没有更新的客户端版本号;没有、问不到为 null。 */
+    suspend fun newerClientVersion(): String? = null
+
     /** 开一路连接:视频取这个任务的手机屏,建好数据通道、收齐候选地址后给出 offer。 */
     suspend fun open(): SkydiveLink
+}
+
+/** 屏自己的桌面页。 */
+fun interface SkydiveLauncher {
+    /** 回到桌面;[search] 时光标放进找 App 的搜索框,返回时已经能打字。 */
+    suspend fun show(search: Boolean): ActionResult
 }
 
 /** 一路 WebRTC 连接(App 一侧实现)。用完 [close]。 */

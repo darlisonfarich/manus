@@ -133,9 +133,13 @@ class DiscordChannel(
         store.rememberSource(peer, message.id)
 
         val askId = inbox.inputAskId(peer.threadId)
+        val ownImages = message.attachments.any { it.isImage() }
         val (unsupported, alsoNotice) = inbox.verdict(text,
-            ownImages = message.attachments.any { it.isImage() },
-            otherAttachments = message.attachments.any { !it.isImage() },
+            ownImages = ownImages,
+            // 回复的那条带着收不了的附件(文件、语音……)时,附件进不了任务:这条消息自己没带图,就和它自己带了收不了的附件一样回提示,
+            // 不丢下附件按那句话起任务(#1535 给微信修的同一形态)。自己带了图时图片本身就是内容,照常起任务
+            otherAttachments = message.attachments.any { !it.isImage() } ||
+                (!ownImages && message.referencedMessage?.attachments.orEmpty().any { !it.isImage() }),
             quotedImages = message.referencedMessage?.attachments.orEmpty().any { it.isImage() })
         val pending = (if (unsupported) {
             store.journal(message.id, peer, inbox.unsupportedText(), noticeOnly = true)

@@ -279,6 +279,11 @@
     <string name="chat_audio">Audio</string>
     <string name="chat_audio_play">Putar</string>
     <string name="chat_audio_stop">Hentikan</string>
+    <string name="chat_auto_read">Baca otomatis di obrolan ini</string>
+    <string name="chat_auto_read_default">Ikuti setelan default</string>
+    <string name="chat_auto_read_on">Aktif</string>
+    <string name="chat_auto_read_off">Nonaktif</string>
+    <string name="chat_stop_reading">Hentikan pembacaan</string>
     <string name="plus_clipboard">Papan klip</string>
     <string name="plus_sub_teach">Tunjukkan sekali, Mika akan belajar</string>
     <string name="plus_skills_empty">Belum ada skill pribadi. Skill yang dipelajari Mika dari tugas yang selesai akan muncul di sini.</string>

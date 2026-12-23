@@ -12,6 +12,7 @@ import android.view.Display
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityWindowInfo
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.cap.phone.a11y.injectClick
 import com.wangzan101.mika.cap.phone.a11y.breadthFirst
 import com.wangzan101.mika.cap.phone.a11y.selfAndAncestors
 import kotlinx.coroutines.Dispatchers
@@ -305,5 +306,8 @@ internal object DeveloperOptionsNavigator {
 
     private fun CharSequence?.matches(labels: Set<String>): Boolean = this != null && labels.any { it.equals(trim().toString(), ignoreCase = true) }
 
-    private fun AccessibilityNodeInfo.runAction(action: Int): Boolean = runCatching { performAction(action) }.getOrDefault(false)
+    private fun AccessibilityNodeInfo.runAction(action: Int): Boolean = runCatching {
+        if (action == AccessibilityNodeInfo.ACTION_CLICK) injectClick(Display.DEFAULT_DISPLAY)
+        else performAction(action)
+    }.getOrDefault(false)
 }

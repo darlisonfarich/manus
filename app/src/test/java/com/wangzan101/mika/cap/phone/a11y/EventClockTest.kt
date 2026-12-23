@@ -298,4 +298,13 @@ class EventClockTest {
         assertEquals(2, second)
         assertEquals(2, loads)
     }
+
+    @Test fun onlyScreensMikaOperatesAreTracked() {
+        val clocks = DisplayEventClocks(now = { 0L })
+        clocks.clockFor(9)
+        org.junit.Assert.assertTrue(clocks.tracks(9))
+        org.junit.Assert.assertFalse(clocks.tracks(0))
+        clocks.release(9)
+        org.junit.Assert.assertFalse(clocks.tracks(9))
+    }
 }

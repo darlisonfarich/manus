@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5d9a4462343b -->
+<!-- translated-from: README.md @ 5295b43dceb0 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -77,7 +77,7 @@ Bạn cũng có thể nói:
 - **Web**: "Xem mọi người nói gì về cặp tai nghe này và tóm tắt ưu điểm, nhược điểm", "Tải PDF của bài báo này và dịch sang tiếng Việt" <sub>(trình duyệt tích hợp đẳng cấp máy tính để bàn, giữ đăng nhập, tải xuống và tải lên)</sub>
 - **Tệp**: "Chép lại bản ghi âm này và biến nó thành biên bản cuộc họp", "Gộp các bảng trong những ảnh chụp màn hình này thành một bảng Excel" <sub>(mỗi cuộc trò chuyện có một sandbox Linux chạy Python, Node và shell)</sub>
 - **Sáng tạo**: gửi một tấm ảnh, "đổi phông nền thành bãi biển"; "làm một video 5 giây từ tấm ảnh này" <sub>(ảnh với OpenAI hoặc Gemini, video với Volcengine Ark Seedance hoặc OpenAI, tất cả bằng khóa của riêng bạn)</sub>
-- **Cuộc gọi**: "Gọi cho thợ sửa và hỏi mai mấy giờ anh ấy qua sửa máy lạnh được"; sau cuộc gọi, soạn sẵn một tin nhắn tiếp nối <sub>(chế độ Tiêu chuẩn: nhận dạng giọng nói → mô hình chat của bạn → tổng hợp giọng nói, mô hình nào cũng được; hoặc Thời gian thực với OpenAI Realtime hoặc Volcengine Ark Doubao)</sub>
+- **Cuộc gọi**: "Gọi cho thợ sửa và hỏi mai mấy giờ anh ấy qua sửa máy lạnh được"; sau cuộc gọi, soạn sẵn một tin nhắn tiếp nối <sub>(chế độ Tiêu chuẩn: nhận dạng giọng nói → mô hình chat của bạn → tổng hợp giọng nói, mô hình nào cũng được; hoặc Thời gian thực với OpenAI Realtime, Volcengine Ark Doubao hoặc Google Gemini Live)</sub>
 - **Dữ liệu điện thoại**: "Dời cuộc họp ngày mai sang 4 giờ và nhắn tin cho mọi người được mời", "Mã xác minh vừa nãy là gì?", "Bật Không làm phiền và tắt nó lúc 7 giờ sáng mai"
 - **Tự động hóa**: "Điểm danh hằng ngày giúp tôi trong mấy ứng dụng mua sắm này, và từ giờ làm vào 8 giờ mỗi ngày", "Báo tôi khi món này giảm hơn 50 đô la"
 - **Ứng dụng mini**: "Làm cho tôi một app ghi lại lượng nước uống", "Tuần này tôi uống bao nhiêu nước rồi?" <sub>(công cụ nhỏ Mika làm ngay trong chat, mỗi cái có dữ liệu và giao diện riêng; tác vụ hẹn giờ và lời nhắc cũng ghi vào được)</sub>

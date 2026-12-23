@@ -89,6 +89,9 @@ internal class DisplayEventClocks(
     /** 是否存在正在追踪的屏。 */
     fun hasActive(): Boolean = clocks.isNotEmpty()
 
+    /** 这块屏是不是正在追踪(Mika 正在它上面操作)。 */
+    fun tracks(displayId: Int): Boolean = clocks.containsKey(displayId)
+
     /** 返回 [displayId] 对应的持久时钟;无效屏号返回不登记的本地时钟。 */
     fun clockFor(displayId: Int): EventClock {
         if (displayId < 0) return EventClock(now)

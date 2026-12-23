@@ -1,4 +1,4 @@
-<!-- translated-from: README.md @ 5d9a4462343b -->
+<!-- translated-from: README.md @ 5295b43dceb0 -->
 <div align="center">
 
 <img src="../media/logo.png" alt="Mika" width="88" />
@@ -77,7 +77,7 @@ Anda juga bisa mengucapkan:
 - **Web**: "Lihat apa kata orang tentang earbud ini dan rangkum kelebihan dan kekurangannya", "Unduh PDF makalah ini dan terjemahkan ke bahasa Indonesia" <sub>(peramban bawaan kelas desktop yang tetap masuk, bisa mengunduh dan mengunggah)</sub>
 - **File**: "Transkripsikan rekaman ini dan jadikan notulen rapat", "Gabungkan tabel di tangkapan layar ini menjadi satu lembar Excel" <sub>(setiap obrolan punya sandbox Linux yang menjalankan Python, Node, dan shell)</sub>
 - **Kreasi**: kirim foto, "ganti latar belakangnya jadi pantai"; "buat video 5 detik dari foto ini" <sub>(gambar dengan OpenAI atau Gemini, video dengan Volcengine Ark Seedance atau OpenAI, semuanya memakai kunci Anda sendiri)</sub>
-- **Panggilan**: "Telepon tukang servis dan tanyakan jam berapa dia bisa datang memperbaiki AC besok"; setelah panggilan, susun pesan tindak lanjut <sub>(mode Standar: pengenalan suara → model chat Anda → sintesis suara, model apa pun bisa; atau Waktu nyata dengan OpenAI Realtime atau Volcengine Ark Doubao)</sub>
+- **Panggilan**: "Telepon tukang servis dan tanyakan jam berapa dia bisa datang memperbaiki AC besok"; setelah panggilan, susun pesan tindak lanjut <sub>(mode Standar: pengenalan suara → model chat Anda → sintesis suara, model apa pun bisa; atau Waktu nyata dengan OpenAI Realtime, Volcengine Ark Doubao atau Google Gemini Live)</sub>
 - **Data ponsel**: "Pindahkan rapat besok ke jam 4 dan kirim SMS ke semua yang diundang", "Kode verifikasi barusan berapa?", "Nyalakan Jangan Ganggu dan matikan besok jam 7"
 - **Otomatisasi**: "Lakukan check-in harian saya di aplikasi belanja ini, dan mulai sekarang setiap hari jam 8", "Beri tahu saya kalau harga barang ini turun lebih dari Rp500.000"
 - **Aplikasi mini**: "Buatkan pencatat minum air", "Berapa banyak air yang saya minum minggu ini?" <sub>(alat kecil yang dibuat Mika di chat, masing-masing dengan data dan tampilannya sendiri; tugas terjadwal dan pengingat juga bisa mencatat ke dalamnya)</sub>

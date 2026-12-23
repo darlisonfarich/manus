@@ -227,6 +227,26 @@ class DiscordStoreAndChannelTest {
         assertEquals(1, h.notices.size)
     }
 
+    /**
+     * 回复一条带文件、语音的消息再写一句话:被回复的附件进不了任务,和这条消息自己带文件一样回一句提示,不丢下附件按那句话起任务;
+     * 这条消息自己带了图时,图片本身就是内容,照常起任务。
+     */
+    @Test fun quotedFileWithATextReplyGetsTheNoticeInsteadOfATaskWithoutTheFile() = runTest {
+        val h = harness(save = everyImageSaved())
+        val pdf = DiscordAttachment("f1", "report.pdf", 10L, "https://cdn.example/report.pdf", contentType = "application/pdf")
+        val quoted = DiscordReferencedMessage("q", "the report", attachments = listOf(pdf))
+        val photo = DiscordAttachment("p1", "photo.png", 10L, "https://cdn.example/photo.png", contentType = "image/png")
+
+        h.channel.handleIncoming(dm("m1", "summarize this").copy(referencedMessage = quoted))
+        assertTrue(h.received.isEmpty())
+        assertEquals("这类消息暂不支持，请发文字或图片。", h.notices.single().text)
+
+        h.channel.handleIncoming(dm("m2", "and this one").copy(attachments = listOf(photo), referencedMessage = quoted))
+        val task = h.received.single() as ChannelInput.Text
+        assertEquals("> the report\n\nand this one\n附件:/workspace/inbox/discord_m2_0.png(10 B)", task.text)
+        assertEquals(1, h.notices.size)
+    }
+
     /** 那句提示跟着这条消息的记录一起落盘:任务中心确认之前重投,提示和任务一起再交一遍。 */
     @Test fun mixedMessageIsReplayedTogetherWithItsNotice() = runTest {
         val h = harness()

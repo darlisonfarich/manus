@@ -11,7 +11,7 @@ import com.wangzan101.mika.core.workspace.AtomicFiles
 import java.io.File
 
 /**
- * ChatGPT Skydive 的登录(设置 › 手机操作 › ChatGPT Skydive):令牌整份加密存在 settings/skydive.bin。
+ * ChatGPT Skydive 的登录(聊天页右上角 ⋯ 菜单 › Skydive 实时操控):令牌整份加密存在 settings/skydive.bin。
  * 登录了任务里才有 skydive_operate;退出就删掉文件。
  */
 class SkydiveAccountStore private constructor(dir: File) {

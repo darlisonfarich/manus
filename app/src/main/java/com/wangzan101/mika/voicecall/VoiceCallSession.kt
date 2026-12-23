@@ -76,6 +76,8 @@ class VoiceCallSession(
     private val requestGate: VoiceCallRequest = VoiceCallRequest(echoWindow),
     /** 模型调的前台工具(带原话的已过安全闸,原话换成放行的当轮转写);装配方执行后用同一 callId 回结果。 */
     private val onDeskCall: (callId: String, name: String, args: JsonObject) -> Unit = { _, _, _ -> },
+    /** Provider cancelled calls that must not continue running or report results. */
+    private val onDeskCallCancellation: (callIds: Set<String>) -> Unit = {},
     /** 打的字会话接不了(实时会话不收文字)时交给装配方直接派单,结果在本地显示。 */
     private val onTypedText: (text: String) -> Unit = {},
     private val onUserTranscript: (text: String, isFinal: Boolean) -> Unit = { _, _ -> },
@@ -475,6 +477,10 @@ class VoiceCallSession(
                 is VolcRealtimeEvent.FunctionCall -> {
                     thinkingSinceNanos = clockNanos() // 这轮思考还活着,调工具后重新计时
                     onFunctionCall(event)
+                }
+                is VolcRealtimeEvent.ToolCallCancellation -> {
+                    synchronized(held) { held.removeAll { it.callId in event.callIds } }
+                    onDeskCallCancellation(event.callIds)
                 }
                 is VolcRealtimeEvent.Failed -> throw event.error
                 VolcRealtimeEvent.Closed -> throw VolcRealtimeException(VolcRealtimeException.Kind.NETWORK)

@@ -251,8 +251,13 @@ class TelegramChannel(
             store.pending().firstOrNull { it.messageId == partId }?.let { dispatchPending(it, account, input) }
         }
 
+        // 被回复的那条带着收不了的附件(语音、视频、文件……)时,附件进不了任务:这条消息自己没带图,就和它自己带了收不了的附件一样回提示,
+        // 不丢下附件按那句话起任务(#1535 给微信修的同一形态)。自己带了图时图片本身就是内容,照常起任务
+        val repliedUnsupported = directImages.isEmpty() &&
+            parts.firstNotNullOfOrNull { it.replyToMessage }?.hasNonImageAttachment() == true
         val unsupported = inbox.isUnsupported(rawText,
-            hasImages = directImages.isNotEmpty(), otherAttachments = kept.any { it.hasNonImageAttachment() })
+            hasImages = directImages.isNotEmpty(),
+            otherAttachments = kept.any { it.hasNonImageAttachment() } || repliedUnsupported)
         val images = if (unsupported) emptyList() else resolveImages(kept, directImages, peer, account)
 
         if (unsupported) {

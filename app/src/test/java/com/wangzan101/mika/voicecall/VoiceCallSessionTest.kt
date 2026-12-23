@@ -14,7 +14,9 @@ import java.io.IOException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.channels.ReceiveChannel
@@ -135,6 +137,7 @@ class VoiceCallSessionTest {
         idleMs: Long? = 600_000L,
         connect: suspend (Int) -> CallRealtimeSession,
         onDeskCall: (String, String, JsonObject) -> Unit = { _, _, _ -> },
+        onDeskCallCancellation: (Set<String>) -> Unit = {},
         onTypedText: (String) -> Unit = {},
         clockNanos: () -> Long,
         nowMillis: () -> Long,
@@ -156,6 +159,7 @@ class VoiceCallSessionTest {
             echoWindow = echoWindow,
             requestGate = requestGate,
             onDeskCall = onDeskCall,
+            onDeskCallCancellation = onDeskCallCancellation,
             onTypedText = onTypedText,
             onUserTranscript = { text, isFinal -> userTranscripts += text to isFinal },
             onAssistantTranscript = { text, isFinal -> assistantTranscripts += text to isFinal },
@@ -174,10 +178,11 @@ class VoiceCallSessionTest {
         idleMs: Long? = 600_000L,
         connect: suspend (Int) -> CallRealtimeSession,
         onDeskCall: (String, String, JsonObject) -> Unit = { _, _, _ -> },
+        onDeskCallCancellation: (Set<String>) -> Unit = {},
         onTypedText: (String) -> Unit = {},
         clockNanos: () -> Long,
         nowMillis: () -> Long,
-    ) = Harness(scope, greeting, idleMs, connect, onDeskCall, onTypedText, clockNanos, nowMillis)
+    ) = Harness(scope, greeting, idleMs, connect, onDeskCall, onDeskCallCancellation, onTypedText, clockNanos, nowMillis)
 
     private fun reachActive(h: Harness, scope: kotlinx.coroutines.test.TestScope) {
         h.audio.offerChunk()
@@ -925,6 +930,28 @@ class VoiceCallSessionTest {
         assertTrue(h.audio.interruptCount >= 1)
         assertTrue("插话不取消后台任务", port.cancels.isEmpty())
         assertTrue(port.states.getValue("t1").value is TaskState.Running)
+    }
+
+    @Test fun `provider cancellation cancels the matching running desk task`() = runTest {
+        var running: Job? = null
+        lateinit var h: Harness
+        h = harness(
+            backgroundScope,
+            connect = { h.rt },
+            onDeskCall = { _, _, _ -> running = backgroundScope.launch { awaitCancellation() } },
+            onDeskCallCancellation = { ids -> if ("c1" in ids) running?.cancel() },
+            clockNanos = { currentTime * 1_000_000L },
+            nowMillis = { currentTime },
+        )
+        runCurrent()
+        reachActive(h, this)
+        h.rt.emit(VolcRealtimeEvent.UserTranscript("请帮我查一下。", isFinal = true))
+        h.rt.emit(requestCall("c1", "请帮我查一下。"))
+        runCurrent()
+        assertTrue(running?.isActive == true)
+        h.rt.emit(VolcRealtimeEvent.ToolCallCancellation(setOf("c1")))
+        runCurrent()
+        assertFalse(running?.isActive == true)
     }
 
     @Test fun `answering a spoken question with one of its options reaches the task`() = runTest {

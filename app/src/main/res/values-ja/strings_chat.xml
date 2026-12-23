@@ -279,6 +279,11 @@
     <string name="chat_audio">音声</string>
     <string name="chat_audio_play">再生</string>
     <string name="chat_audio_stop">停止</string>
+    <string name="chat_auto_read">この会話の自動読み上げ</string>
+    <string name="chat_auto_read_default">既定の設定に従う</string>
+    <string name="chat_auto_read_on">オン</string>
+    <string name="chat_auto_read_off">オフ</string>
+    <string name="chat_stop_reading">読み上げを停止</string>
     <string name="plus_clipboard">クリップボード</string>
     <string name="plus_sub_teach">一度見せれば Mika が覚えます</string>
     <string name="plus_skills_empty">個人スキルはまだありません。やり遂げたタスクから Mika が覚えたスキルがここに表示されます。</string>

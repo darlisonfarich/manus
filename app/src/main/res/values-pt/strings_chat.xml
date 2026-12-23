@@ -305,6 +305,11 @@
     <string name="chat_audio">Áudio</string>
     <string name="chat_audio_play">Reproduzir</string>
     <string name="chat_audio_stop">Parar</string>
+    <string name="chat_auto_read">Leitura automática nesta conversa</string>
+    <string name="chat_auto_read_default">Usar o padrão</string>
+    <string name="chat_auto_read_on">Ativada</string>
+    <string name="chat_auto_read_off">Desativada</string>
+    <string name="chat_stop_reading">Parar leitura</string>
     <string name="plus_clipboard">Área de transferência</string>
     <string name="plus_sub_teach">Mostre uma vez e o Mika aprende</string>
     <string name="plus_skills_empty">Ainda não há habilidades pessoais. As que o Mika aprender com tarefas concluídas aparecerão aqui.</string>

@@ -186,6 +186,13 @@ val Exchange.deskRef: String? get() = if (goal.isEmpty()) deskTasks.firstOrNull(
 internal fun deskReplyShown(ex: Exchange): Boolean =
     ex.deskReply != null && (ex.status == ExchangeStatus.Working || ex.deskReply.isNotBlank() || ex.status is ExchangeStatus.Failed)
 
+/**
+ * 前台没回成时写给用户看的原因;没失败、没记原因的为 null。
+ * 带附件的一句不经前台模型,记下的是派单的内部原因(`files_not_ready` 一类),不给用户看。
+ */
+internal fun deskFailureReason(ex: Exchange): String? =
+    (ex.status as? ExchangeStatus.Failed)?.reason?.takeIf { it.isNotBlank() && !AttachmentMessage.parse(ex.goal).hasAttachments }
+
 /** 插话下面那行小字;还没有去向时不写。[paused] 时任务正等着用户处理,说明这句要等继续后才生效。 */
 fun steerLabel(state: SteerState, paused: Boolean = false): String? = when (state) {
     SteerState.Pending, SteerState.Withdrawn -> null

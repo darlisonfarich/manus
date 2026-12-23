@@ -20,6 +20,7 @@ provider	com.wangzan101.mika.web.WebFilesProvider
 provider	rikka.shizuku.ShizukuProvider
 receiver	com.wangzan101.mika.calls.CallNotificationAction
 receiver	com.wangzan101.mika.calls.OwnerReplyReceiver
+receiver	com.wangzan101.mika.media.StopReadingReceiver
 receiver	com.wangzan101.mika.setup.BootRestoreReceiver
 receiver	com.wangzan101.mika.setup.PairingCodeReceiver
 receiver	com.wangzan101.mika.task.TriggerAlarmReceiver
@@ -34,6 +35,7 @@ service	com.wangzan101.mika.calls.MikaInCallService
 service	com.wangzan101.mika.capsule.CapsuleTileService
 service	com.wangzan101.mika.discord.DiscordService
 service	com.wangzan101.mika.mcp.McpService
+service	com.wangzan101.mika.media.ReadAloudService
 service	com.wangzan101.mika.proactive.NoticeListenerService
 service	com.wangzan101.mika.sandbox.SandboxService
 service	com.wangzan101.mika.settings.ChatGptSignInService

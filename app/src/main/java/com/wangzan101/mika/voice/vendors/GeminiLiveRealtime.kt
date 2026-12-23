@@ -147,6 +147,13 @@ internal object GeminiLiveProtocol {
     fun functionCall(part: JsonObject?): JsonObject? =
         (part?.get("functionCall") as? JsonObject)?.takeIf { it.string("name") != null }
 
+    /** Reads the ids from a server `toolCallCancellation` frame. */
+    fun toolCallCancellation(frame: JsonObject): List<String>? {
+        val cancellation = frame["toolCallCancellation"] as? JsonObject ?: return null
+        val ids = cancellation["ids"] as? JsonArray ?: return emptyList()
+        return ids.mapNotNull { (it as? JsonPrimitive)?.takeIf { value -> value.isString }?.content }
+    }
+
     /** The client's half of a tool call: {toolResponse:{functionResponses:[{id?,name,response}]}}. */
     fun toolResponse(callId: String, name: String, result: JsonObject): String = buildJsonObject {
         putJsonObject("toolResponse") {
@@ -254,7 +261,10 @@ internal class GeminiLiveSession(
     private var audioActive = false
     /** Outstanding tool calls: call id to tool name, so [sendToolResult] can name the response. */
     private val pendingToolCalls = mutableMapOf<String, String>()
+    private val cancelledToolCalls = mutableSetOf<String>()
     private var toolCallCounter = 0
+    /** 合成的 callId 的前缀,每次连接一个新值:通话重试会新建会话,而安全闸按 callId 认重放、跨重试不重置(同 CascadeVoiceSession 的 sessionTag)。 */
+    private val callIdTag = java.util.UUID.randomUUID().toString().take(8)
 
     /** Single consumer; the terminal event arrives after the channel closes. */
     override val events: Flow<VolcRealtimeEvent> = flow {
@@ -353,6 +363,7 @@ internal class GeminiLiveSession(
             abort(errorOf(frame))
             return
         }
+        GeminiLiveProtocol.toolCallCancellation(frame)?.let { handleToolCallCancellation(it); return }
         // Function calls can arrive as their own top-level frame too, not only inside modelTurn.
         (frame["toolCall"] as? JsonObject)?.let { handleToolCallFrame(it); return }
         val content = frame["serverContent"] as? JsonObject ?: return
@@ -366,22 +377,33 @@ internal class GeminiLiveSession(
         }
     }
 
+    /** Drops cancelled calls before their execution side can send a stale response. */
+    private fun handleToolCallCancellation(callIds: List<String>) {
+        val cancelled = callIds.toCollection(LinkedHashSet())
+        cancelledToolCalls += cancelled
+        cancelled.forEach { pendingToolCalls.remove(it) }
+        if (cancelled.isNotEmpty()) publish(VolcRealtimeEvent.ToolCallCancellation(cancelled))
+    }
+
     /** Registers one model tool call and publishes it; the id rides back with the response. */
     private fun emitFunctionCall(call: JsonObject?) {
         val name = call?.string("name") ?: return
         userTurn.onToolCall()
-        val id = call.string("id") ?: "gemini-tool-%d".format(++toolCallCounter)
+        val id = call.string("id") ?: "gemini-$callIdTag-%d".format(++toolCallCounter)
         pendingToolCalls[id] = name
         publish(VolcRealtimeEvent.FunctionCall(id, name, (call["args"] as? JsonObject) ?: JsonObject(emptyMap())))
     }
 
     /** One tool result per call id, in the Live API's toolResponse shape. */
     @Synchronized override fun sendToolResult(callId: String, result: JsonObject): Boolean {
+        if (callId in cancelledToolCalls) return false
         val name = pendingToolCalls[callId] ?: return false
         if (result.toString().length > VolcRealtimeProtocol.MAX_TOOL_RESULT_CHARS) return false
         pendingToolCalls.remove(callId)
         return send(GeminiLiveProtocol.toolResponse(callId, name, result))
     }
+
+    @Synchronized override fun isToolCallCancelled(callId: String): Boolean = callId in cancelledToolCalls
 
     private fun handleServerContent(content: JsonObject) {
         // Transcripts ride inside objects: interimInputTranscription updates while the user talks,

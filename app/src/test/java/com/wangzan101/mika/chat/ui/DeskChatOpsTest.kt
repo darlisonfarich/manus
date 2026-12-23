@@ -12,6 +12,8 @@ import com.wangzan101.mika.chat.SharedDraft
 import com.wangzan101.mika.chat.SharedDraftStore
 import com.wangzan101.mika.core.agent.DeskTurn
 import com.wangzan101.mika.core.agent.FailKind
+import com.wangzan101.mika.core.agent.FailureCode
+import com.wangzan101.mika.core.agent.FailureTexts
 import com.wangzan101.mika.core.agent.GateReason
 import com.wangzan101.mika.core.agent.GeneratedAudio
 import com.wangzan101.mika.core.agent.QuoteMessage
@@ -36,6 +38,7 @@ import com.wangzan101.mika.core.miniapp.MiniAppMark
 import com.wangzan101.mika.core.miniapp.PageValues
 import com.wangzan101.mika.core.model.Capabilities
 import com.wangzan101.mika.core.model.Message
+import com.wangzan101.mika.core.model.ModelError
 import com.wangzan101.mika.core.model.ModelReply
 import com.wangzan101.mika.core.model.Part
 import com.wangzan101.mika.core.model.Role
@@ -223,7 +226,8 @@ class DeskChatOpsTest {
             io = io, desk = deps, sandboxReady = MutableStateFlow(true), mainModels = mainModels,
             removeConversation = deleter(store)::delete,
             sharedDrafts = sharedDrafts, importAttachments = importAttachments, branchWorkspace = branchWorkspace,
-            autoRead = autoRead, speakText = speakText, playAudio = playAudio, clock = clock).also { runCurrent() }
+            voiceReady = MutableStateFlow(true), autoRead = autoRead, speakText = speakText,
+            playAudio = playAudio, clock = clock).also { runCurrent() }
         return Harness(vm, store, port, sunk) { entry(it).first }
     }
 
@@ -278,6 +282,48 @@ class DeskChatOpsTest {
         assertTrue(h.vm.pendingReplyTitles.value.isEmpty())
         // 没开任务、没插话
         assertTrue(calls.isEmpty())
+    }
+
+    // 没回成的原因要给用户看:当场和重开对话后都在,说了一半才出错的也有
+    @Test fun failedReplyShowsWhyNowAndAfterReopening() = runTest {
+        val h = harness(ScriptBrain({ text, ctx ->
+            if (text == "说一半") ctx.say("先说一点")
+            throw ModelError.QuotaExceeded()
+        }))
+        h.vm.openConversation("c")
+        runCurrent()
+        assertTrue(h.vm.send("hey", ok))
+        runCurrent()
+        assertTrue(h.vm.send("说一半", ok))
+        runCurrent()
+        val why = FailureTexts.text(FailureCode.QuotaExceeded)
+        val rows = h.vm.ui.value.exchanges
+        assertEquals(listOf("", "先说一点"), rows.map { it.deskReply })
+        assertEquals(listOf(why, why), rows.map(::deskFailureReason))
+        assertEquals(listOf(why, why), h.store.turns("c").map { deskFailureReason(ChatReduce.fromTurn(it)) })
+    }
+
+    // 带附件的一句没派成:记下的是内部原因,不拿给用户看
+    @Test fun failedAttachmentDispatchKeepsItsInternalReasonOffTheScreen() = runTest {
+        val h = harness(ScriptBrain({ _, _ -> error("Attachments must not reach the model") }),
+            importAttachments = { _, _ -> ImportResult(listOf("/workspace/inbox/合同.pdf" to 12L), emptyList()) })
+        h.vm.openConversation("c")
+        h.vm.attach(listOf("content://x/合同.pdf"))
+        runCurrent()
+        assertTrue(h.vm.send("审合同", ok))
+        runCurrent()
+        val row = h.vm.ui.value.exchanges.single()
+        assertEquals(ExchangeStatus.Failed("not_prepared"), row.status)
+        assertTrue(deskReplyShown(row))
+        assertNull(deskFailureReason(row))
+        assertNull(deskFailureReason(ChatReduce.fromTurn(h.store.turns("c").single())))
+    }
+
+    @Test fun repliesThatDidNotFailHaveNoReason() {
+        fun row(status: ExchangeStatus) = Exchange("hey", emptyList(), status, live = false, deskReply = "")
+        assertNull(deskFailureReason(row(ExchangeStatus.Working)))
+        assertNull(deskFailureReason(row(ExchangeStatus.Done("好", null))))
+        assertNull(deskFailureReason(row(ExchangeStatus.Failed(" "))))
     }
 
     @Test fun returningFromTheDrawerRestoresTheStreamingAndQueuedReplies() = runTest {
@@ -712,6 +758,28 @@ class DeskChatOpsTest {
         h.port.states.getValue("child-2").value = TaskState.Failed("没有空位", FailKind.GaveUp)
         runCurrent()
         assertEquals(listOf("好,我让后面去订。", "明早 8 点", "好,我让后面去订。", "没订上。"), spoken)
+    }
+
+    @Test fun aDraftOverrideAppliesToItsFirstReplyAndStaysWithThatConversation() = runTest {
+        val global = MutableStateFlow(false)
+        val spoken = mutableListOf<String>()
+        val h = harness(ScriptBrain({ _, ctx -> ctx.say("答。") }), autoRead = global, speakText = { spoken += it })
+        h.vm.chooseAutoRead(true)
+        assertTrue(h.vm.send("一", ok))
+        runCurrent()
+        val id = h.vm.ui.value.conversationId!!
+        assertEquals(true, h.store.settings(id).autoRead)
+        assertEquals(listOf("答。"), spoken)
+        h.vm.newConversation()
+        assertEquals(null, h.vm.conversationSettings().autoRead)
+        global.value = true
+        h.vm.chooseAutoRead(false)
+        assertTrue(h.vm.send("二", ok))
+        runCurrent()
+        assertEquals(listOf("答。"), spoken)
+        h.vm.openConversation(id)
+        runCurrent()
+        assertEquals(true, h.vm.conversationSettings().autoRead)
     }
 
     @Test fun autoReadOffReadsNoDeskAnswer() = runTest {

@@ -279,6 +279,11 @@
     <string name="chat_audio">Âm thanh</string>
     <string name="chat_audio_play">Phát</string>
     <string name="chat_audio_stop">Dừng</string>
+    <string name="chat_auto_read">Tự động đọc trong cuộc trò chuyện này</string>
+    <string name="chat_auto_read_default">Theo mặc định</string>
+    <string name="chat_auto_read_on">Bật</string>
+    <string name="chat_auto_read_off">Tắt</string>
+    <string name="chat_stop_reading">Dừng đọc</string>
     <string name="plus_clipboard">Bảng tạm</string>
     <string name="plus_sub_teach">Chỉ một lần và Mika sẽ học</string>
     <string name="plus_skills_empty">Chưa có kỹ năng cá nhân. Các kỹ năng Mika học từ tác vụ đã hoàn thành sẽ xuất hiện ở đây.</string>
