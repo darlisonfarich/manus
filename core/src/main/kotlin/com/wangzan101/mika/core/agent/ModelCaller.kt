@@ -49,6 +49,14 @@ internal class ModelCaller(
     /** 主模型的备援(项目 3):主模型这一步失败且 [Failover] 说换,就按序接手;默认没有,行为和原来一样。 */
     private val fallbacks: List<ChatModel> = emptyList(),
 ) {
+    /**
+     * 这次请求放不放开并行工具调用,按这次发出去的工具定:里面有作用在屏幕上的工具(手机、网页)就保持每轮一个调用——
+     * 主循环对屏幕动作每轮只执行第一个,其余回 parallel_tool_call_skipped,放开了模型会一次写好几个动作、白写还以为做了;
+     * 没有屏幕工具、又有可并行的只读工具时才放开,让模型一轮里并发查资料、读文件。
+     */
+    internal fun parallelToolCalls(specs: List<ToolSpec>): Boolean =
+        specs.none { tools.surfaceOf(it.name) != null } && specs.any { tools.parallelSafe(it.name) }
+
     /** 每个模型一份压缩状态:各自的上下文、各自发出的那份历史,轻量模型那次压缩不连累主模型的请求前缀。 */
     private val compressors = java.util.IdentityHashMap<ChatModel, ContextCompressor>()
     private fun compressorFor(m: ChatModel) =
@@ -159,18 +167,19 @@ internal class ModelCaller(
                 (e is ModelError.Server && e.status in 400..499)) r.disable()
             null
         }
-        val first = light?.first?.parts?.firstActionCall()
-        if (light != null && first != null && !needsMain(first)) return light
+        val actions = light?.first?.parts?.actionCalls().orEmpty()
+        val blocked = actions.firstOrNull(::needsMain)
+        if (light != null && actions.isNotEmpty() && blocked == null) return light
         r.noteTrouble()
         val reply = light?.first
         val used = light?.second
         val text = reply?.parts?.filterIsInstance<Part.Text>()?.joinToString("") { it.text }?.trim().orEmpty()
         emit(RunEvent.ModelReply(
-            now(), step, RunEvent.clip(Redactor.text(text)), first?.name, first?.let { Redactor.args(tools.verb(it.name), it.argsJson, secretField = true) },
+            now(), step, RunEvent.clip(Redactor.text(text)), blocked?.name, blocked?.let { Redactor.args(tools.verb(it.name), it.argsJson, secretField = true) },
             reply?.usage?.inputTokens, reply?.usage?.outputTokens, reply?.usage?.cachedInputTokens, now() - asked,
             used?.name ?: picked.name, ROLE_LIGHT_REJECTED, group = r.groupOf(picked),
         ))
-        emit(RunEvent.State(now(), "light_to_main", first?.name ?: if (light == null) "light_error" else "no_tool"))
+        emit(RunEvent.State(now(), "light_to_main", blocked?.name ?: if (light == null) "light_error" else "no_tool"))
         onText?.invoke("")
         restarted(now())
         return askRouted(history, specs, step, onText = onText)
@@ -349,8 +358,8 @@ internal class ModelCaller(
                 val sentAt = now()
                 lastRetryWaitMs = clock.firstAttemptAt?.let { sentAt - it } ?: 0L
                 if (clock.firstAttemptAt == null) clock.firstAttemptAt = sentAt
-                // 主循环每轮只执行第一个工具调用(其余回 parallel_tool_call_skipped):请适配器在支持的协议上关掉并行调用
-                suspend fun invokeModel(): ModelReply = withContext(SingleToolCall()) {
+                val mode = if (parallelToolCalls(specs)) kotlin.coroutines.EmptyCoroutineContext else SingleToolCall()
+                suspend fun invokeModel(): ModelReply = withContext(mode) {
                     val prompt = promptTransform?.invoke(systemPrompt) ?: systemPrompt
                     if (onText == null) using.complete(prompt, sent.messages, specs)
                     else if (using is StreamingChatModel) using.completeStreaming(prompt, sent.messages, specs, onText)

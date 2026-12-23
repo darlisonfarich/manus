@@ -147,6 +147,17 @@ class AgentLoopLightTest {
         assertTrue(sink.list.filterIsInstance<RunEvent.ToolResult>().none { it.tool == "phone_tap" })
     }
 
+    @Test fun lightReplyWithMainOnlySecondCallIsAskedAgainOfMain() = runTest {
+        val main = Named("main", FakeModel(tools(call("phone_observe")), tools(call("phone_observe")), finish()))
+        val light = Named("light", FakeModel(tools(call("phone_observe"), call("end_not_done", """{"message":"skip"}"""))))
+        val sink = Events()
+        val end = loop(main, light, sink).run("t")
+        assertTrue(end is TaskState.Succeeded)
+        assertEquals(1, light.requests.size)
+        assertTrue(sink.list.filterIsInstance<RunEvent.ModelReply>().any { it.role == "light_rejected" })
+        assertTrue(sink.list.filterIsInstance<RunEvent.ToolResult>().none { it.tool == "end_not_done" })
+    }
+
     @Test fun screenshotsNeverGoToTextOnlyLight() = runTest {
         val main = Named("main", FakeModel(tools(call("phone_observe")), tools(call("phone_observe")), tools(call("phone_observe")), finish()))
         val light = Named("light", FakeModel())
