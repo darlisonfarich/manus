@@ -516,6 +516,9 @@ class ShellService(
     }
 
     /** PLAY_AUDIO 拦不住时的第二条路:给这份 App 此刻在播的播放器套静音曲线;套上了至少一个返回 true。恢复 PLAY_AUDIO 时一并撤掉。 */
+    override fun closeAppVerified(packageName: String, userId: Int, forceStop: Boolean): Bundle =
+        closeAppVerifiedImpl(packageName, if (userId < 0) myUser else userId, forceStop)
+
     override fun silencePlayers(packageName: String, userId: Int): Boolean {
         val user = if (userId == myUser) null else otherUser(userId) ?: return false
         return try {

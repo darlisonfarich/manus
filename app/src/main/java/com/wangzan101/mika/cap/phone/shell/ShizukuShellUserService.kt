@@ -171,6 +171,9 @@ class ShizukuShellUserService : IMikaShell.Stub {
     override fun audibleApps(displayId: Int, keys: Array<String>?): Array<String>? =
         delegate.audibleApps(displayId, keys)
 
+    override fun closeAppVerified(packageName: String, userId: Int, forceStop: Boolean): Bundle =
+        delegate.closeAppVerified(packageName, userId, forceStop)
+
     override fun silencePlayers(packageName: String, userId: Int): Boolean =
         delegate.silencePlayers(packageName, userId)
 

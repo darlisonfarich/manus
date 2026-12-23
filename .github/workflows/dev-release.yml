@@ -2,7 +2,7 @@ name: Manus Dev Release
 
 # Publica o Manus Dev como pre-release, parametrizado pela tag (fail-closed):
 #   build-dev-102-<sha7>  -> buildType dev,  pacote .dev,  versionCode 102
-#   build-dev2-103-<sha7> -> buildType dev2, pacote .dev2, versionCode 103
+#   build-dev2-<n>=104>-<sha7> -> buildType dev2, pacote .dev2, versionCode n
 # <sha7> = 7 primeiros caracteres do commit da tag (validado no job).
 # Assinatura: chave fixa DEV (propria, nao producao; secrets MUSE_MANUS_*),
 # fingerprint pinado conferido no job; updates da MESMA variante instalam
@@ -14,7 +14,7 @@ on:
   push:
     tags:
       - "build-dev-102-*"
-      - "build-dev2-103-*"
+      - "build-dev2-*"
 
 permissions:
   contents: write
@@ -40,13 +40,14 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           if [[ "$tag" =~ ^build-dev-102-([0-9a-f]{7})$ ]]; then
             variant=dev; build_number=102; suffix=dev; label="Manus Dev"
-          elif [[ "$tag" =~ ^build-dev2-103-([0-9a-f]{7})$ ]]; then
-            variant=dev2; build_number=103; suffix=dev2; label="Manus Dev2"
+          elif [[ "$tag" =~ ^build-dev2-([0-9]+)-([0-9a-f]{7})$ ]]; then
+            variant=dev2; build_number="${BASH_REMATCH[1]}"; suffix=dev2; label="Manus Dev2"
+            if (( build_number < 104 )); then echo "Dev2 build_number $build_number < 104 (103 ja publicada)." >&2; exit 1; fi
           else
-            echo "Tag '$tag' matches neither build-dev-102-<sha7> nor build-dev2-103-<sha7>." >&2
+            echo "Tag '$tag' matches neither build-dev-102-<sha7> nor build-dev2-<n>=104>-<sha7>." >&2
             exit 1
           fi
-          sha7="${BASH_REMATCH[1]}"
+          if [[ "$variant" == "dev2" ]]; then sha7="${BASH_REMATCH[2]}"; else sha7="${BASH_REMATCH[1]}"; fi
           {
             echo "variant=$variant"
             echo "build_number=$build_number"
@@ -56,6 +57,7 @@ jobs:
             echo "version_name=0.1.$build_number-$suffix"
             echo "gradle_task=assemble${variant^}"
             echo "compile_task=compile${variant^}Kotlin"
+            echo "test_task=test${variant^}UnitTest"
           } >> "$GITHUB_OUTPUT"
           if [[ "$sha7" != "${GITHUB_SHA:0:7}" ]]; then
             echo "Tag suffix '$sha7' does not match the tagged commit ${GITHUB_SHA:0:7}." >&2
@@ -80,7 +82,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :gadgetlink:test :core:test :app:${{ steps.meta.outputs.compile_task }} --stacktrace 2>&1 | tee /tmp/build.log || {
+          ./gradlew :gadgetlink:test :core:test :app:${{ steps.meta.outputs.test_task }} :app:${{ steps.meta.outputs.compile_task }} --stacktrace 2>&1 | tee /tmp/build.log || {
             grep -E "^e: |error:|FAILED" /tmp/build.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }

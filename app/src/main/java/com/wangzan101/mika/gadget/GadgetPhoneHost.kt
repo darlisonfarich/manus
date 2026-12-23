@@ -42,6 +42,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.add
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -757,13 +758,18 @@ class GadgetPhoneHost private constructor(private val app: Context) {
         if (!PhoneGroupA.validPackage(pkg)) bad("invalid_package")
         if (!PhoneGroupA.validUser(user)) bad("user_out_of_range")
         val shell = PhoneServices.of(app).hub.shell.value ?: unavailable("helper_required")
-        val userArg = user?.let { " --user $it" } ?: ""
-        val verb = if (forceStop) "force-stop" else "kill"
-        val result = runCatching { shell.runCommand("am $verb$userArg $pkg") }
+        // Fechamento provado no helper: taskIds/recents antes-depois; recusa
+        // se alvo na principal. Sem fallback force-stop cego (Dev2 103).
+        val r = runCatching { shell.closeAppVerified(pkg, user ?: -1, forceStop) }
             .getOrElse { unavailable("close_failed") }
-        if (result.getInt("exitCode", -1) != 0) unavailable("close_failed")
+        if (!r.getBoolean("closed")) unavailable("close_not_verified:" + (r.getString("note") ?: "unknown"))
         return buildJsonObject {
             put("ok", true); put("package", pkg); put("closed", true); put("forceStop", forceStop)
+            put("verified", true); put("note", r.getString("note") ?: "")
+            putJsonArray("taskIds") { r.getIntArray("taskIds")?.forEach { add(it) } }
+            putJsonArray("recentsBefore") { r.getIntArray("recentsBefore")?.forEach { add(it) } }
+            putJsonArray("recentsAfter") { r.getIntArray("recentsAfter")?.forEach { add(it) } }
+            put("t0", r.getLong("t0")); put("t1", r.getLong("t1"))
             user?.let { put("user", it); put("clone", it == 999) }
         }
     }

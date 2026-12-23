@@ -59,6 +59,61 @@ internal fun ShellService.allTasks(): List<Any> {
     return tasks.filterNotNull()
 }
 
+/** Fechar com prova (Dev2 103): nunca force-stop cego. Task do alvo na
+ * principal = recusa (app do dono intocado). Remove tasks em display proprio
+ * (cartao sai dos recentes), force-stop/kill, reverifica tasks e recentes:
+ * closed so com alvo ausente dos dois (cartao pre-existente sem task viva e
+ * do dono: nao apaga, reporta em recentsAfter). */
+internal fun ShellService.closeAppVerifiedImpl(packageName: String, userId: Int, forceStop: Boolean): Bundle =
+    synchronized(launchLock) { closeAppVerifiedLocked(packageName, userId, forceStop) }
+
+private fun ShellService.closeAppVerifiedLocked(packageName: String, userId: Int, forceStop: Boolean): Bundle {
+    val t0 = SystemClock.elapsedRealtime()
+    val out = Bundle()
+    fun done(closed: Boolean, note: String, before: List<VirtualLaunchGuard.Row> = emptyList(),
+             recentsBefore: List<VirtualLaunchGuard.RecentRow> = emptyList(),
+             recentsAfter: List<VirtualLaunchGuard.RecentRow> = emptyList()): Bundle = out.apply {
+        putBoolean("closed", closed); putString("note", note)
+        putIntArray("taskIds", before.map { it.taskId }.toIntArray())
+        putIntArray("recentsBefore", recentsBefore.filter { it.packageName == packageName }.map { it.taskId }.toIntArray())
+        putIntArray("recentsAfter", recentsAfter.filter { it.packageName == packageName }.map { it.taskId }.toIntArray())
+        putLong("t0", t0); putLong("t1", SystemClock.elapsedRealtime())
+    }
+    val before = runCatching { targetRows(packageName, userId) }.getOrElse { return done(false, "inspect_failed") }
+    val recentsBefore = runCatching { recentRows(userId) }.getOrElse { return done(false, "recents_unreadable", before) }
+    logTaskDump("close-before", packageName, userId, before, recentsBefore)
+    if (before.any { it.displayId == Display.DEFAULT_DISPLAY }) return done(false, "target_on_main_refused", before, recentsBefore, recentsBefore)
+    val own = synchronized(displays) { displays.keys.toSet() }
+    val stray = before.filter { it.displayId !in own }
+    if (stray.isNotEmpty()) return done(false, "target_on_unknown_display_refused", before, recentsBefore, recentsBefore)
+    // Sem task propria viva: nada a fechar e NUNCA force-stop (mataria app do
+    // dono em background/cartao pre-existente). Fechado = ja ausente, provado.
+    if (before.isEmpty()) return done(true, "no_task_present", before, recentsBefore, recentsBefore)
+    // Revalida sob lock imediatamente antes de remover/matar (TOCTOU).
+    val recheck = runCatching { targetRows(packageName, userId) }.getOrElse { return done(false, "inspect_failed", before, recentsBefore) }
+    if (recheck.any { it.displayId == Display.DEFAULT_DISPLAY } || recheck.map { it.taskId }.toSet() != before.map { it.taskId }.toSet())
+        return done(false, "task_set_changed_refused", before, recentsBefore, recentsBefore)
+    before.forEach { removeTask(it.taskId) }
+    val verb = if (forceStop) "force-stop" else "kill"
+    val user = if (userId == myUser) "current" else "$userId"
+    if (exec("am", verb, "--user", user, packageName) != 0 && before.isNotEmpty())
+        return done(false, "force_stop_failed", before, recentsBefore, recentsBefore)
+    // Reverifica com janela curta: task some e nenhum cartao novo aparece.
+    val deadline = System.currentTimeMillis() + 3_000
+    while (true) {
+        val after = runCatching { targetRows(packageName, userId) }.getOrElse { return done(false, "verify_failed", before, recentsBefore) }
+        val recentsAfter = runCatching { recentRows(userId) }.getOrElse { return done(false, "recents_verify_failed", before, recentsBefore) }
+        val newCard = VirtualLaunchGuard.recentsLeaked(recentsBefore, recentsAfter, packageName, userId)
+        if (after.isEmpty() && !newCard) {
+            logTaskDump("close-after", packageName, userId, after, recentsAfter)
+            return done(true, "verified_gone", before, recentsBefore, recentsAfter)
+        }
+        if (System.currentTimeMillis() >= deadline)
+            return done(false, if (newCard) "new_recents_card" else "task_still_present", before, recentsBefore, recentsAfter)
+        Thread.sleep(50)
+    }
+}
+
 internal fun ShellService.task(taskId: Int): Any? {
     val idField = TASK_INFO.getField("taskId")
     return allTasks().firstOrNull { idField.getInt(it) == taskId }

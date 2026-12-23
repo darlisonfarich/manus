@@ -75,6 +75,20 @@ class VirtualLaunchGuardTest {
             VirtualLaunchGuard.postLaunch(listOf(row(virtual, true, 0)), main, virtual, emptySet(), setOf(0)))
     }
 
+    @Test fun recentsNewCardIsLeakPreExistingIsNot() {
+        val pkg = "com.miui.calculator"
+        fun rec(id: Int, user: Int = 0, p: String = pkg) = VirtualLaunchGuard.RecentRow(id, user, p)
+        // Caso Dev2 103: nenhum cartao antes, cartao novo depois = vazamento.
+        assertEquals(true, VirtualLaunchGuard.recentsLeaked(emptyList(), listOf(rec(42)), pkg, 0))
+        // Cartao pre-existente identico nao e novo; outro pacote/user nao conta.
+        assertEquals(false, VirtualLaunchGuard.recentsLeaked(listOf(rec(42)), listOf(rec(42)), pkg, 0))
+        assertEquals(false, VirtualLaunchGuard.recentsLeaked(emptyList(), listOf(rec(42, 999), rec(43, 0, "other.pkg")), pkg, 0))
+        // Identidade ilegivel do alvo nunca aprova.
+        assertEquals(true, VirtualLaunchGuard.recentsLeaked(emptyList(), listOf(rec(-1)), pkg, 0))
+        // Cartao que some no fim mas existiu no meio: snapshot do meio acusa.
+        assertEquals(true, VirtualLaunchGuard.recentsLeaked(emptyList(), listOf(rec(42)), pkg, 0))
+    }
+
     @Test fun handlerRequiresNewVisibleTaskOnVirtual() {
         // Sem pouso (system silencioso) nao aprova; handler velho visivel nao aprova.
         assertEquals(VirtualLaunchGuard.PostLaunch.NO_TASK_YET,

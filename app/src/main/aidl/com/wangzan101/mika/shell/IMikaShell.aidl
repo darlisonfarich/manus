@@ -172,6 +172,11 @@ interface IMikaShell {
     // 恢复这份 App 的 PLAY_AUDIO 时一并撤掉
     boolean silencePlayers(String packageName, int userId) = 70;
 
+    // Fechar app da virtual com prova: snapshot tasks/recents, recusa se task na
+    // principal, removeTask das tasks em display proprio, force-stop/kill,
+    // reverifica tasks+recents. Bundle: closed, taskIds, recentsBefore/After, note, t0/t1.
+    Bundle closeAppVerified(String packageName, int userId, boolean forceStop) = 71;
+
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
 }

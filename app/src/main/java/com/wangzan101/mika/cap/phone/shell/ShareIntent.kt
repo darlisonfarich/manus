@@ -9,7 +9,7 @@ object ShareIntent {
     const val TYPE = "text/plain"
 
     fun of(packageName: String, text: String): Intent = Intent(Intent.ACTION_SEND).setType(TYPE).putExtra(Intent.EXTRA_TEXT, text)
-        .setPackage(packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        .setPackage(packageName).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS)
 
     /** 文件分享:ACTION_SEND + EXTRA_STREAM,只交给一个包;content URI 允许对方读取。 */
     fun ofFile(packageName: String, uri: Uri, mime: String, text: String?): Intent = Intent(Intent.ACTION_SEND)
@@ -19,7 +19,7 @@ object ShareIntent {
         .apply {
             if (!text.isNullOrBlank()) putExtra(Intent.EXTRA_TEXT, text)
             setClipData(ClipData.newRawUri(null, uri))
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
 
     /**
@@ -27,12 +27,12 @@ object ShareIntent {
      * 它的短名,直接指定;有几个时只限定包,由系统问用哪一个。
      */
     fun amArgs(displayId: Int, packageName: String, text: String, component: String?): List<String> =
-        listOf("am", "start", "--display", "$displayId", "-a", Intent.ACTION_SEND, "-t", TYPE, "--es", Intent.EXTRA_TEXT, text) +
+        listOf("am", "start", "--display", "$displayId", "--activity-exclude-from-recents", "-a", Intent.ACTION_SEND, "-t", TYPE, "--es", Intent.EXTRA_TEXT, text) +
             (component?.let { listOf("-n", it) } ?: listOf("-p", packageName))
 
     /** 文件分享的 `am start` 参数:EXTRA_STREAM 用 `--eu` 传,并允许对方读这个 content URI。 */
     fun amArgsFile(displayId: Int, packageName: String, uri: Uri, mime: String, text: String?, component: String?): List<String> =
-        listOf("am", "start", "--display", "$displayId", "-a", Intent.ACTION_SEND, "-t", mime,
+        listOf("am", "start", "--display", "$displayId", "--activity-exclude-from-recents", "-a", Intent.ACTION_SEND, "-t", mime,
             "--eu", Intent.EXTRA_STREAM, uri.toString(), "--grant-read-uri-permission") +
             (text?.takeIf { it.isNotBlank() }?.let { listOf("--es", Intent.EXTRA_TEXT, it) } ?: emptyList()) +
             (component?.let { listOf("-n", it) } ?: listOf("-p", packageName))

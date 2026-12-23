@@ -21,6 +21,19 @@ object VirtualLaunchGuard {
 
     enum class PostLaunch { OK, NO_TASK_YET, LEAKED_TO_MAIN }
 
+    /** Cartao nos recentes do dono (identidade completa, nao so pacote). */
+    data class RecentRow(val taskId: Int, val userId: Int, val packageName: String)
+
+    // Cartao NOVO do alvo nos recentes durante/depois do lancamento virtual =
+    // vazamento (Dev2 103: task na virtual, cartao na tela do dono). Cartao
+    // pre-existente identico nao e novo; identidade ilegivel nunca aprova.
+    fun recentsLeaked(before: List<RecentRow>, now: List<RecentRow>,
+                      packageName: String, userId: Int): Boolean {
+        val beforeIds = before.map { it.taskId to it.userId }.toSet()
+        return now.any { it.packageName == packageName && it.userId == userId &&
+            (it.taskId <= 0 || (it.taskId to it.userId) !in beforeIds) }
+    }
+
     // Fail-closed (critico+Sam): qualquer task do alvo na principal, visivel ou
     // oculta, recusa. Mover cria risco de mexer/expor na tela do dono (TOCTOU);
     // recusar e a unica posicao de exposicao zero. MOVE_FROM_MAIN nao e mais retornado nem usado: nenhum caminho move task.

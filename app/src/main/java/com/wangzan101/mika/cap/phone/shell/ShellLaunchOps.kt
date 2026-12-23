@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.content.pm.ResolveInfo
 import android.net.Uri
 import android.os.Build
+import android.os.SystemClock
 import android.os.Bundle
 import android.os.UserHandle
 import android.os.UserManager
@@ -31,6 +32,7 @@ import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.START_LEAKED_T
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.START_LAUNCH_UNKNOWN
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.PROFILE_API_VISIBILITY_HIDDEN
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.TASK_INFO
+import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.MAX_TASKS
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.USER_CURRENT
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.sameCopy
 
@@ -43,6 +45,12 @@ import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.sameCopy
  * 往 [displayId] 启动用的 ActivityOptions。主屏灭着时先唤醒 Mika 这块屏所在的组(见 [DisplayAwake.beforeUse]),
  * 不然 App 落在睡着的屏上,启动后点不动。
  */
+// Lancamento virtual NUNCA cria cartao nos recentes do dono (regressao
+// Dev2 103 / comportamento Manus antigo): EXCLUDE_FROM_RECENTS no intent raiz
+// de toda rota virtual. Sem isso task em display virtual lista nos recentes.
+internal fun virtualLaunchFlags(): Int =
+    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+
 internal fun ShellService.launchOptions(displayId: Int): ActivityOptions {
     awake.beforeUse(displayId)
     return ActivityOptions.makeBasic().setLaunchDisplayId(displayId)
@@ -94,8 +102,10 @@ internal fun ShellService.start(displayId: Int, packageName: String, userId: Int
     // ao lançar. Move pra virtual ANTES do intent e verifica; falhou = não lança.
     preLaunchRefusal(packageName, userId)?.let { return it }
     val beforeRows = runCatching { targetRows(packageName, userId) }.getOrElse { return START_ERROR }
+    val beforeRecents = runCatching { recentRows(userId) }.getOrElse { return START_ERROR }
+    logTaskDump("before", packageName, userId, beforeRows, beforeRecents)
     val intent = launchIntent(packageName, userId) ?: return START_NOT_FOUND
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    intent.addFlags(virtualLaunchFlags())
     val options = launchOptions(displayId).toBundle()
     // TOCTOU: revalida imediatamente antes do intent (residual honesto: corrida
     // dono-abre-no-meio entre esta leitura e o start e indistinguivel sem
@@ -103,16 +113,18 @@ internal fun ShellService.start(displayId: Int, packageName: String, userId: Int
     preLaunchRefusal(packageName, userId)?.let { return it }
     // 另一份用户里的先走桌面打开图标的那条路:有的系统对程序启动的另一份先弹「用哪一个打开」,桌面这条路不弹
     val component = intent.component
-    val ok = if (userId != myUser && component != null && startAsLauncher(component, userId, options)) true else try {
+    // Clone/outro user: startAsLauncher nao carrega flags (criaria cartao nos
+    // recentes) — rota proibida; shell/am com EXCLUDE_FROM_RECENTS ou erro.
+    val ok = try {
         startAsShell(intent, null, options, if (userId == myUser) USER_CURRENT else userId, "$packageName, user $userId")
     } catch (t: Throwable) {
         MikaLog.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
         val flat = intent.component?.flattenToShortString() ?: return START_NOT_FOUND
         val user = if (userId == myUser) emptyArray() else arrayOf("--user", "$userId")
-        exec("am", "start", *user, "--display", "$displayId", "-n", flat) == 0
+        exec("am", "start", *user, "--display", "$displayId", "--activity-exclude-from-recents", "-n", flat) == 0
     }
     if (!ok) return START_ERROR
-    verifyOnVirtual(displayId, packageName, userId, mainVisibleBefore, beforeRows)
+    verifyOnVirtual(displayId, packageName, userId, mainVisibleBefore, beforeRows, beforeRecents)
 }
 
 /** Tasks da cópia-alvo ([packageName]+[userId]) em todos os displays, p/ [VirtualLaunchGuard]. */
@@ -179,6 +191,32 @@ internal fun ShellService.targetRowsAnyUser(packageName: String): List<VirtualLa
         VirtualLaunchGuard.Row(d, visibleField?.getBoolean(it) ?: seen.add(d), idField.getInt(it), userField.getInt(it)) }
 }
 
+/** Recentes do usuario via IActivityTaskManager.getRecentTasks (shell tem
+ * REAL_GET_TASKS). Ilegivel lanca: chamador recusa fail-closed. */
+internal fun ShellService.recentRows(userId: Int): List<VirtualLaunchGuard.RecentRow> {
+    val m = taskManager.javaClass.methods.firstOrNull {
+        it.name == "getRecentTasks" && it.parameterTypes.size == 3 }
+        ?: throw IllegalStateException("getRecentTasks unavailable")
+    // Retorno e ParceledListSlice<RecentTaskInfo>, nao List (critico): desembrulha getList().
+    val slice = m.invoke(taskManager, 500, 0, userId)
+        ?: throw IllegalStateException("getRecentTasks returned null")
+    val tasks = (slice as? List<*>) ?: slice.javaClass.getMethod("getList").invoke(slice) as? List<*>
+        ?: throw IllegalStateException("getRecentTasks slice unreadable")
+    val idField = TASK_INFO.getField("taskId"); val userField = TASK_INFO.getField("userId")
+    return tasks.filterNotNull().flatMap { t ->
+        packagesOf(t).distinct().map { pkg ->
+            VirtualLaunchGuard.RecentRow(idField.getInt(t), userField.getInt(t), pkg) }
+    }
+}
+
+/** Dump de prova antes/durante/depois: taskId/display/user + recentes, com relogio. */
+internal fun ShellService.logTaskDump(phase: String, packageName: String, userId: Int,
+    rows: List<VirtualLaunchGuard.Row>, recents: List<VirtualLaunchGuard.RecentRow>) {
+    MikaLog.i(TAG, "taskdump phase=$phase t=${SystemClock.elapsedRealtime()} pkg=$packageName user=$userId " +
+        "tasks=${rows.map { "${it.taskId}@d${it.displayId}/u${it.userId}/v${it.visible}" }} " +
+        "recents=${recents.filter { it.packageName == packageName }.map { "${it.taskId}/u${it.userId}" }}")
+}
+
 /**
  * Pos-lancamento: sucesso so apos janela tardia estavel (80 polls/25ms = 2s
  * visivel na virtual, teto 10s) sem task-alvo nem task nova visivel na
@@ -190,6 +228,7 @@ internal fun ShellService.verifyOnVirtual(
     displayId: Int, packageName: String, userId: Int,
     mainVisibleBefore: Set<Int> = mainVisibleTaskIds(),
     beforeRows: List<VirtualLaunchGuard.Row> = emptyList(),
+    beforeRecents: List<VirtualLaunchGuard.RecentRow>? = null,
 ): Int {
     val beforeIds = beforeRows.map { it.taskId }.toSet()
     val beforeVisibleVirtual = beforeRows.filter { it.displayId == displayId && it.visible }.map { it.taskId }.toSet()
@@ -203,7 +242,29 @@ internal fun ShellService.verifyOnVirtual(
             return START_LEAKED_TO_MAIN
         }
         when (VirtualLaunchGuard.postLaunch(rows, Display.DEFAULT_DISPLAY, displayId, beforeIds, beforeVisibleVirtual)) {
-            VirtualLaunchGuard.PostLaunch.OK -> if (++stableOk >= 80) return START_OK else Thread.sleep(25)
+            VirtualLaunchGuard.PostLaunch.OK -> {
+                ++stableOk
+                if (beforeRecents != null && stableOk % 20 == 0) {
+                    val mid = runCatching { recentRows(userId) }.getOrElse { return START_LAUNCH_UNKNOWN }
+                    if (VirtualLaunchGuard.recentsLeaked(beforeRecents, mid, packageName, userId)) {
+                        logTaskDump("during", packageName, userId, rows, mid)
+                        MikaLog.e(TAG, "virtual launch RECENTS LEAK during window: $packageName; do-not-retry")
+                        return START_LEAKED_TO_MAIN
+                    }
+                }
+                if (stableOk >= 80) {
+                    // Prova final: nenhum cartao novo do alvo nos recentes.
+                    if (beforeRecents != null) {
+                        val nowRecents = runCatching { recentRows(userId) }.getOrElse { return START_LAUNCH_UNKNOWN }
+                        logTaskDump("after", packageName, userId, rows, nowRecents)
+                        if (VirtualLaunchGuard.recentsLeaked(beforeRecents, nowRecents, packageName, userId)) {
+                            MikaLog.e(TAG, "virtual launch RECENTS LEAK: $packageName new card in owner recents; do-not-retry")
+                            return START_LEAKED_TO_MAIN
+                        }
+                    }
+                    return START_OK
+                } else Thread.sleep(25)
+            }
             VirtualLaunchGuard.PostLaunch.NO_TASK_YET -> { stableOk = 0; Thread.sleep(25) }
             VirtualLaunchGuard.PostLaunch.LEAKED_TO_MAIN -> return START_LEAKED_TO_MAIN
         }
@@ -418,7 +479,7 @@ internal fun ShellService.packagesOf(task: Any): List<String> = listOf("baseActi
 internal fun ShellService.launchView(displayId: Int, action: String?, uri: String?, packageName: String?): Int = synchronized(launchLock) {
     if (!ownDisplay(displayId)) return START_ERROR
     ShellLinks.refuse(action, uri, packageName)?.let { return it }
-    val intent = Intent(action ?: Intent.ACTION_VIEW).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    val intent = Intent(action ?: Intent.ACTION_VIEW).addFlags(virtualLaunchFlags())
     uri?.let { intent.data = Uri.parse(it) }
     packageName?.let { intent.setPackage(it) }
     // 网页式链接只交给声明了可从链接打开的页面,不碰 App 的内部页面
@@ -440,7 +501,7 @@ internal fun ShellService.launchView(displayId: Int, action: String?, uri: Strin
         val target = intent.component?.let { listOf("-n", it.flattenToShortString()) }
             ?: (listOf("-a", intent.action!!) + listOfNotNull(uri?.let { "-d" }, uri) + listOfNotNull(packageName?.let { "-p" }, packageName) +
                 (if (action == null) listOf("-c", Intent.CATEGORY_BROWSABLE) else emptyList()))
-        exec("am", "start", "--display", "$displayId", *target.toTypedArray()) == 0
+        exec("am", "start", "--display", "$displayId", "--activity-exclude-from-recents", *target.toTypedArray()) == 0
     }
     if (!ok) return START_ERROR
     verifyHandlersOnVirtual(displayId, handlers, mainVisibleBefore, virtualVisibleBefore)
@@ -449,13 +510,14 @@ internal fun ShellService.launchView(displayId: Int, action: String?, uri: Strin
 /** [ShellService.startShare] 的实现。 */
 internal fun ShellService.launchShare(displayId: Int, packageName: String, text: String): Int = synchronized(launchLock) {
     if (!ownDisplay(displayId)) return START_ERROR
-    val intent = ShareIntent.of(packageName, text)
+    val intent = ShareIntent.of(packageName, text).addFlags(virtualLaunchFlags())
     val candidates = activitiesFor(intent, ShareIntent.TYPE) ?: return START_ERROR
     if (candidates.isEmpty()) return START_UNRESOLVED
     inUseCode(listOf(packageName), displayId) { inUseOnMainScreen(packageName) }?.let { return it }
     handlersRefusal(listOf(packageName))?.let { return it }
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
     val beforeRows = runCatching { targetRows(packageName, myUser) }.getOrElse { return START_ERROR }
+    val beforeRecents = runCatching { recentRows(myUser) }.getOrElse { return START_ERROR }
     candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
     handlersRefusal(listOf(packageName))?.let { return it }
     val options = launchOptions(displayId).toBundle()
@@ -466,20 +528,21 @@ internal fun ShellService.launchShare(displayId: Int, packageName: String, text:
         exec(*ShareIntent.amArgs(displayId, packageName, text, intent.component?.flattenToShortString()).toTypedArray()) == 0
     }
     if (!ok) return START_ERROR
-    verifyOnVirtual(displayId, packageName, myUser, mainVisibleBefore, beforeRows)
+    verifyOnVirtual(displayId, packageName, myUser, mainVisibleBefore, beforeRows, beforeRecents)
 }
 
 /** [ShellService.startShareFile] 的实现。 */
 internal fun ShellService.launchShareFile(displayId: Int, packageName: String, uri: String, mime: String, text: String): Int = synchronized(launchLock) {
     if (!ownDisplay(displayId)) return START_ERROR
     val target = Uri.parse(uri)
-    val intent = ShareIntent.ofFile(packageName, target, mime, text)
+    val intent = ShareIntent.ofFile(packageName, target, mime, text).addFlags(virtualLaunchFlags())
     val candidates = activitiesFor(intent, mime) ?: return START_ERROR
     if (candidates.isEmpty()) return START_UNRESOLVED
     inUseCode(listOf(packageName), displayId) { inUseOnMainScreen(packageName) }?.let { return it }
     handlersRefusal(listOf(packageName))?.let { return it }
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
     val beforeRows = runCatching { targetRows(packageName, myUser) }.getOrElse { return START_ERROR }
+    val beforeRecents = runCatching { recentRows(myUser) }.getOrElse { return START_ERROR }
     candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
     handlersRefusal(listOf(packageName))?.let { return it }
     val options = launchOptions(displayId).toBundle()
@@ -490,7 +553,7 @@ internal fun ShellService.launchShareFile(displayId: Int, packageName: String, u
         exec(*ShareIntent.amArgsFile(displayId, packageName, target, mime, text, intent.component?.flattenToShortString()).toTypedArray()) == 0
     }
     if (!ok) return START_ERROR
-    verifyOnVirtual(displayId, packageName, myUser, mainVisibleBefore, beforeRows)
+    verifyOnVirtual(displayId, packageName, myUser, mainVisibleBefore, beforeRows, beforeRecents)
 }
 
 /** [ShellService.startSystemAction] 的实现。 */
@@ -499,7 +562,7 @@ internal fun ShellService.launchSystemAction(displayId: Int, intent: Intent, asM
     // Mika 自己的兼容性自检页:以 shell 身份直接开到这块屏
     if (intent.component?.className == SystemIntents.OWN_PAGE_CLASS) return startOwnPage(displayId, intent)
     if (!SystemIntents.allowed(intent.action, intent.dataString)) return START_INVALID_LINK
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    intent.addFlags(virtualLaunchFlags())
     val candidates = activitiesFor(intent, intent.type) ?: return START_ERROR
     if (candidates.isEmpty()) return START_UNRESOLVED
     val handlers = candidates.map { it.first }.distinct()
