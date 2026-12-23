@@ -16,6 +16,15 @@ debug_apk=$3
 EXPECTED_CERT_SHA256="2606cffcbb001a8d63b0f64eaad713cc4f537ec6389de8cdd0a921838822f855"
 EXPECTED_APPLICATION_ID="com.darlisonfarich.musemanus"
 
+# CI runners keep apksigner/apkanalyzer under the SDK, not on PATH.
+for tool in apksigner apkanalyzer; do
+  if ! command -v "$tool" >/dev/null; then
+    for cand in "${ANDROID_HOME:-}"/build-tools/*/"$tool" "${ANDROID_SDK_ROOT:-}"/build-tools/*/"$tool" "${ANDROID_HOME:-}"/cmdline-tools/latest/bin/"$tool"; do
+      [[ -x "$cand" ]] && { export PATH="$(dirname "$cand"):$PATH"; break; }
+    done
+  fi
+done
+
 for apk in "$older_apk" "$newer_apk" "$debug_apk"; do
   [[ -f "$apk" ]] || { echo "APK not found: $apk" >&2; exit 1; }
 done
