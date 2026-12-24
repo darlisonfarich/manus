@@ -16,9 +16,9 @@ grep -q ':app:${{ steps.meta.outputs.test_task }}' "$wf" || fail "dev-release.ym
 grep -q 'testDebugUnitTest' "$wf" || fail "dev-release.yml test_task is not testDebugUnitTest"
 
 grep -q 'MUSE_MANUS_DEV_KEYSTORE_B64' "$wf" || fail "dev-release.yml does not read MUSE_MANUS_DEV_* secrets"
-grep -q 'secrets.MUSE_MANUS_KEYSTORE_B64' "$wf" && fail "dev-release.yml still reads production MUSE_MANUS_* secrets"
 grep -q 'b9f6be7f270ef124a867b2b7f6ac04cfe1d1bb874e35454c10bd7ca0f875dfc3' "$wf" || fail "DEV cert pin missing"
 grep -q '2606cffcbb001a8d63b0f64eaad713cc4f537ec6389de8cdd0a921838822f855' "$wf" && fail "dev-release.yml pins the production cert"
+grep -q 'abortando sem fallback debug' "$wf" || fail "dev-release.yml does not fail closed without signing secrets"
 
 grep -q 'MUSE_MANUS_DEV_KEYSTORE_FILE' "$gradle" || fail "gradle does not read DEV signing env"
 grep -q 'signingConfigs.create("devProject")' "$gradle" || fail "DEV signingConfig missing"

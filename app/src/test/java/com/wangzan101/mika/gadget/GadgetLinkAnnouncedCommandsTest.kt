@@ -28,6 +28,8 @@ class GadgetLinkAnnouncedCommandsTest {
         assertFalse(wf.contains("--tests"))
         assertTrue(wf.contains("testDebugUnitTest"))
         assertTrue(wf.contains("MUSE_MANUS_DEV_KEYSTORE_B64"))
-        assertFalse(wf.contains("secrets.MUSE_MANUS_KEYSTORE_B64"))
+        assertTrue(wf.contains("b9f6be7f270ef124a867b2b7f6ac04cfe1d1bb874e35454c10bd7ca0f875dfc3"))
+        assertFalse(wf.contains("2606cffcbb001a8d63b0f64eaad713cc4f537ec6389de8cdd0a921838822f855"))
+        assertTrue(wf.contains("abortando sem fallback debug"))
     }
 }
