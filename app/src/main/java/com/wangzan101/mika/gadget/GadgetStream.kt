@@ -2,6 +2,7 @@ package com.wangzan101.mika.gadget
 
 import com.darlisonfarich.gadgetlink.commands.CommandException
 import com.darlisonfarich.gadgetlink.commands.ErrorCode
+import com.darlisonfarich.gadgetlink.commands.StreamConnect
 import com.darlisonfarich.gadgetlink.commands.StreamControl
 import java.util.Base64
 import java.util.concurrent.atomic.AtomicBoolean
@@ -91,6 +92,14 @@ internal object GadgetStream {
                 if (state == "streaming" || state == "connecting") state = "stopped"
             }
         }, "gadget-stream").apply { isDaemon = true; start() }
+        val deadline = System.currentTimeMillis() + StreamConnect.WAIT_MS
+        while (System.currentTimeMillis() < deadline && !StreamConnect.ready(state) && !StreamConnect.failed(state)) {
+            Thread.sleep(25)
+        }
+        if (!StreamConnect.ready(state)) {
+            stopLocked()
+            throw CommandException(ErrorCode.UNAVAILABLE, if (StreamConnect.failed(state)) "stream_connect_failed" else "stream_connect_timeout")
+        }
         return buildJsonObject {
             put("ok", true); put("state", state)
             put("url_host", StreamControl.safeHost(args.url))

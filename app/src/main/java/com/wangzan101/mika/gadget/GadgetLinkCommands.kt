@@ -28,7 +28,8 @@ import kotlinx.coroutines.runBlocking
  *
  * Catálogo FECHADO — só isto é anunciado/despachável:
  *  - linktest.* (ping/echo_verify/response_size_probe, sem efeito no aparelho);
- *  - phone.status, phone.get_tree, phone.get_screenshot (virtual/main);
+ *  - phone.status, phone.get_state, phone.device_state, phone.get_tree, phone.get_screenshot (virtual/main);
+ *  - phone.approval_issue (token HMAC de uso único; mintar não executa a ação);
  *  - phone.open_app (virtual/main), phone.tap, phone.volume (nível com read-back);
  *  - grupo A: phone.cancel, phone.close_app, phone.list_apps, phone.press_back,
  *    phone.press_key, phone.print_app, phone.type_text, phone.scroll, phone.swipe,
@@ -76,13 +77,7 @@ object GadgetLinkCommands {
                     "target" to ParamSpec(ParamType.STRING, "virtual (default, the agent window) or main (the owner's screen)"),
                 ),
             ) { params ->
-                CommandResult.Ok(runBlocking {
-                    host.openApp(
-                        GadgetPhoneReadCommands.str(params, "package").orEmpty(),
-                        GadgetPhoneReadCommands.bool(params, "cold") ?: false,
-                        GadgetPhoneReadCommands.str(params, "target") ?: "virtual",
-                    )
-                })
+                CommandResult.Ok(runBlocking { host.act("phone.open_app", params) })
             },
             GadgetPhoneReadCommands.specFromStub(
                 "phone.tap",
@@ -95,6 +90,9 @@ object GadgetLinkCommands {
                     "screen" to GadgetPhoneReadCommands.screenParam,
                 ),
             ) { params -> CommandResult.Ok(runBlocking { host.tap(params) }) },
+            GadgetPhoneReadCommands.specFromStub("phone.approval_issue") { params ->
+                CommandResult.Ok(host.issueApproval(params))
+            },
             GadgetPhoneReadCommands.specFromStub("phone.volume", immediate = true) { params ->
                 CommandResult.Ok(host.volume(
                     GadgetPhoneReadCommands.int(params, "level"),

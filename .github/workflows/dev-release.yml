@@ -4,9 +4,11 @@ name: Manus Dev Release
 #   build-dev-102-<sha7>  -> buildType dev,  pacote .dev,  versionCode 102
 #   build-dev2-<n>=104>-<sha7> -> buildType dev2, pacote .dev2, versionCode n
 # <sha7> = 7 primeiros caracteres do commit da tag (validado no job).
-# Assinatura: chave fixa DEV (propria, nao producao; secrets MUSE_MANUS_*),
-# fingerprint pinado conferido no job; updates da MESMA variante instalam
-# por cima, sem desinstalar. A .dev2 coexiste com a .dev da 99 (debug
+# Assinatura: chave fixa DEV (pin b9f6be7f). Prefere secrets MUSE_MANUS_DEV_*;
+# se esses nomes ainda nao existem no repo, usa MUSE_MANUS_* — a chave que
+# assinou a Dev2 103–109 — e o job so publica se o certificado bater o pin DEV.
+# Sem secrets, aborta; nunca cai na chave debug. Updates da MESMA variante
+# instalam por cima, sem desinstalar. Producao usa MUSE_MANUS_* e o pin 2606cffc. A .dev2 coexiste com a .dev da 99 (debug
 # efemera): instala SEM desinstalar a 99; dados/pareamento nao migram entre
 # pacotes (sandbox proprio, allowBackup=false) -> pareamento novo na .dev2.
 # Sem --clobber: o job falha sem sobrescrever release existente.
@@ -27,7 +29,7 @@ jobs:
   dev-release:
     name: Build Dev variant and publish pre-release
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,14 +80,23 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: companions/tailscale/go.mod
-      - name: Tests (gadgetlink + core)
+      - name: Tests (gadgetlink + core + full app unit suite)
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :gadgetlink:test :core:test :app:${{ steps.meta.outputs.test_task }} --tests "*VirtualLaunchGuardTest" :app:${{ steps.meta.outputs.compile_task }} --stacktrace 2>&1 | tee /tmp/build.log || {
+          # A suíte compila debug. compileDebugKotlin e compileDev2Kotlin no
+          # mesmo daemon de 6g estouraram a heap nas 111 e 112, inclusive com
+          # --no-parallel. A variante compila depois, com o daemon parado.
+          ./gradlew :gadgetlink:test :core:test :app:${{ steps.meta.outputs.test_task }} --stacktrace 2>&1 | tee /tmp/build.log || {
             grep -E "^e: |error:|FAILED" /tmp/build.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
+          ./gradlew --stop
+          ./gradlew :app:${{ steps.meta.outputs.compile_task }} --stacktrace 2>&1 | tee -a /tmp/build.log || {
+            grep -E "^e: |error:|FAILED" /tmp/build.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
+          ./gradlew --stop
       # Assinatura com a chave do projeto, mesmo padrao do ci.yml: os 4
       # secrets vivem so no env deste step, nunca sao impressos, e a ausencia
       # de qualquer um aborta o job antes do build (fail-closed) — sem isso o
@@ -93,6 +104,10 @@ jobs:
       # decodificado fica em RUNNER_TEMP com chmod 600 e e apagado via trap.
       - name: Build Manus Dev (assinatura fixa do projeto, fail-closed)
         env:
+          MUSE_MANUS_DEV_KEYSTORE_B64: ${{ secrets.MUSE_MANUS_DEV_KEYSTORE_B64 }}
+          MUSE_MANUS_DEV_KEYSTORE_PASSWORD: ${{ secrets.MUSE_MANUS_DEV_KEYSTORE_PASSWORD }}
+          MUSE_MANUS_DEV_KEY_ALIAS: ${{ secrets.MUSE_MANUS_DEV_KEY_ALIAS }}
+          MUSE_MANUS_DEV_KEY_PASSWORD: ${{ secrets.MUSE_MANUS_DEV_KEY_PASSWORD }}
           MUSE_MANUS_KEYSTORE_B64: ${{ secrets.MUSE_MANUS_KEYSTORE_B64 }}
           MUSE_MANUS_KEYSTORE_PASSWORD: ${{ secrets.MUSE_MANUS_KEYSTORE_PASSWORD }}
           MUSE_MANUS_KEY_ALIAS: ${{ secrets.MUSE_MANUS_KEY_ALIAS }}
@@ -104,15 +119,34 @@ jobs:
             echo "::error::wrong repository $GITHUB_REPOSITORY"
             exit 1
           fi
-          for v in MUSE_MANUS_KEYSTORE_B64 MUSE_MANUS_KEYSTORE_PASSWORD MUSE_MANUS_KEY_ALIAS MUSE_MANUS_KEY_PASSWORD; do
-            if [[ -z "${!v:-}" ]]; then echo "::error::secret $v ausente; abortando sem fallback debug"; exit 1; fi
-          done
+          have_all() {
+            local v
+            for v in "$@"; do
+              [[ -n "${!v:-}" ]] || return 1
+            done
+          }
+          if have_all MUSE_MANUS_DEV_KEYSTORE_B64 MUSE_MANUS_DEV_KEYSTORE_PASSWORD MUSE_MANUS_DEV_KEY_ALIAS MUSE_MANUS_DEV_KEY_PASSWORD; then
+            echo "signing source: MUSE_MANUS_DEV_*"
+          elif have_all MUSE_MANUS_KEYSTORE_B64 MUSE_MANUS_KEYSTORE_PASSWORD MUSE_MANUS_KEY_ALIAS MUSE_MANUS_KEY_PASSWORD; then
+            echo "signing source: MUSE_MANUS_* (chave que assinou a Dev2 103-109; pin DEV conferido depois)"
+            export MUSE_MANUS_DEV_KEYSTORE_B64="$MUSE_MANUS_KEYSTORE_B64"
+            export MUSE_MANUS_DEV_KEYSTORE_PASSWORD="$MUSE_MANUS_KEYSTORE_PASSWORD"
+            export MUSE_MANUS_DEV_KEY_ALIAS="$MUSE_MANUS_KEY_ALIAS"
+            export MUSE_MANUS_DEV_KEY_PASSWORD="$MUSE_MANUS_KEY_PASSWORD"
+          else
+            echo "::error::secrets DEV e MUSE_MANUS_* ausentes; abortando sem fallback debug"
+            exit 1
+          fi
           keystore="$RUNNER_TEMP/manus-dev-signing.p12"
           trap 'rm -f "$keystore"' EXIT
-          printf '%s' "$MUSE_MANUS_KEYSTORE_B64" | base64 --decode > "$keystore"
+          printf '%s' "$MUSE_MANUS_DEV_KEYSTORE_B64" | base64 --decode > "$keystore"
           chmod 600 "$keystore"
-          export MUSE_MANUS_KEYSTORE_FILE="$keystore"
+          export MUSE_MANUS_DEV_KEYSTORE_FILE="$keystore"
+          export MUSE_MANUS_DEV_KEYSTORE_PASSWORD
+          export MUSE_MANUS_DEV_KEY_ALIAS
+          export MUSE_MANUS_DEV_KEY_PASSWORD
           set -o pipefail
+          ./gradlew --stop
           ./gradlew :app:${{ steps.meta.outputs.gradle_task }} -PmuseManusVersionCode=${{ steps.meta.outputs.build_number }} --stacktrace 2>&1 | tee /tmp/assemble.log || {
             grep -E 'FAILURE:|What went wrong|Execution failed|error:|FAILED' -A3 /tmp/assemble.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1

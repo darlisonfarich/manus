@@ -183,8 +183,8 @@ android {
             }
         }
         // Manus Dev: release-optimized side-by-side build. The .dev suffix is baked in,
-        // so assembleDev can never produce the production package. Signed with the
-        // project key when CI supplies it (below), otherwise the debug key.
+        // so assembleDev can never produce the production package. Signed only with
+        // the DEV key (MUSE_MANUS_DEV_*); missing secrets leave the APK unsigned.
         // ./gradlew :app:assembleDev
         create("dev") {
             initWith(getByName("release"))
@@ -192,12 +192,11 @@ android {
             versionNameSuffix = "-dev"
             resValue("string", "app_name", "Manus Dev")
             buildConfigField("boolean", "DEV_VARIANT", "true")
-            signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += "release"
         }
         // Manus Dev2 (build 103): coexistente com o .dev da 99 (assinatura debug
-        // efemera) SEM desinstalar nada. Pacote proprio .dev2, mesma chave fixa
-        // DEV do projeto quando o CI a fornece; updates .dev2 instalam por cima.
+        // efemera) SEM desinstalar nada. Pacote proprio .dev2, chave DEV propria
+        // (MUSE_MANUS_DEV_*), nunca a de producao nem a debug em silencio.
         // Dados/pareamento da 99 ficam no sandbox dela: inacessiveis daqui
         // (allowBackup=false), entao o pareamento GadgetLink comeca novo.
         // ./gradlew :app:assembleDev2
@@ -207,7 +206,6 @@ android {
             versionNameSuffix = "-dev2"
             resValue("string", "app_name", "Manus Dev2")
             buildConfigField("boolean", "DEV_VARIANT", "true")
-            signingConfig = signingConfigs.getByName("debug")
             matchingFallbacks += "release"
         }
         // 本地日志检查包：并排安装，允许 adb run-as，首次启动即记录详细 Trace。
@@ -223,8 +221,8 @@ android {
         }
     }
 
-    // Release builds use the project key only when CI supplies all signing inputs (secrets MUSE_MANUS_*).
-    // Debug builds keep their normal Android debug certificate for fork/PR safety.
+    // Release uses the production key (MUSE_MANUS_*). Dev/Dev2 use a separate DEV key
+    // (MUSE_MANUS_DEV_*). Missing secrets never fall back to the Android debug certificate.
     val projectKeystore = providers.environmentVariable("MUSE_MANUS_KEYSTORE_FILE").orNull
     val projectStorePassword = providers.environmentVariable("MUSE_MANUS_KEYSTORE_PASSWORD").orNull
     val projectKeyAlias = providers.environmentVariable("MUSE_MANUS_KEY_ALIAS").orNull
@@ -238,8 +236,21 @@ android {
             keyPassword = projectKeyPassword
         }
         buildTypes.getByName("release").signingConfig = signingConfigs.getByName("project")
-        buildTypes.getByName("dev").signingConfig = signingConfigs.getByName("project")
-        buildTypes.getByName("dev2").signingConfig = signingConfigs.getByName("project")
+    }
+    val devKeystore = providers.environmentVariable("MUSE_MANUS_DEV_KEYSTORE_FILE").orNull
+    val devStorePassword = providers.environmentVariable("MUSE_MANUS_DEV_KEYSTORE_PASSWORD").orNull
+    val devKeyAlias = providers.environmentVariable("MUSE_MANUS_DEV_KEY_ALIAS").orNull
+    val devKeyPassword = providers.environmentVariable("MUSE_MANUS_DEV_KEY_PASSWORD").orNull
+    if (listOf(devKeystore, devStorePassword, devKeyAlias, devKeyPassword).all { !it.isNullOrBlank() }) {
+        signingConfigs.create("devProject") {
+            storeFile = file(devKeystore!!)
+            if (devKeystore.endsWith(".p12")) storeType = "PKCS12"
+            storePassword = devStorePassword
+            keyAlias = devKeyAlias
+            keyPassword = devKeyPassword
+        }
+        buildTypes.getByName("dev").signingConfig = signingConfigs.getByName("devProject")
+        buildTypes.getByName("dev2").signingConfig = signingConfigs.getByName("devProject")
     }
 
     buildFeatures {

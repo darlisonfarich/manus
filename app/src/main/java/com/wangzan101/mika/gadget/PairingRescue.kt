@@ -55,13 +55,42 @@ internal object PairingRescue {
     }
 
     /**
+     * Block Store por cima de identidade nova sem pareamento (reinstalação em que o cofre
+     * não respondeu na primeira abertura e o link já sorteou outra identidade).
+     */
+    fun restoreOverUnpaired(state: GadgetState, vault: RescueVault, timeoutMs: Long = READ_TIMEOUT_MS): Outcome {
+        if (GadgetStateSnapshot.isPaired(state)) return Outcome.LOCAL_STATE
+        val bytes = try {
+            vault.read(timeoutMs)
+        } catch (_: Exception) {
+            return Outcome.UNAVAILABLE
+        } ?: return Outcome.NO_COPY
+        return when (GadgetStateSnapshot.restoreOverUnpaired(state, bytes)) {
+            GadgetStateSnapshot.Restore.Restored -> Outcome.RESTORED
+            GadgetStateSnapshot.Restore.LocalStateExists -> Outcome.LOCAL_STATE
+            is GadgetStateSnapshot.Restore.Invalid -> Outcome.INVALID
+        }
+    }
+
+    /**
      * Puro: regrava a cópia com o estado atual. Nada local → a cópia é apagada (o dono apagou o link: reinstalar não
      * pode trazê-lo de volta). Estado que não cabe nem enxuto → a cópia anterior fica e o log diz `too_big`.
+     * Estado local sem pareamento nunca grava por cima de uma cópia pareada.
      */
     fun mirrorOnce(state: GadgetState, vault: RescueVault): String = try {
         if (GadgetStateSnapshot.isFresh(state)) {
             vault.clear()
             "cleared"
+        } else if (!GadgetStateSnapshot.isPaired(state)) {
+            val existing = vault.read(READ_TIMEOUT_MS)
+            if (existing != null && GadgetStateSnapshot.bytesHavePairing(existing)) "kept"
+            else {
+                val bytes = GadgetStateSnapshot.capture(state, vault.maxBytes)
+                if (bytes == null) "too_big" else {
+                    vault.write(bytes)
+                    "stored"
+                }
+            }
         } else {
             val bytes = GadgetStateSnapshot.capture(state, vault.maxBytes)
             if (bytes == null) "too_big" else {
@@ -81,8 +110,57 @@ internal object PairingRescue {
     // prazo estourado) não conta: a próxima abertura tenta de novo e nada é apagado.
 
     @Volatile internal var vaultFactory: (Context) -> RescueVault = { BlockStoreVault(it) }
+    /** Rodada5-6: exaustão vai p/ log persistente crítico (sobrevive ao processo). */
+    @Volatile internal var onExhausted: (String) -> Unit = {}
+    /** Rodada6-4: latch de exaustão — log 1x por episódio/kind, não enche o anel. */
+    internal class ExhaustionLatch {
+        private val latched = mutableSetOf<String>()
+        @Synchronized fun tryLog(kind: String): Boolean = latched.add(kind)
+        @Synchronized fun reset(kind: String) { latched.remove(kind) }
+        @Synchronized fun resetAll() { latched.clear() }
+    }
+    internal val exhaustionLatch = ExhaustionLatch()
+    internal fun noteExhausted(kind: String) {
+        if (!exhaustionLatch.tryLog(kind)) return
+        runCatching { GadgetLink.log("link: rescue $kind retries exhausted ($MAX_UNAVAILABLE_RETRIES)") }
+        runCatching { onExhausted(kind) }
+    }
+    /** Rodada7-4: flap rápido não zera orçamento/latch toda vez — reset de episódio
+     * só fora do cooldown desde o último reset (1º sempre). Puro p/ teste. */
+    internal class EpisodeCooldown(private val cooldownMs: Long = EPISODE_COOLDOWN_MS) {
+        private var lastResetMs = Long.MIN_VALUE
+        @Synchronized fun tryReset(nowMs: Long): Boolean {
+            if (lastResetMs != Long.MIN_VALUE && nowMs - lastResetMs in 0 until cooldownMs) return false
+            lastResetMs = nowMs; return true
+        }
+        @Synchronized fun clear() { lastResetMs = Long.MIN_VALUE }
+    }
+    const val EPISODE_COOLDOWN_MS = 5 * 60_000L
+    internal val helperEpisodeCooldown = EpisodeCooldown()
+    @Volatile internal var nowMs: () -> Long = { System.currentTimeMillis() }
+    /** Seam de teste: atraso do retry unavailable (produção 30s*n). */
+    @Volatile internal var unavailableRetryDelayMs: (Int) -> Long = { 30_000L * it }
+    /** Novo episódio helper, atômico sob lock: invalida tarefa rodando (geração),
+     * cancela retry pendente; orçamento/latch só zeram fora do cooldown do flap. */
+    internal fun beginHelperEpisode(): Long = synchronized(lock) {
+        val gen = ++helperGeneration
+        helperRetryFuture?.cancel(false); helperRetryFuture = null
+        if (helperEpisodeCooldown.tryReset(nowMs())) {
+            helperRetries = 0; exhaustionLatch.reset("helper")
+        }
+        gen
+    }
+    /** Novo episódio unavailable, atômico: cancela retryFuture + invalida geração
+     * (retry velho não dispara no episódio novo), orçamento/latch zeram juntos. */
+    internal fun beginUnavailableEpisode(): Long = synchronized(lock) {
+        val gen = ++generation
+        retryFuture?.cancel(false); retryFuture = null
+        unavailableRetries = 0; exhaustionLatch.reset("unavailable")
+        gen
+    }
 
     private val worker = Executors.newSingleThreadExecutor { Thread(it, "gadget-rescue").apply { isDaemon = true } }
+    private val retryTimer = Executors.newSingleThreadScheduledExecutor { Thread(it, "gadget-rescue-retry").apply { isDaemon = true } }
     private val main by lazy { Handler(Looper.getMainLooper()) }
     /** Como um resultado volta para a thread principal; os testes rodam direto. */
     @Volatile internal var post: (() -> Unit) -> Unit = { main.post(it) }
@@ -92,10 +170,22 @@ internal object PairingRescue {
     /** Já houve uma tentativa nesta execução, com ou sem resposta do cofre: o link não espera de novo. */
     private var attempted = false
     private var running = false
-    private val waiting = mutableListOf<() -> Unit>()
+    private var unavailableRetries = 0
+    private var helperRetries = 0
+    private var retryFuture: java.util.concurrent.ScheduledFuture<*>? = null
+    private var helperRetryFuture: java.util.concurrent.ScheduledFuture<*>? = null
+    private var generation = 0L
+    private var helperGeneration = 0L
+    const val MAX_UNAVAILABLE_RETRIES = 5
+    private val waiting = mutableListOf<Pair<Long, () -> Unit>>()
     @Volatile private var lastMirror: String? = null
 
     private fun state(context: Context) = GadgetState(GadgetLink.stateDir(context))
+
+    private fun needsRestore(dir: File): Boolean {
+        val s = GadgetState(dir)
+        return !GadgetStateSnapshot.isPaired(s)
+    }
 
     /** O link precisa esperar [restoreThen] antes de criar uma identidade (instalação limpa, cópia ainda não buscada). */
     fun pending(context: Context): Boolean = pending(GadgetLink.stateDir(context.applicationContext))
@@ -103,9 +193,10 @@ internal object PairingRescue {
     /**
      * Uma tentativa só por execução: cofre que não responde (sem Google Play services, prazo estourado) não pode
      * segurar o link, senão begin → restoreThen → begin viraria um laço e o link nunca subiria.
+     * Link ainda sem pareamento (instalação limpa ou identidade nova) espera a cópia.
      */
     internal fun pending(dir: File): Boolean = synchronized(lock) {
-        running || (!settled && !attempted && GadgetStateSnapshot.isFresh(GadgetState(dir)))
+        running || (!settled && !attempted && needsRestore(dir))
     }
 
     /**
@@ -113,37 +204,86 @@ internal object PairingRescue {
      * com o resultado. Quem chama enquanto uma tentativa corre espera a mesma (recebe null); sem nada pendente, [then]
      * roda logo com null.
      */
-    fun restoreThen(context: Context, then: (Outcome?) -> Unit) {
+    fun restoreThen(context: Context, retryGuard: (() -> Boolean)? = null, then: (Outcome?) -> Unit) {
         val app = context.applicationContext
-        restoreThen(GadgetLink.stateDir(app), { vaultFactory(app) }, then)
+        onExhausted = { kind -> GadgetBackgroundLog.record(app, "rescue_exhausted", kind, critical = true) }
+        restoreThen(GadgetLink.stateDir(app), { vaultFactory(app) },
+            onRetryOutcome = { outcome ->
+                val guardOk = retryGuard?.invoke() ?: GadgetLink.linkEnabled(app)
+                if (outcome == Outcome.RESTORED && guardOk)
+                    GadgetConnectService.restartAfterRescue(app)
+            }, then = then)
     }
 
-    internal fun restoreThen(dir: File, vault: () -> RescueVault, then: (Outcome?) -> Unit) {
+    internal fun restoreThen(dir: File, vault: () -> RescueVault,
+                             onRetryOutcome: ((Outcome) -> Unit)? = null, then: (Outcome?) -> Unit) {
+        val gen: Long
         synchronized(lock) {
-            if (running) { waiting += { then(null) }; return }
-            if (settled || attempted || !GadgetStateSnapshot.isFresh(GadgetState(dir))) {
-                if (!GadgetStateSnapshot.isFresh(GadgetState(dir))) settled = true
-                post { then(null) }
+            gen = generation
+            if (running) { waiting += gen to { then(null) }; return }
+            if (settled || attempted || !needsRestore(dir)) {
+                if (!needsRestore(dir)) settled = true
+                deliver(gen) { then(null) }
                 return
             }
             running = true
         }
         worker.execute {
-            val outcome = runCatching { restore(GadgetState(dir), vault()) }.getOrDefault(Outcome.UNAVAILABLE)
+            val local = GadgetState(dir)
+            val outcome = runCatching {
+                if (GadgetStateSnapshot.isFresh(local)) restore(local, vault())
+                else restoreOverUnpaired(local, vault())
+            }.getOrDefault(Outcome.UNAVAILABLE)
+            val queued: List<Pair<Long, () -> Unit>>
+            val alive: Boolean
+            synchronized(lock) {
+                running = false
+                alive = gen == generation
+                if (alive) {
+                    attempted = true
+                    if (outcome != Outcome.UNAVAILABLE) settled = true
+                }
+                queued = waiting.toList().also { waiting.clear() }
+            }
+            if (!alive) {
+                queued.forEach { (g, cb) -> deliver(g) { cb() } }
+                return@execute
+            }
             blockStoreWord = outcome.word
             runCatching { GadgetLink.log("link: rescue ${outcome.word}") }
-            val queued = synchronized(lock) {
-                running = false
-                attempted = true
-                if (outcome != Outcome.UNAVAILABLE) settled = true
-                waiting.toList().also { waiting.clear() }
+            deliver(gen) {
+                then(outcome)
+                queued.forEach { (g, cb) -> if (g == gen) runCatching(cb) }
             }
-            post {
-                runCatching { then(outcome) }
-                queued.forEach { runCatching(it) }
+            queued.filter { it.first != gen }.forEach { (g, cb) -> deliver(g) { cb() } }
+            if (outcome == Outcome.UNAVAILABLE) {
+                val n = synchronized(lock) { if (gen == generation) ++unavailableRetries else -1 }
+                if (n in 1..MAX_UNAVAILABLE_RETRIES) {
+                    val delay = unavailableRetryDelayMs(n)
+                    runCatching { GadgetLink.log("link: rescue unavailable retry $n/$MAX_UNAVAILABLE_RETRIES in ${delay / 1000} s") }
+                    val fut = retryTimer.schedule({
+                        val go = synchronized(lock) {
+                            if (gen != generation || settled) false else { attempted = false; true }
+                        }
+                        if (go) restoreThen(dir, vault, onRetryOutcome = { o ->
+                            deliver(gen) { onRetryOutcome?.invoke(o) }
+                        }) { o -> o?.let { deliver(gen) { onRetryOutcome?.invoke(it) } } }
+                    }, delay, TimeUnit.MILLISECONDS)
+                    synchronized(lock) {
+                        if (gen == generation) retryFuture = fut else fut.cancel(false)
+                    }
+                } else if (n > MAX_UNAVAILABLE_RETRIES) noteExhausted("unavailable")
+            } else if (synchronized(lock) { gen == generation }) {
+                synchronized(lock) { unavailableRetries = 0 }; exhaustionLatch.reset("unavailable")
             }
-            // A cópia teve sua chance: daqui em diante ela acompanha o estado local.
-            if (outcome != Outcome.UNAVAILABLE) mirrorDir(dir, vault)
+            if (outcome != Outcome.UNAVAILABLE && synchronized(lock) { gen == generation }) mirrorDir(dir, vault)
+        }
+    }
+
+    /** Única porta de entrega do restore: recheca [gen] dentro do post. */
+    private fun deliver(gen: Long, block: () -> Unit) {
+        post {
+            if (synchronized(lock) { gen == generation }) runCatching(block)
         }
     }
 
@@ -153,9 +293,10 @@ internal object PairingRescue {
      * começo do Application.onCreate, antes de qualquer coisa tocar no estado do link.
      */
     fun onAppStart(context: Context) {
+        beginUnavailableEpisode()
         val app = context.applicationContext
-        val fresh = GadgetStateSnapshot.isFresh(state(app))
-        if (!fresh) {
+        val local = state(app)
+        if (GadgetStateSnapshot.isPaired(local)) {
             seed(GadgetLink.stateDir(app)) { vaultFactory(app) }
             return
         }
@@ -165,11 +306,12 @@ internal object PairingRescue {
     }
 
     /**
-     * Já havia estado do link na abertura: a cópia passa a acompanhar o estado e é gravada agora. Uma atualização do
+     * Já havia pareamento na abertura: a cópia passa a acompanhar o estado e é gravada agora. Uma atualização do
      * app não muda o estado, então sem isto não haveria cópia até o próximo giro do token, e desinstalar logo depois
-     * de atualizar voltaria sem nada (o Diagnóstico da 0.1.57 mostrou isso: nenhuma linha `rescue copy`).
+     * de atualizar voltaria sem nada.
      */
     internal fun seed(dir: File, vault: () -> RescueVault) {
+        if (!GadgetStateSnapshot.isPaired(GadgetState(dir))) return
         synchronized(lock) { settled = true }
         mirrorDir(dir, vault)
     }
@@ -182,15 +324,6 @@ internal object PairingRescue {
     }
 
     // -- Build 65: a segunda cópia, com o ajudante -----------------------------------------------------------------------
-    //
-    // A reinstalação de 03/12 voltou sem pareamento: a Block Store não devolveu nada (nunca provada neste aparelho) e o
-    // motivo saiu do registro. A segunda cópia fica com o ajudante (shell), fora dos dados do app ([HelperRescueVault]).
-    // Regras, para nunca trazer de volta o que não devia:
-    //  - ela só guarda link PAREADO: a identidade nova e sem pareamento de uma reinstalação nunca a sobrescreve;
-    //  - ela é apagada quando o pareamento some com o app aberto (o dono desfez o link, ou o Muse o recusou), então um
-    //    link desfeito não volta;
-    //  - ela volta só por cima de link SEM pareamento e com o pareamento por Bluetooth parado ([setupIdle]), e o link
-    //    religa com a identidade trazida.
 
     @Volatile internal var helperVaultFactory: (Context) -> RescueVault = { HelperRescueVault(it) }
     @Volatile internal var markFactory: (Context) -> PairedMark = { PrefsPairedMark(it) }
@@ -199,12 +332,6 @@ internal object PairingRescue {
     @Volatile private var helperWord: String? = null
     @Volatile private var helperAt: Long = 0L
 
-    /**
-     * "Esta instalação teve o link pareado" (revisão do PR 53): sobrevive ao processo morrer e só some com os dados do app.
-     * Na memória do processo ela se perdia: o dono desfazia o link, o app morria antes de a limpeza chegar ao ajudante, e
-     * a cópia do ajudante voltava por cima, desfazendo o desfazer. Com ela gravada, um link sem pareamento numa instalação
-     * que JÁ teve pareamento é um link desfeito (a cópia é apagada, nunca trazida); sem ela, é uma instalação nova.
-     */
     internal interface PairedMark {
         fun get(): Boolean?
         fun set(paired: Boolean)
@@ -213,17 +340,11 @@ internal object PairingRescue {
     private class PrefsPairedMark(context: Context) : PairedMark {
         private val prefs = context.applicationContext.getSharedPreferences("link_rescue", Context.MODE_PRIVATE)
         override fun get(): Boolean? = if (prefs.contains(KEY_PAIRED)) prefs.getBoolean(KEY_PAIRED, false) else null
-        // Síncrono: a marca tem de estar no disco antes de qualquer outra coisa acontecer com a cópia.
         override fun set(paired: Boolean) { prefs.edit().putBoolean(KEY_PAIRED, paired).commit() }
     }
 
     private const val KEY_PAIRED = "installHadPairing"
 
-    /**
-     * Puro: acompanha a cópia do ajudante. Pareado: marca e grava. Sem pareamento numa instalação que já teve ([mark]):
-     * apaga, e só desmarca depois de apagada (com o ajudante fora, a limpeza fica pendente para quando ele voltar). Sem
-     * pareamento desde o começo (reinstalação, link nunca pareado): não toca, e a resposta é null.
-     */
     fun mirrorHelperOnce(state: GadgetState, vault: RescueVault, mark: PairedMark): String? = try {
         when {
             GadgetStateSnapshot.isPaired(state) -> {
@@ -237,10 +358,6 @@ internal object PairingRescue {
         "unavailable"
     }
 
-    /**
-     * Puro: o ajudante subiu e o link está sem pareamento. Instalação que já teve pareamento ([mark]): link desfeito, a
-     * cópia é apagada ([Outcome.CLEARED]). Instalação nova: a cópia volta ([restoreFromHelperOnce]) e a marca é posta.
-     */
     fun helperOnUnpaired(state: GadgetState, vault: RescueVault, mark: PairedMark): Outcome {
         if (GadgetStateSnapshot.isPaired(state)) return Outcome.LOCAL_STATE
         if (mark.get() == true) return try {
@@ -253,7 +370,6 @@ internal object PairingRescue {
         return restoreFromHelperOnce(state, vault).also { if (it == Outcome.RESTORED) mark.set(true) }
     }
 
-    /** Puro: traz a cópia do ajudante para um link sem pareamento (ver [GadgetStateSnapshot.restoreOverUnpaired]). */
     fun restoreFromHelperOnce(state: GadgetState, vault: RescueVault): Outcome {
         if (GadgetStateSnapshot.isPaired(state)) return Outcome.LOCAL_STATE
         val bytes = try {
@@ -277,34 +393,47 @@ internal object PairingRescue {
         }
     }
 
-    /** O pareamento por Bluetooth não está em andamento: trocar a identidade agora não atrapalha o dono. */
     private fun setupIdle(): Boolean = GadgetLink.phase.value.let { it == GadgetLink.Phase.OFF || it == GadgetLink.Phase.ERROR }
 
-    /**
-     * O ajudante acabou de subir (ver MikaApp). Link pareado: a cópia dele é gravada agora (o token pode ter girado com o
-     * ajudante fora). Sem pareamento e sem pareamento por Bluetooth em andamento: a cópia volta e o link religa sozinho.
-     */
-    fun onHelperUp(context: Context) {
+    fun onHelperUp(context: Context) = onHelperUp(context, fromRetry = false)
+    internal fun onHelperUp(context: Context, fromRetry: Boolean) {
+        val episodeGen = if (!fromRetry) beginHelperEpisode()
+            else synchronized(lock) { helperGeneration }
         val app = context.applicationContext
+        onExhausted = { kind -> GadgetBackgroundLog.record(app, "rescue_exhausted", kind, critical = true) }
         val dir = GadgetLink.stateDir(app)
         worker.execute {
+            if (synchronized(lock) { episodeGen != helperGeneration }) return@execute
             val state = GadgetState(dir)
             if (GadgetStateSnapshot.isPaired(state)) {
                 mirrorHelperDir(dir, { helperVaultFactory(app) }, { markFactory(app) })
                 return@execute
             }
             if (!setupIdle()) return@execute
-            // Anti-ressurreição: disconnect explícito nesta instalação (linkEnabled=false
-            // gravado) nunca traz a cópia de volta nem religa. Instalação nova tem o
-            // default true, então o resgate pós-reinstalação segue funcionando.
             if (!GadgetLink.linkEnabled(app)) { noteHelper("skipped_link_off"); return@execute }
             val outcome = runCatching { helperOnUnpaired(state, helperVaultFactory(app), markFactory(app)) }.getOrDefault(Outcome.UNAVAILABLE)
+            if (synchronized(lock) { episodeGen != helperGeneration }) return@execute
             noteHelper(outcome.word)
+            if (outcome == Outcome.UNAVAILABLE) {
+                val n = synchronized(lock) { ++helperRetries }
+                if (n <= MAX_UNAVAILABLE_RETRIES) {
+                    val delay = 60_000L * n
+                    runCatching { GadgetLink.log("link: rescue helper unavailable retry $n/$MAX_UNAVAILABLE_RETRIES in ${delay / 1000} s") }
+                    val fut = retryTimer.schedule({
+                        if (synchronized(lock) { episodeGen == helperGeneration }) onHelperUp(app, fromRetry = true)
+                    }, delay, TimeUnit.MILLISECONDS)
+                    synchronized(lock) {
+                        if (episodeGen == helperGeneration) helperRetryFuture = fut else fut.cancel(false)
+                    }
+                } else noteExhausted("helper")
+            } else { synchronized(lock) { helperRetries = 0 }; exhaustionLatch.reset("helper") }
             if (outcome == Outcome.RESTORED) {
-                // A Block Store passa a acompanhar o gadget trazido.
                 synchronized(lock) { settled = true }
                 mirrorDir(dir) { vaultFactory(app) }
-                post { runCatching { GadgetConnectService.restartAfterRescue(app) } }
+                post {
+                    if (synchronized(lock) { episodeGen == helperGeneration })
+                        runCatching { GadgetConnectService.restartAfterRescue(app) }
+                }
             }
         }
     }
@@ -316,7 +445,6 @@ internal object PairingRescue {
         if (changed) runCatching { GadgetLink.log("link: rescue helper $word") }
     }
 
-    /** A linha fixa do Diagnóstico: o que cada cópia fez por último nesta execução, em vocabulário fixo. */
     fun diagnosticsLine(format: (Long) -> String): String =
         "block store: ${blockStoreWord ?: "not needed"}${lastMirror?.let { " (copy $it)" } ?: ""} · " +
             "helper: ${helperWord?.let { "$it at ${format(helperAt)}" } ?: "waiting for the helper"}"
@@ -327,7 +455,6 @@ internal object PairingRescue {
         worker.execute {
             mirrorQueued.set(false)
             val word = runCatching { mirrorOnce(GadgetState(dir), vault()) }.getOrDefault("unavailable")
-            // Só as mudanças de resultado vão para o log: o giro do token não enche a lista de eventos.
             if (word != lastMirror) {
                 lastMirror = word
                 runCatching { GadgetLink.log("link: rescue copy $word") }
@@ -335,20 +462,24 @@ internal object PairingRescue {
         }
     }
 
-    /** Testes: espera o que já está na fila do trabalhador. */
     internal fun awaitIdle() {
         worker.submit {}.get(5, TimeUnit.SECONDS)
     }
 
-    /** Testes: volta ao estado de um processo recém-aberto. */
     internal fun resetForTest() {
         awaitIdle()
         synchronized(lock) {
+            generation++; helperGeneration++; helperEpisodeCooldown.clear()
+            retryFuture?.cancel(false); retryFuture = null
+            helperRetryFuture?.cancel(false); helperRetryFuture = null
+            unavailableRetries = 0; helperRetries = 0; exhaustionLatch.resetAll()
             settled = false
             attempted = false
             running = false
             waiting.clear()
         }
+        onExhausted = {}
+        unavailableRetryDelayMs = { 30_000L * it }
         lastMirror = null
         helperWord = null
         blockStoreWord = null

@@ -174,6 +174,9 @@ class ShizukuShellUserService : IMikaShell.Stub {
     override fun closeAppVerified(packageName: String, userId: Int, forceStop: Boolean): Bundle =
         delegate.closeAppVerified(packageName, userId, forceStop)
 
+    override fun inspectVirtualLeak(packageName: String, userId: Int): Bundle =
+        delegate.inspectVirtualLeak(packageName, userId)
+
     override fun silencePlayers(packageName: String, userId: Int): Boolean =
         delegate.silencePlayers(packageName, userId)
 

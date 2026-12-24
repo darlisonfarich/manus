@@ -21,7 +21,10 @@ class PhoneGroupATest {
         assertEquals("virtual", PhoneGroupA.screenOf(params("{}")))
         assertEquals("virtual", PhoneGroupA.screenOf(params("""{"screen":"agent"}""")))
         assertEquals("main", PhoneGroupA.screenOf(params("""{"target":"main"}""")))
+        assertEquals("virtual", PhoneGroupA.screenOf(params("""{"target":"virtual"}""")))
         assertNull(PhoneGroupA.screenOf(params("""{"screen":"clone"}""")))
+        assertNull(PhoneGroupA.screenOf(params("""{"target":"clone"}""")))
+        assertNull(PhoneGroupA.screenOf(params("""{"screen":"main","target":"virtual"}""")))
     }
 
     @Test fun `clone 999 declarado e usuario fora da faixa recusa`() {

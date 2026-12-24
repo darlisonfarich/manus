@@ -27,6 +27,11 @@ import com.wangzan101.mika.cap.phone.PhoneServices
 import com.wangzan101.mika.cap.phone.a11y.AndroidScreen
 import com.wangzan101.mika.cap.phone.a11y.MainScreenCapture
 import com.wangzan101.mika.cap.phone.a11y.ScreenAccessibility
+import com.wangzan101.mika.cap.phone.a11y.ScreenReader
+import com.wangzan101.mika.core.device.toJson
+import com.wangzan101.mika.core.safety.gate.ChatApprovalTokens
+import com.darlisonfarich.gadgetlink.commands.GadgetVirtualLeak
+import com.darlisonfarich.gadgetlink.commands.PhoneCatalog
 import com.wangzan101.mika.cap.phone.display.AgentDisplay
 import com.wangzan101.mika.cap.phone.display.LazyAgentDisplay
 import com.wangzan101.mika.core.screen.uistate.ActionResult
@@ -34,6 +39,7 @@ import com.wangzan101.mika.core.screen.uistate.ScreenSnapshot
 import com.wangzan101.mika.core.screen.uistate.UiElement
 import com.wangzan101.mika.shell.IMikaShell
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Base64
 import kotlin.math.roundToInt
 import kotlinx.coroutines.runBlocking
@@ -112,7 +118,78 @@ class GadgetPhoneHost private constructor(private val app: Context) {
             screen?.targetPackage?.let { put("virtualApp", it) }
             main?.topPackage?.let { put("mainApp", it) }
             put("volume", volumeLevel().second)
+            val busy = taskBusy()
+            put("busy", busy)
+            put("launchInFlight", screenMutex.isLocked)
+            putJsonObject("contention") {
+                put("busy", busy)
+                put("launchInFlight", screenMutex.isLocked)
+                put("virtualDisplay", screen?.hasDisplay ?: false)
+            }
+            putJsonObject("device") {
+                put("interactive", power?.isInteractive ?: false)
+                put("keyguard_showing", keyguard?.isKeyguardLocked ?: false)
+                put("device_locked", keyguard?.isDeviceLocked ?: false)
+                put("helper_available", phone.hub.shell.value != null)
+                put("screenOn", power?.isInteractive ?: false)
+                put("locked", keyguard?.isKeyguardLocked ?: false)
+                main?.topPackage?.let { put("mainApp", it) }
+                screen?.targetPackage?.let { put("virtualApp", it) }
+            }
         }
+    }
+
+    fun deviceState(): JsonObject {
+        checkAccess(writes = false)
+        val mika = app as? MikaApp ?: unavailable("device_unavailable")
+        val result = runBlocking { mika.deviceAccess.access.state() }
+        return buildJsonObject {
+            put("ok", result.status == "state")
+            result.toJson().forEach { (k, v) -> put(k, v) }
+        }
+    }
+
+    fun issueApproval(params: JsonObject): JsonObject {
+        checkAccess(writes = true)
+        val external = str(params, "tool") ?: bad("invalid_tool")
+        val internal = PhoneCatalog.MIKA[external] ?: PhoneCatalog.MIKA.entries.firstOrNull { it.value == external }?.value
+            ?: bad("invalid_tool")
+        if (internal.contains("pay", ignoreCase = true) || external.contains("pay", ignoreCase = true)) {
+            deny("payment_never_approved")
+        }
+        val raw = params["arguments"] as? JsonObject ?: bad("invalid_arguments")
+        val binding = JsonObject(raw.filterKeys { it != "request_id" && it != "approval_token" && it != "screen" && it != "target" })
+        val token = approvalStore.tokens.issue("gadgetlink", internal, binding, "direct")
+        return buildJsonObject {
+            put("ok", true); put("token", token); put("tool", external)
+            put("expiresInMs", ChatApprovalTokens.DEFAULT_TTL_MS)
+        }
+    }
+
+    private val approvalStore by lazy { ChatApprovalTokenStore(File(app.filesDir, "gadgetlink")) }
+
+    private fun consumeApprovalIfPresent(command: String, params: JsonObject) {
+        val token = str(params, "approval_token") ?: return
+        val internal = PhoneCatalog.MIKA[command] ?: command
+        val binding = JsonObject(params.filterKeys { it != "request_id" && it != "approval_token" && it != "screen" && it != "target" })
+        when (approvalStore.tokens.consume(token, "gadgetlink", internal, binding, "direct")) {
+            ChatApprovalTokens.Result.Approved -> Unit
+            ChatApprovalTokens.Result.Expired -> deny("approval_expired")
+            ChatApprovalTokens.Result.Replay -> deny("approval_replay")
+            ChatApprovalTokens.Result.Mismatch -> deny("approval_mismatch")
+            ChatApprovalTokens.Result.Invalid -> deny("approval_invalid")
+        }
+    }
+
+    private fun taskBusy(): Boolean {
+        val mika = app as? MikaApp ?: return false
+        return runCatching {
+            mika.remoteTasks.list(50).any { task ->
+                val state = task.state
+                state != null && state !is com.wangzan101.mika.core.agent.TaskState.Terminal &&
+                    state !is com.wangzan101.mika.core.agent.TaskState.Idle
+            }
+        }.getOrDefault(false)
     }
 
     // ------------------------------------------------------------------ leitura
@@ -128,8 +205,7 @@ class GadgetPhoneHost private constructor(private val app: Context) {
     }
 
     private suspend fun virtualTree(full: Boolean): JsonObject {
-        val screen = virtual ?: return emptyTree("virtual")
-        if (!screen.hasDisplay) return emptyTree("virtual")
+        val screen = virtual?.takeIf { it.hasDisplay } ?: unavailable("no_virtual_display")
         val snap = screen.snapshot()
         if (snap.protected) deny("protected_screen")
         return snapshotJson("virtual", snap, full)
@@ -142,11 +218,6 @@ class GadgetPhoneHost private constructor(private val app: Context) {
         val m = app.resources.displayMetrics
         val snap = MainScreenCapture.snapshot(read, m.widthPixels, m.heightPixels)
         return snapshotJson("main", snap, full)
-    }
-
-    private fun emptyTree(screenName: String): JsonObject = buildJsonObject {
-        put("ok", true); put("screen", screenName); put("hasWindow", false)
-        put("screenChangedDuringRead", false); putJsonArray("elements") {}
     }
 
     private fun snapshotJson(screenName: String, snap: ScreenSnapshot, full: Boolean): JsonObject = buildJsonObject {
@@ -269,15 +340,9 @@ class GadgetPhoneHost private constructor(private val app: Context) {
                 buildJsonObject { put("ok", true); put("package", pkg); put("target", "main"); put("launched", true) }
             }
             "virtual", "agent" -> {
-                // Prova anti-vazamento (Dev99): topo da principal antes/depois.
-                // Se o pacote-alvo surge no topo da principal e não estava lá,
-                // é vazamento — nunca declara sucesso virtual.
-                val mainBefore = ScreenAccessibility.instance.value
-                    ?.let { runCatching { MainScreenCapture.read(it)?.topPackage }.getOrNull() }
+                val recentsBefore = recentsHas(pkg)
                 val result = virtualScreen().openApp(pkg, cold)
-                val mainAfter = ScreenAccessibility.instance.value
-                    ?.let { runCatching { MainScreenCapture.read(it)?.topPackage }.getOrNull() }
-                if (result is ActionResult.Ok && mainAfter == pkg && mainBefore != pkg) {
+                if (result is ActionResult.Ok && leakedToOwner(pkg, recentsBefore)) {
                     unavailable("virtual_launch_leaked_to_main")
                 }
                 actionJson(result, pkg, "virtual")
@@ -288,7 +353,7 @@ class GadgetPhoneHost private constructor(private val app: Context) {
 
     suspend fun tap(params: JsonObject): JsonObject = screenMutex.withLock {
         checkAccess(writes = true)
-        val screenName = str(params, "screen") ?: str(params, "target") ?: "virtual"
+        val screenName = PhoneGroupA.screenOf(params) ?: bad("screen must be virtual or main")
         val clicks = (int(params, "clicks") ?: 1).coerceIn(1, 2)
         val ref = str(params, "ref"); val snapshotId = str(params, "snapshotId")
         val x = int(params, "x"); val y = int(params, "y")
@@ -432,6 +497,7 @@ class GadgetPhoneHost private constructor(private val app: Context) {
     /** Ação avulsa do grupo A pelo mesmo caminho interno da macro (gate reconferido). */
     suspend fun act(command: String, params: JsonObject): JsonObject {
         checkAccess(writes = command != "phone.list_apps" && command != "phone.cancel")
+        consumeApprovalIfPresent(command, params)
         return macroAct(command, params)
     }
 
@@ -489,12 +555,9 @@ class GadgetPhoneHost private constructor(private val app: Context) {
             } else if (user != null) {
                 screenMutex.withLock {
                     checkAccess(writes = true)
-                    val mainBefore = ScreenAccessibility.instance.value
-                        ?.let { runCatching { MainScreenCapture.read(it)?.topPackage }.getOrNull() }
+                    val recentsBefore = recentsHas(pkg, user)
                     val result = virtualScreen().openAppCopy(pkg, user, cold)
-                    val mainAfter = ScreenAccessibility.instance.value
-                        ?.let { runCatching { MainScreenCapture.read(it)?.topPackage }.getOrNull() }
-                    if (result is ActionResult.Ok && mainAfter == pkg && mainBefore != pkg) {
+                    if (result is ActionResult.Ok && leakedToOwner(pkg, recentsBefore, user)) {
                         unavailable("virtual_launch_leaked_to_main")
                     }
                     actionJson(result, pkg, "virtual")
@@ -616,7 +679,8 @@ class GadgetPhoneHost private constructor(private val app: Context) {
 
     private suspend fun macroAct(command: String, args: JsonObject): JsonObject = when (command) {
         "phone.open_app" -> openApp(str(args, "package") ?: bad("package is required"),
-            (args["cold"] as? JsonPrimitive)?.booleanOrNull ?: false, str(args, "target") ?: "virtual")
+            (args["cold"] as? JsonPrimitive)?.booleanOrNull ?: false,
+            PhoneGroupA.screenOf(args) ?: bad("target must be virtual or main"))
         "phone.tap" -> tap(args)
         "phone.volume" -> volume(int(args, "level"), str(args, "direction"))
         "phone.media" -> media(str(args, "action") ?: bad("action is required"))
@@ -625,7 +689,8 @@ class GadgetPhoneHost private constructor(private val app: Context) {
         "phone.print_app" -> printApp(args)
         "phone.gesture" -> multipointGesture(args)
         "phone.type_text" -> screenMutex.withLock {
-            if ((PhoneGroupA.screenOf(args) ?: bad("screen must be virtual or main")) == "main") bad("type_text_main_unsupported")
+            val textScreen = PhoneGroupA.screenOf(args) ?: bad("screen must be virtual or main")
+            if (textScreen == "main") return@withLock typeTextOnMain(args)
             val screen = virtual?.takeIf { it.hasDisplay } ?: unavailable("no_virtual_display")
             val text = str(args, "text") ?: bad("text is required")
             if (text.length > 10_000) bad("text_too_long")
@@ -704,7 +769,7 @@ class GadgetPhoneHost private constructor(private val app: Context) {
     }
 
     private suspend fun gesture(command: String, args: JsonObject): JsonObject = screenMutex.withLock {
-        val target = str(args, "screen") ?: "virtual"
+        val target = PhoneGroupA.screenOf(args) ?: bad("screen must be virtual or main")
         val duration = PhoneGroupA.durationMs(args) ?: bad("duration_out_of_range")
         val endKeys = listOf("startX", "startY", "endX", "endY")
         val ends = endKeys.map { PhoneGroupA.coord(args, it) }
@@ -746,6 +811,49 @@ class GadgetPhoneHost private constructor(private val app: Context) {
             }
             else -> bad("screen must be virtual or main")
         }
+    }
+
+    private fun recentsHas(pkg: String, user: Int? = null): Boolean? {
+        val shell = PhoneServices.of(app).hub.shell.value ?: return null
+        return runCatching { shell.inspectVirtualLeak(pkg, user ?: -1).getBoolean("inRecents") }.getOrNull()
+    }
+
+    /** Vazamento: pacote na principal (visível ou atrás), janela a11y, ou cartão novo nos recentes. */
+    private fun leakedToOwner(pkg: String, recentsBefore: Boolean?, user: Int? = null): Boolean {
+        val a11y = ScreenAccessibility.instance.value
+        val onMainA11y = a11y?.let { svc ->
+            runCatching {
+                ScreenReader.contentWindows(svc.windowsOn(Display.DEFAULT_DISPLAY))
+                    .any { it.root?.packageName?.toString() == pkg }
+            }.getOrDefault(false)
+        } == true
+        val shell = PhoneServices.of(app).hub.shell.value
+        val leak = if (shell == null) null else runCatching { shell.inspectVirtualLeak(pkg, user ?: -1) }.getOrElse { return true }
+        val onMain = leak?.getBoolean("onMain") == true
+        val inRecents = leak?.getBoolean("inRecents") == true
+        return GadgetVirtualLeak.leaked(onMain, onMainA11y, inRecents, recentsBefore)
+    }
+
+    private fun typeTextOnMain(args: JsonObject): JsonObject {
+        val a11y = ScreenAccessibility.instance.value ?: unavailable("accessibility_off")
+        val text = str(args, "text") ?: bad("text is required")
+        if (text.length > 10_000) bad("text_too_long")
+        val windows = ScreenReader.contentWindows(a11y.windowsOn(Display.DEFAULT_DISPLAY))
+        val focused = windows.firstNotNullOfOrNull { window ->
+            window.root?.findFocus(android.view.accessibility.AccessibilityNodeInfo.FOCUS_INPUT)
+        } ?: bad("no_focused_field")
+        if (focused.isPassword) deny("protected_screen")
+        val argsBundle = android.os.Bundle().apply {
+            putCharSequence(android.view.accessibility.AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        if (!focused.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SET_TEXT, argsBundle)) {
+            unavailable("type_failed")
+        }
+        if ((args["pressEnter"] as? JsonPrimitive)?.booleanOrNull == true) {
+            val shell = PhoneServices.of(app).hub.shell.value ?: unavailable("helper_required")
+            if (!shell.injectKey(Display.DEFAULT_DISPLAY, KeyEvent.KEYCODE_ENTER)) unavailable("enter_failed")
+        }
+        return buildJsonObject { put("ok", true); put("screen", "main") }
     }
 
     private fun opposite(direction: String): String = when (direction) {
