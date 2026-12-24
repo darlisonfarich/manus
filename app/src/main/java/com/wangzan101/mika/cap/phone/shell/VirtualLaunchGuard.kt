@@ -7,10 +7,11 @@ package com.wangzan101.mika.cap.phone.shell
  * Causa tratada: task já existente do pacote na tela principal (atrás, não visível)
  * ressurge na principal quando o intent de lançamento chega — o HyperOS traz a task
  * existente pra frente no display dela e ignora o launchDisplayId. Por isso:
- *  - antes de lançar, task existente na principal é movida pra virtual e verificada;
+ *  - task visível na principal (o dono está usando) recusa, sem mexer nela;
+ *  - task só atrás/oculta na principal é puxada de volta pra virtual antes do intent;
  *    se não der pra mover/verificar, falha fechada — nunca lança o intent;
- *  - depois de lançar, o display final é verificado antes de declarar sucesso;
- *    task visível na principal = vazamento: resgata pra virtual e retorna erro.
+ *  - depois de lançar, o display final e os recentes são verificados antes de declarar
+ *    sucesso; task na principal = vazamento, sem declarar sucesso.
  */
 object VirtualLaunchGuard {
 
@@ -34,11 +35,11 @@ object VirtualLaunchGuard {
             (it.taskId <= 0 || (it.taskId to it.userId) !in beforeIds) }
     }
 
-    // Fail-closed (critico+Sam): qualquer task do alvo na principal, visivel ou
-    // oculta, recusa. Mover cria risco de mexer/expor na tela do dono (TOCTOU);
-    // recusar e a unica posicao de exposicao zero. MOVE_FROM_MAIN nao e mais retornado nem usado: nenhum caminho move task.
+    // Visível na principal = o dono está usando: recusa, sem tocar. Só atrás/oculta:
+    // puxar de volta pra virtual (comportamento do Manus 96 / resumeKept).
     fun preLaunch(rows: List<Row>, mainDisplay: Int): PreLaunch = when {
-        rows.any { it.displayId == mainDisplay } -> PreLaunch.IN_USE_ON_MAIN
+        rows.any { it.displayId == mainDisplay && it.visible } -> PreLaunch.IN_USE_ON_MAIN
+        rows.any { it.displayId == mainDisplay } -> PreLaunch.MOVE_FROM_MAIN
         else -> PreLaunch.PROCEED
     }
 
@@ -60,13 +61,14 @@ object VirtualLaunchGuard {
         else -> PostLaunch.NO_TASK_YET
     }
 
-    // Handlers (link/share/system): sucesso exige task NOVA visivel na virtual
-    // (handler ou chooser, id fora de beforeIds) e nenhuma na principal.
-    // Sem pouso provado = NO_TASK_YET ate timeout (fail-closed, sem bypass).
+    // Handlers (link/share/system): sucesso exige o handler certo visível na virtual
+    // (task nova, id fora de beforeIds) e nenhuma task do handler na principal.
+    // Qualquer task nova na virtual que não seja o handler não aprova.
     fun handlerPostLaunch(handlerRows: List<Row>, mainDisplay: Int, virtualDisplay: Int,
                           beforeIds: Set<Int>, virtualVisibleIds: Set<Int>): PostLaunch = when {
         handlerRows.any { it.displayId == mainDisplay } -> PostLaunch.LEAKED_TO_MAIN
-        virtualVisibleIds.any { it > 0 && it !in beforeIds } -> PostLaunch.OK
+        handlerRows.any { it.displayId == virtualDisplay && it.visible && it.taskId > 0 &&
+            it.taskId in virtualVisibleIds && it.taskId !in beforeIds } -> PostLaunch.OK
         else -> PostLaunch.NO_TASK_YET
     }
 }

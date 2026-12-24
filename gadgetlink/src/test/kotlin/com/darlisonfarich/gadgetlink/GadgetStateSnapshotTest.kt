@@ -65,6 +65,17 @@ class GadgetStateSnapshotTest {
         assertNull(GadgetStateSnapshot.capture(GadgetState(tmp.newFolder())))
     }
 
+    @Test fun bytesHavePairingOnlyWhenTheCopyCarriesPairing() {
+        val pairedBytes = GadgetStateSnapshot.capture(paired())!!
+        assertTrue(GadgetStateSnapshot.bytesHavePairing(pairedBytes))
+        val unpaired = GadgetState(tmp.newFolder()).apply {
+            saveJson(GadgetState.IDENTITY_FILE, buildJsonObject { put("mac", mac) })
+        }
+        val unpairedBytes = GadgetStateSnapshot.capture(unpaired)!!
+        assertTrue(!GadgetStateSnapshot.bytesHavePairing(unpairedBytes))
+        assertTrue(!GadgetStateSnapshot.bytesHavePairing("not-json".toByteArray()))
+    }
+
     @Test fun anUnpairedGadgetKeepsItsIdentityAndTokenOnly() {
         val state = paired().apply { delete(GadgetState.PAIRING_FILE) }
         val fresh = GadgetState(tmp.newFolder())

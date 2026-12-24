@@ -185,6 +185,10 @@ interface IMikaShell {
     byte[] loadLinkRescue() = 73;
     boolean clearLinkRescue() = 74;
 
+    // Vazamento virtual: task do pacote na principal (visível ou atrás) ou cartão nos recentes.
+    // Bundle: onMain, visibleOnMain, inRecents. Ilegível lança.
+    Bundle inspectVirtualLeak(String packageName, int userId) = 75;
+
     // 沿用早先定下的销毁事务号;AIDL 要求要么全部方法编号要么都不编号
     void destroy() = 16777114;
 }

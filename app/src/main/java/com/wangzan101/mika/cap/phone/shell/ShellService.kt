@@ -81,14 +81,17 @@ class ShellService(
             android.system.Os.chmod(tmp.path, 0b110_000_000) // 0600
             tmp.renameTo(rescueFile)
         }
-    } catch (t: Throwable) { Log.e(TAG, "saveLinkRescue failed", t); false }
+    } catch (t: Throwable) { MikaLog.e(TAG, "saveLinkRescue failed", t); false }
     override fun loadLinkRescue(): ByteArray? = try {
         if (!rescueFile.isFile || rescueFile.length() !in 1..RESCUE_MAX_BYTES.toLong()) null
         else rescueFile.readBytes().takeIf { it.size <= RESCUE_MAX_BYTES }
-    } catch (t: Throwable) { Log.e(TAG, "loadLinkRescue failed", t); null }
+    } catch (t: Throwable) {
+        MikaLog.e(TAG, "loadLinkRescue failed", t)
+        throw t
+    }
     override fun clearLinkRescue(): Boolean = try {
         !rescueFile.exists() || rescueFile.delete()
-    } catch (t: Throwable) { Log.e(TAG, "clearLinkRescue failed", t); false }
+    } catch (t: Throwable) { MikaLog.e(TAG, "clearLinkRescue failed", t); false }
 
     // 不能用 getSystemService:那样拿到的 DisplayManager 绑的是系统上下文,包名与 shell uid 对不上
     @SuppressLint("PrivateApi")
@@ -216,14 +219,6 @@ class ShellService(
      * 占用只看本来那份(Mika 所在用户里的):用户在主屏用着装在别的用户里的那份时,不挡这一份。
      */
     override fun startApp(displayId: Int, packageName: String): Int = start(displayId, packageName, myUser)
-
-    /** ILauncherApps(LauncherApps 背后的系统服务);拿不到为 null。 */
-    internal val launcherApps: Any? by lazy {
-        runCatching {
-            val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java).invoke(null, "launcherapps")
-            Class.forName("android.content.pm.ILauncherApps\$Stub").getMethod("asInterface", android.os.IBinder::class.java).invoke(null, binder)
-        }.onFailure { MikaLog.w(TAG, "launcherapps service unavailable", it) }.getOrNull()
-    }
 
     /**
      * 只有这个 App 的任务全在 Mika 的屏上时才结束进程再启动(回到初始页面)。
@@ -540,6 +535,17 @@ class ShellService(
     /** PLAY_AUDIO 拦不住时的第二条路:给这份 App 此刻在播的播放器套静音曲线;套上了至少一个返回 true。恢复 PLAY_AUDIO 时一并撤掉。 */
     override fun closeAppVerified(packageName: String, userId: Int, forceStop: Boolean): Bundle =
         closeAppVerifiedImpl(packageName, if (userId < 0) myUser else userId, forceStop)
+
+    override fun inspectVirtualLeak(packageName: String, userId: Int): Bundle {
+        val uid = if (userId < 0) myUser else userId
+        val rows = targetRows(packageName, uid)
+        val recents = recentRows(uid)
+        return Bundle().apply {
+            putBoolean("onMain", rows.any { it.displayId == android.view.Display.DEFAULT_DISPLAY })
+            putBoolean("visibleOnMain", rows.any { it.displayId == android.view.Display.DEFAULT_DISPLAY && it.visible })
+            putBoolean("inRecents", recents.any { it.packageName == packageName && it.userId == uid })
+        }
+    }
 
     override fun silencePlayers(packageName: String, userId: Int): Boolean {
         val user = if (userId == myUser) null else otherUser(userId) ?: return false

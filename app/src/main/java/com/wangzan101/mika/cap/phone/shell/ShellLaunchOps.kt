@@ -98,11 +98,9 @@ internal fun ShellService.start(displayId: Int, packageName: String, userId: Int
     if (!ownDisplay(displayId)) return START_ERROR
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
     inUseCode(listOf(packageName), displayId, userId) { inUseOnMainScreen(packageName, userId) }?.let { return it }
-    // resumeKept REMOVIDO (Sam v3): kept oculta na principal NUNCA e movida;
-    // preLaunchRefusal abaixo recusa fail-closed (exposicao zero).
-    // Guarda anti-vazamento (Dev99): task existente atrás na principal ressurge nela
-    // ao lançar. Move pra virtual ANTES do intent e verifica; falhou = não lança.
-    preLaunchRefusal(packageName, userId)?.let { return it }
+    // Task visível na principal: o dono está usando, recusa. Task só atrás: puxa
+    // de volta pra virtual (resumeKept / Manus 96) e só então lança.
+    preLaunchRefusal(packageName, userId, displayId)?.let { return it }
     val beforeRows = runCatching { targetRows(packageName, userId) }.getOrElse { return START_ERROR }
     val beforeRecents = runCatching { recentRows(userId) }.getOrElse { return START_ERROR }
     logTaskDump("before", packageName, userId, beforeRows, beforeRecents)
@@ -112,11 +110,10 @@ internal fun ShellService.start(displayId: Int, packageName: String, userId: Int
     // TOCTOU: revalida imediatamente antes do intent (residual honesto: corrida
     // dono-abre-no-meio entre esta leitura e o start e indistinguivel sem
     // identidade de task; pos-lancamento pega vazamento e nao declara sucesso).
-    preLaunchRefusal(packageName, userId)?.let { return it }
+    preLaunchRefusal(packageName, userId, displayId)?.let { return it }
     // 另一份用户里的先走桌面打开图标的那条路:有的系统对程序启动的另一份先弹「用哪一个打开」,桌面这条路不弹
     val component = intent.component
-    // Clone/outro user: startAsLauncher nao carrega flags (criaria cartao nos
-    // recentes) — rota proibida; shell/am com EXCLUDE_FROM_RECENTS ou erro.
+    // Clone/outro user: só shell/am com EXCLUDE_FROM_RECENTS; falha fechada.
     val ok = try {
         startAsShell(intent, null, options, if (userId == myUser) USER_CURRENT else userId, "$packageName, user $userId")
     } catch (t: Throwable) {
@@ -161,23 +158,33 @@ internal fun ShellService.visibleTaskIds(displayId: Int): Set<Int> {
         .map { idField.getInt(it.value) }.toSet()
 }
 
-/** Recusa fail-closed se qualquer task do alvo esta na principal; nunca move. */
-internal fun ShellService.preLaunchRefusal(packageName: String, userId: Int): Int? = try {
-    if (VirtualLaunchGuard.preLaunch(targetRows(packageName, userId), Display.DEFAULT_DISPLAY) ==
-        VirtualLaunchGuard.PreLaunch.IN_USE_ON_MAIN) START_TARGET_ON_MAIN else null
+/** Visível na principal recusa. Só atrás: puxa pra virtual; se ainda restar na principal, recusa. */
+internal fun ShellService.preLaunchRefusal(packageName: String, userId: Int, displayId: Int): Int? = try {
+    when (VirtualLaunchGuard.preLaunch(targetRows(packageName, userId), Display.DEFAULT_DISPLAY)) {
+        VirtualLaunchGuard.PreLaunch.IN_USE_ON_MAIN -> START_TARGET_ON_MAIN
+        VirtualLaunchGuard.PreLaunch.MOVE_FROM_MAIN -> {
+            if (!pullHiddenFromMain(displayId, packageName, userId)) START_TARGET_ON_MAIN
+            else if (targetRows(packageName, userId).any { it.displayId == Display.DEFAULT_DISPLAY }) START_TARGET_ON_MAIN
+            else null
+        }
+        VirtualLaunchGuard.PreLaunch.PROCEED -> null
+    }
 } catch (t: Throwable) {
     MikaLog.e(TAG, "virtual launch: cannot inspect $packageName before launch; refusing", t)
     START_ERROR
 }
 
-/** Idem p/ handlers de link/share/system: qualquer um na principal recusa tudo. */
-internal fun ShellService.handlersRefusal(handlers: Collection<String>): Int? {
-    // Clone/link/share (Sam v3): handler em QUALQUER usuario (incl. clone 999)
-    // na principal recusa; lancar como myUser nao prova que clone nao ressurge.
+/** Handlers visíveis na principal recusam. Handler só atrás é puxado pra virtual. */
+internal fun ShellService.handlersRefusal(handlers: Collection<String>, displayId: Int): Int? {
     for (h in handlers) {
         val rows = try { targetRowsAnyUser(h) } catch (t: Throwable) {
             MikaLog.e(TAG, "virtual launch: cannot inspect handler $h (any user); refusing", t); return START_ERROR }
-        if (rows.any { it.displayId == Display.DEFAULT_DISPLAY }) return START_TARGET_ON_MAIN
+        if (rows.any { it.displayId == Display.DEFAULT_DISPLAY && it.visible }) return START_TARGET_ON_MAIN
+        val hidden = rows.filter { it.displayId == Display.DEFAULT_DISPLAY && !it.visible }
+        if (hidden.isNotEmpty() && hidden.any { !moveRoot(it.taskId, displayId) }) return START_TARGET_ON_MAIN
+        val after = try { targetRowsAnyUser(h) } catch (t: Throwable) {
+            MikaLog.e(TAG, "virtual launch: cannot recheck handler $h; refusing", t); return START_ERROR }
+        if (after.any { it.displayId == Display.DEFAULT_DISPLAY }) return START_TARGET_ON_MAIN
     }
     return null
 }
@@ -246,7 +253,7 @@ internal fun ShellService.verifyOnVirtual(
         when (VirtualLaunchGuard.postLaunch(rows, Display.DEFAULT_DISPLAY, displayId, beforeIds, beforeVisibleVirtual)) {
             VirtualLaunchGuard.PostLaunch.OK -> {
                 ++stableOk
-                if (beforeRecents != null && stableOk % 20 == 0) {
+                if (beforeRecents != null) {
                     val mid = runCatching { recentRows(userId) }.getOrElse { return START_LAUNCH_UNKNOWN }
                     if (VirtualLaunchGuard.recentsLeaked(beforeRecents, mid, packageName, userId)) {
                         logTaskDump("during", packageName, userId, rows, mid)
@@ -274,10 +281,12 @@ internal fun ShellService.verifyOnVirtual(
     return START_LAUNCH_UNKNOWN
 }
 
-/** Pos-lancamento p/ link/share/system: algum handler visivel na virtual, nenhum na principal. */
+/** Pos-lancamento p/ link/share/system: o handler certo visivel na virtual, nenhum na principal, sem cartao novo nos recentes. */
 internal fun ShellService.verifyHandlersOnVirtual(
     displayId: Int, handlers: Collection<String>, mainVisibleBefore: Set<Int>,
     virtualVisibleBefore: Set<Int> = emptySet(),
+    beforeRecents: List<VirtualLaunchGuard.RecentRow>? = null,
+    userId: Int = myUser,
 ): Int {
     var stableOk = 0
     val deadline = System.currentTimeMillis() + 10_000
@@ -292,40 +301,27 @@ internal fun ShellService.verifyHandlersOnVirtual(
             MikaLog.e(TAG, "virtual launch LEAK: handlers=$handlers anyMain=$anyMain newVisibleOnMain=$newOnMain; do-not-retry")
             return START_LEAKED_TO_MAIN
         }
-        // Identidade: sucesso so com task NOVA visivel na virtual (handler ou
-        // chooser, id fora do snapshot anterior). Handler velho ja visivel,
-        // acao silenciosa sem pouso nao aprovam: fail-closed
-        // ate timeout -> START_LAUNCH_UNKNOWN (nao-retry).
         val virtualVisibleNow = runCatching { visibleTaskIds(displayId) }
             .getOrElse { return START_LAUNCH_UNKNOWN }
         val handlerRows = handlers.flatMap { h -> runCatching { targetRowsAnyUser(h) }.getOrElse { return START_LAUNCH_UNKNOWN } }
         when (VirtualLaunchGuard.handlerPostLaunch(handlerRows, Display.DEFAULT_DISPLAY, displayId, virtualVisibleBefore, virtualVisibleNow)) {
-            VirtualLaunchGuard.PostLaunch.OK -> if (++stableOk >= 80) return START_OK
+            VirtualLaunchGuard.PostLaunch.OK -> {
+                ++stableOk
+                if (beforeRecents != null) {
+                    val nowRecents = runCatching { recentRows(userId) }.getOrElse { return START_LAUNCH_UNKNOWN }
+                    if (handlers.any { VirtualLaunchGuard.recentsLeaked(beforeRecents, nowRecents, it, userId) }) {
+                        MikaLog.e(TAG, "virtual launch RECENTS LEAK: handlers=$handlers; do-not-retry")
+                        return START_LEAKED_TO_MAIN
+                    }
+                }
+                if (stableOk >= 80) return START_OK
+            }
             VirtualLaunchGuard.PostLaunch.LEAKED_TO_MAIN -> return START_LEAKED_TO_MAIN
             VirtualLaunchGuard.PostLaunch.NO_TASK_YET -> stableOk = 0
         }
         Thread.sleep(25)
     }
     return START_LAUNCH_UNKNOWN
-}
-
-/**
- * 像桌面那样打开另一份用户 [userId] 里的启动页 [component]:ILauncherApps.startActivityAsUser(LauncherApps.startMainActivity
- * 背后的接口),带同样的 [options](启动到 Mika 的屏)。系统那边按调用方查能不能碰那份用户:shell 有跨用户的权限,
- * 包名也对得上自己的 uid。接口不在、或被拒(抛错)返回 false,调用方改走 startActivityAsUser。
- */
-internal fun ShellService.startAsLauncher(component: ComponentName, userId: Int, options: Bundle): Boolean = try {
-    val la = launcherApps ?: throw IllegalStateException("no launcherapps service")
-    val user = UserHandle.getUserHandleForUid(userId * PER_USER_RANGE)
-    // 安卓 11 起:(caller, callingPackage, callingFeatureId, component, sourceBounds, opts, user);更早没有 callingFeatureId
-    val m = la.javaClass.methods.first { it.name == "startActivityAsUser" && it.parameterTypes.size in 6..7 && ComponentName::class.java in it.parameterTypes }
-    val args: Array<Any?> = if (m.parameterTypes.size == 7) arrayOf(null, ShellContext.SHELL_PACKAGE, null, component, null, options, user)
-    else arrayOf(null, ShellContext.SHELL_PACKAGE, component, null, options, user)
-    m.invoke(la, *args)
-    true
-} catch (t: Throwable) {
-    MikaLog.w(TAG, "launcher-style start of ${component.flattenToShortString()} in user $userId failed", t)
-    false
 }
 
 /**
@@ -445,6 +441,8 @@ internal fun ShellService.startOwnPage(displayId: Int, intent: Intent): Int {
     if (component.className != SystemIntents.OWN_PAGE_CLASS || (mine.isNotEmpty() && component.packageName !in mine)) return START_INVALID_LINK
     // 每次都从头开一页:旧的那一页连同它的任务清掉,新的一定在 Mika 屏的最上面
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
+    val beforeRows = runCatching { targetRows(component.packageName, myUser) }.getOrElse { return START_ERROR }
+    val beforeRecents = runCatching { recentRows(myUser) }.getOrElse { return START_ERROR }
     val page = Intent().setComponent(component).addFlags(virtualLaunchFlags() or Intent.FLAG_ACTIVITY_CLEAR_TASK)
     val options = launchOptions(displayId).toBundle()
     val ok = try {
@@ -454,7 +452,7 @@ internal fun ShellService.startOwnPage(displayId: Int, intent: Intent): Int {
         exec("am", "start", "--display", "$displayId", "--activity-clear-task", AM_EXCLUDE_FROM_RECENTS, "-n", component.flattenToShortString()) == 0
     }
     if (!ok) return START_ERROR
-    return verifyOnVirtual(displayId, component.packageName, myUser, mainVisibleBefore)
+    return verifyOnVirtual(displayId, component.packageName, myUser, mainVisibleBefore, beforeRows, beforeRecents)
 }
 
 /**
@@ -490,11 +488,12 @@ internal fun ShellService.launchView(displayId: Int, action: String?, uri: Strin
     if (candidates.isEmpty()) return START_UNRESOLVED
     val handlers = candidates.map { it.first }.distinct()
     inUseCode(handlers, displayId) { linkInUseOnMain(handlers) }?.let { return it }
-    handlersRefusal(handlers)?.let { return it }
+    handlersRefusal(handlers, displayId)?.let { return it }
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
     val virtualVisibleBefore = runCatching { visibleTaskIds(displayId) }.getOrElse { return START_ERROR }
+    val beforeRecents = runCatching { recentRows(myUser) }.getOrElse { return START_ERROR }
     candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
-    handlersRefusal(handlers)?.let { return it }
+    handlersRefusal(handlers, displayId)?.let { return it }
     val options = launchOptions(displayId).toBundle()
     val ok = try {
         startAsShell(intent, null, options, USER_CURRENT, "link")
@@ -506,7 +505,7 @@ internal fun ShellService.launchView(displayId: Int, action: String?, uri: Strin
         exec("am", "start", "--display", "$displayId", "--activity-exclude-from-recents", *target.toTypedArray()) == 0
     }
     if (!ok) return START_ERROR
-    verifyHandlersOnVirtual(displayId, handlers, mainVisibleBefore, virtualVisibleBefore)
+    verifyHandlersOnVirtual(displayId, handlers, mainVisibleBefore, virtualVisibleBefore, beforeRecents)
 }
 
 /** [ShellService.startShare] 的实现。 */
@@ -516,12 +515,12 @@ internal fun ShellService.launchShare(displayId: Int, packageName: String, text:
     val candidates = activitiesFor(intent, ShareIntent.TYPE) ?: return START_ERROR
     if (candidates.isEmpty()) return START_UNRESOLVED
     inUseCode(listOf(packageName), displayId) { inUseOnMainScreen(packageName) }?.let { return it }
-    handlersRefusal(listOf(packageName))?.let { return it }
+    handlersRefusal(listOf(packageName), displayId)?.let { return it }
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
     val beforeRows = runCatching { targetRows(packageName, myUser) }.getOrElse { return START_ERROR }
     val beforeRecents = runCatching { recentRows(myUser) }.getOrElse { return START_ERROR }
     candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
-    handlersRefusal(listOf(packageName))?.let { return it }
+    handlersRefusal(listOf(packageName), displayId)?.let { return it }
     val options = launchOptions(displayId).toBundle()
     val ok = try {
         startAsShell(intent, ShareIntent.TYPE, options, USER_CURRENT, "share")
@@ -541,12 +540,12 @@ internal fun ShellService.launchShareFile(displayId: Int, packageName: String, u
     val candidates = activitiesFor(intent, mime) ?: return START_ERROR
     if (candidates.isEmpty()) return START_UNRESOLVED
     inUseCode(listOf(packageName), displayId) { inUseOnMainScreen(packageName) }?.let { return it }
-    handlersRefusal(listOf(packageName))?.let { return it }
+    handlersRefusal(listOf(packageName), displayId)?.let { return it }
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
     val beforeRows = runCatching { targetRows(packageName, myUser) }.getOrElse { return START_ERROR }
     val beforeRecents = runCatching { recentRows(myUser) }.getOrElse { return START_ERROR }
     candidates.singleOrNull()?.let { (pkg, cls) -> intent.component = ComponentName(pkg, cls) }
-    handlersRefusal(listOf(packageName))?.let { return it }
+    handlersRefusal(listOf(packageName), displayId)?.let { return it }
     val options = launchOptions(displayId).toBundle()
     val ok = try {
         startAsShell(intent, mime, options, USER_CURRENT, "share file")
@@ -569,10 +568,11 @@ internal fun ShellService.launchSystemAction(displayId: Int, intent: Intent, asM
     if (candidates.isEmpty()) return START_UNRESOLVED
     val handlers = candidates.map { it.first }.distinct()
     inUseCode(handlers, displayId) { linkInUseOnMain(handlers) }?.let { return it }
-    handlersRefusal(handlers)?.let { return it }
+    handlersRefusal(handlers, displayId)?.let { return it }
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
     val virtualVisibleBefore = runCatching { visibleTaskIds(displayId) }.getOrElse { return START_ERROR }
-    handlersRefusal(handlers)?.let { return it }
+    val beforeRecents = runCatching { recentRows(myUser) }.getOrElse { return START_ERROR }
+    handlersRefusal(handlers, displayId)?.let { return it }
     val options = launchOptions(displayId)
     val asShell = try {
         startAsShell(intent, intent.type, options.toBundle(), USER_CURRENT, "${intent.action}")
@@ -580,7 +580,7 @@ internal fun ShellService.launchSystemAction(displayId: Int, intent: Intent, asM
         MikaLog.w(TAG, "startActivityAsUser(${intent.action}) refused as shell", t)
         false
     }
-    if (asShell) return verifyHandlersOnVirtual(displayId, handlers, mainVisibleBefore, virtualVisibleBefore)
+    if (asShell) return verifyHandlersOnVirtual(displayId, handlers, mainVisibleBefore, virtualVisibleBefore, beforeRecents)
     if (asMika == null) return START_ERROR
     // 安卓 14 起 PendingIntent 的发出方要明说允许它从后台启动页面
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -588,7 +588,7 @@ internal fun ShellService.launchSystemAction(displayId: Int, intent: Intent, asM
     }
     return try {
         asMika.send(context, 0, null, null, null, null, options.toBundle())
-        verifyHandlersOnVirtual(displayId, handlers, mainVisibleBefore, virtualVisibleBefore)
+        verifyHandlersOnVirtual(displayId, handlers, mainVisibleBefore, virtualVisibleBefore, beforeRecents)
     } catch (t: Throwable) {
         MikaLog.w(TAG, "sending ${intent.action} as Mika failed", t)
         START_ERROR

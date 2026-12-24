@@ -26,9 +26,15 @@ internal object GadgetPhoneReadCommands {
         specFromStub("phone.status", immediate = true) {
             CommandResult.Ok(host.status())
         },
+        specFromStub("phone.get_state", immediate = true) {
+            CommandResult.Ok(host.status())
+        },
+        specFromStub("phone.device_state", immediate = true) {
+            CommandResult.Ok(host.deviceState())
+        },
         specFromStub(
             "phone.get_tree",
-            optional = mapOf("detail" to PhoneCatalog.TREE_DETAIL, "screen" to screenParam),
+            optional = mapOf("detail" to PhoneCatalog.TREE_DETAIL, "screen" to screenParam, "target" to screenParam),
         ) { params ->
             val full = when (str(params, "detail") ?: "elements") {
                 "elements" -> false
@@ -39,15 +45,25 @@ internal object GadgetPhoneReadCommands {
                 )
             }
             CommandResult.Ok(noted("phone.get_tree", note) {
-                runBlocking { host.tree(str(params, "screen") ?: "virtual", full) }
+                val screen = com.darlisonfarich.gadgetlink.commands.PhoneGroupA.screenOf(params)
+                    ?: throw CommandException(
+                        com.darlisonfarich.gadgetlink.commands.ErrorCode.EXECUTOR_ERROR,
+                        "screen must be virtual or main",
+                    )
+                runBlocking { host.tree(screen, full) }
             })
         },
         specFromStub(
             "phone.get_screenshot",
-            optional = mapOf("screen" to screenParam),
+            optional = mapOf("screen" to screenParam, "target" to screenParam),
         ) { params ->
             CommandResult.Ok(noted("phone.get_screenshot", note) {
-                runBlocking { host.screenshot(str(params, "screen") ?: "virtual") }
+                val screen = com.darlisonfarich.gadgetlink.commands.PhoneGroupA.screenOf(params)
+                    ?: throw CommandException(
+                        com.darlisonfarich.gadgetlink.commands.ErrorCode.EXECUTOR_ERROR,
+                        "screen must be virtual or main",
+                    )
+                runBlocking { host.screenshot(screen) }
             })
         },
     )
@@ -71,8 +87,11 @@ internal object GadgetPhoneReadCommands {
             name = name,
             description = stub.description.removePrefix(CommandSpec.STUB_PREFIX),
             required = required ?: stub.required,
-            // approval_token é do gate antigo (não existe no candidato): fora do contrato.
-            optional = (optional ?: stub.optional).filterKeys { it != "approval_token" },
+            optional = run {
+                val base = optional ?: stub.optional
+                val token = stub.optional["approval_token"]
+                if (token != null && "approval_token" !in base) base + ("approval_token" to token) else base
+            },
             timeoutMs = stub.timeoutMs,
             writes = writes ?: stub.writes,
             implemented = true,

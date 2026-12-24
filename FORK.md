@@ -15,7 +15,7 @@ Mudar qualquer um quebra atualização por cima, pareamento ou dados salvos:
 | Pacotes de código-fonte | `com.wangzan101.mika` (mantidos do upstream de propósito — renomear não muda a identidade instalada e só gera conflito em todo merge) |
 | Block Store (pareamento Gadget Link) | `muse_manus_gadget_link_v1` |
 | Helper no aparelho | `/data/local/tmp/muse-manus` |
-| Secrets de assinatura (CI) | `MUSE_MANUS_KEYSTORE_B64`, `MUSE_MANUS_KEYSTORE_PASSWORD`, `MUSE_MANUS_KEY_ALIAS`, `MUSE_MANUS_KEY_PASSWORD` (env de build: `MUSE_MANUS_KEYSTORE_FILE` + as três acima) |
+| Secrets de assinatura (CI) | Produção: `MUSE_MANUS_KEYSTORE_B64`, `MUSE_MANUS_KEYSTORE_PASSWORD`, `MUSE_MANUS_KEY_ALIAS`, `MUSE_MANUS_KEY_PASSWORD`. Dev/Dev2: `MUSE_MANUS_DEV_KEYSTORE_B64`, `MUSE_MANUS_DEV_KEYSTORE_PASSWORD`, `MUSE_MANUS_DEV_KEY_ALIAS`, `MUSE_MANUS_DEV_KEY_PASSWORD`. Sem secrets, o APK sai sem assinatura — nunca com a chave debug. |
 | Artefatos de CI | `muse-manus-debug-apk`, `muse-manus-unsigned-universal` (PR); APK assinado **não** sobe como artefato — só check de cert/applicationId + sha256 no log |
 | Releases / update check | `darlisonfarich/manus` (GitHub Releases); tag `build-<n>-<sha>`, asset único `muse-manus-<n>-<sha>.apk` (`<n>`=versionCode, `<sha>`=commit curto) — `pickAsset` só aceita esse padrão, sem inventar URL |
 | Nome exibido | `Manus` (debug lado a lado: `Manus Dev`) |
@@ -23,8 +23,8 @@ Mudar qualquer um quebra atualização por cima, pareamento ou dados salvos:
 ## Regras do fork
 
 - **Assinatura:** release só é assinado com a chave do projeto quando os secrets
-  `MUSE_MANUS_*` estão presentes (CI fora de PR). Sem secrets, o release sai
-  `*-unsigned.apk` e o fluxo debug continua — PR de fork nunca recebe a chave.
+  `MUSE_MANUS_*` estão presentes (CI fora de PR). Dev/Dev2 usam só `MUSE_MANUS_DEV_*`.
+  Sem secrets, o APK sai sem assinatura — nunca com a chave debug. PR de fork nunca recebe a chave.
 - **minSdk = 30** (piso do fork/POCO, Android 11+; herdado 29 do upstream foi elevado na F0 — aparelho abaixo disso não é alvo).
 - **CI não entrega assinado:** build assinado existe só para o check de compatibilidade (cert pinado + applicationId + sha256 no log) e é apagado no job; nenhum artefato assinado é publicado. Unsigned universal em PR continua.
 - **versionCode:** padrão 97 no `app/build.gradle.kts`, sobrescrevível com

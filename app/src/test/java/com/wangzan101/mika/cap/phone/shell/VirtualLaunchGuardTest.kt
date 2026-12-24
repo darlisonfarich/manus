@@ -13,11 +13,11 @@ class VirtualLaunchGuardTest {
         assertEquals(VirtualLaunchGuard.PreLaunch.PROCEED, VirtualLaunchGuard.preLaunch(listOf(row(virtual, true)), main))
     }
 
-    @Test fun backgroundTaskOnMainRefusesLaunch() {
-        // Caso Dev99: Calculadora atrás na principal ressurgiu nela ao lançar virtual.
-        assertEquals(VirtualLaunchGuard.PreLaunch.IN_USE_ON_MAIN, VirtualLaunchGuard.preLaunch(listOf(row(main)), main))
+    @Test fun backgroundTaskOnMainIsPulledBackNotRefused() {
+        // Task só atrás na principal: puxar de volta pra virtual (Manus 96 / resumeKept).
+        assertEquals(VirtualLaunchGuard.PreLaunch.MOVE_FROM_MAIN, VirtualLaunchGuard.preLaunch(listOf(row(main)), main))
         assertEquals(
-            VirtualLaunchGuard.PreLaunch.IN_USE_ON_MAIN,
+            VirtualLaunchGuard.PreLaunch.MOVE_FROM_MAIN,
             VirtualLaunchGuard.preLaunch(listOf(row(virtual), row(main)), main),
         )
     }
@@ -64,7 +64,7 @@ class VirtualLaunchGuardTest {
         assertEquals(VirtualLaunchGuard.PostLaunch.OK,
             VirtualLaunchGuard.postLaunch(listOf(row(virtual, true, 7)), main, virtual, setOf(7), setOf(7)))
         // Clone 999 na principal = vazamento/recusa igual.
-        assertEquals(VirtualLaunchGuard.PreLaunch.IN_USE_ON_MAIN,
+        assertEquals(VirtualLaunchGuard.PreLaunch.MOVE_FROM_MAIN,
             VirtualLaunchGuard.preLaunch(listOf(row(main, false, 9, 999)), main))
     }
 
@@ -100,5 +100,10 @@ class VirtualLaunchGuardTest {
             VirtualLaunchGuard.handlerPostLaunch(listOf(row(virtual, true, 8)), main, virtual, setOf(7), setOf(7, 8)))
         assertEquals(VirtualLaunchGuard.PostLaunch.LEAKED_TO_MAIN,
             VirtualLaunchGuard.handlerPostLaunch(listOf(row(main, false, 8, 999)), main, virtual, setOf(7), setOf(7, 8)))
+        // Task nova visivel na virtual que NAO e o handler nao aprova.
+        assertEquals(VirtualLaunchGuard.PostLaunch.NO_TASK_YET,
+            VirtualLaunchGuard.handlerPostLaunch(emptyList(), main, virtual, setOf(7), setOf(7, 8)))
+        assertEquals(VirtualLaunchGuard.PostLaunch.NO_TASK_YET,
+            VirtualLaunchGuard.handlerPostLaunch(listOf(row(virtual, true, 9)), main, virtual, setOf(7), setOf(7, 8)))
     }
 }

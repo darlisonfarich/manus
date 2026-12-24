@@ -92,6 +92,7 @@ jobs:
           bash tools/ci/check-fork-identity.sh
           bash tools/ci/test-check-compat.sh
           bash tools/ci/test-check-fork-identity.sh
+          bash tools/ci/test-check-dev-release-guards.sh
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
@@ -132,7 +133,7 @@ jobs:
         if: github.event_name == 'pull_request'
         run: ./gradlew :app:assembleRelease --stacktrace
       # Fork F0: unsigned release build is validation only; not uploaded.
-      # The project key is optional so fork PRs and repositories without secrets retain the debug flow.
+      # Sem secrets de produção o release sai sem assinatura; nunca cai na chave debug.
       # Signing env vars are read by the fork signingConfig in app/build.gradle.kts; upstream
       # upstream signReleaseApks/mikaRelease* is disabled in the fork and fails the build if present.
       - name: Build and check project-signed update APKs

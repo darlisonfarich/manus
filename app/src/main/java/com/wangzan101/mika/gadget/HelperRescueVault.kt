@@ -16,7 +16,8 @@ internal class HelperRescueVault(context: Context) : RescueVault {
 
     override val maxBytes: Int = ShellService.RESCUE_MAX_BYTES
 
-    // Um ajudante mais velho, sem estes métodos, responde vazio: o mesmo que não ter cópia.
+    // Arquivo ausente = sem cópia. Falha de leitura lança: PairingRescue trata como UNAVAILABLE,
+    // nunca como "não há cópia". Ajudante mais velho sem o método responde vazio = sem cópia.
     override fun read(timeoutMs: Long): ByteArray? = helper().loadLinkRescue()?.takeIf { it.isNotEmpty() }
 
     override fun write(bytes: ByteArray) {

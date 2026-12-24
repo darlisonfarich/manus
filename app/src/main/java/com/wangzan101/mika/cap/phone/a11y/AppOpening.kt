@@ -181,10 +181,9 @@ internal class AppOpening(private val screen: AndroidScreen) {
         val id = screen.display.get().displayId
         val startedAt = System.nanoTime()
         screen.markEventClock()
-        when (runCatching { screen.shell.startSystemAction(id, intent, null) }.getOrDefault(ShellService.START_ERROR)) {
-            ShellService.START_OK -> Unit
-            ShellService.START_INVALID_LINK -> return@withContext ActionResult.Failed("own_page_not_allowed")
-            else -> return@withContext ActionResult.Failed("launch_failed")
+        val code = runCatching { screen.shell.startSystemAction(id, intent, null) }.getOrDefault(ShellService.START_ERROR)
+        if (code != ShellService.START_OK) {
+            return@withContext ActionResult.Failed(com.wangzan101.mika.cap.phone.shell.LaunchFailureCodes.of(code))
         }
         awaitOpened(screen.a11y.packageName, before, hint = null, launchedAt = if (before != screen.a11y.packageName) startedAt else 0L)
     }

@@ -76,6 +76,14 @@ object GadgetStateSnapshot {
     /** O estado tem pareamento salvo (o link tem com quem falar). */
     fun isPaired(state: GadgetState): Boolean = runCatching { state.pairing() }.getOrNull()?.isNotEmpty() == true
 
+    /** A cópia gravada traz pareamento: gravar estado sem pareamento por cima dela apagaria o vínculo. */
+    fun bytesHavePairing(bytes: ByteArray): Boolean {
+        val json = runCatching { Json.parseToJsonElement(bytes.toString(Charsets.UTF_8)) as? JsonObject }.getOrNull()
+            ?: return false
+        val pairing = json["pairing"] as? JsonObject ?: return false
+        return pairing.isNotEmpty()
+    }
+
     /**
      * Build 65: a cópia que o ajudante guardou fora do app, por cima de um link SEM pareamento. Numa reinstalação o ajudante
      * sobe depois que o link já sorteou uma identidade nova (sem pareamento, sem serventia): trocá-la pela do gadget que o

@@ -4,9 +4,9 @@ name: Manus Dev Release
 #   build-dev-102-<sha7>  -> buildType dev,  pacote .dev,  versionCode 102
 #   build-dev2-<n>=104>-<sha7> -> buildType dev2, pacote .dev2, versionCode n
 # <sha7> = 7 primeiros caracteres do commit da tag (validado no job).
-# Assinatura: chave fixa DEV (propria, nao producao; secrets MUSE_MANUS_*),
+# Assinatura: chave fixa DEV (propria, nao producao; secrets MUSE_MANUS_DEV_*),
 # fingerprint pinado conferido no job; updates da MESMA variante instalam
-# por cima, sem desinstalar. A .dev2 coexiste com a .dev da 99 (debug
+# por cima, sem desinstalar. Producao usa MUSE_MANUS_* e o pin 2606cffc. A .dev2 coexiste com a .dev da 99 (debug
 # efemera): instala SEM desinstalar a 99; dados/pareamento nao migram entre
 # pacotes (sandbox proprio, allowBackup=false) -> pareamento novo na .dev2.
 # Sem --clobber: o job falha sem sobrescrever release existente.
@@ -27,7 +27,7 @@ jobs:
   dev-release:
     name: Build Dev variant and publish pre-release
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@v7
         with:
@@ -78,11 +78,11 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: companions/tailscale/go.mod
-      - name: Tests (gadgetlink + core)
+      - name: Tests (gadgetlink + core + full app unit suite)
         shell: bash
         run: |
           set -o pipefail
-          ./gradlew :gadgetlink:test :core:test :app:${{ steps.meta.outputs.test_task }} --tests "*VirtualLaunchGuardTest" :app:${{ steps.meta.outputs.compile_task }} --stacktrace 2>&1 | tee /tmp/build.log || {
+          ./gradlew :gadgetlink:test :core:test :app:${{ steps.meta.outputs.test_task }} :app:${{ steps.meta.outputs.compile_task }} --stacktrace 2>&1 | tee /tmp/build.log || {
             grep -E "^e: |error:|FAILED" /tmp/build.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
@@ -93,10 +93,10 @@ jobs:
       # decodificado fica em RUNNER_TEMP com chmod 600 e e apagado via trap.
       - name: Build Manus Dev (assinatura fixa do projeto, fail-closed)
         env:
-          MUSE_MANUS_KEYSTORE_B64: ${{ secrets.MUSE_MANUS_KEYSTORE_B64 }}
-          MUSE_MANUS_KEYSTORE_PASSWORD: ${{ secrets.MUSE_MANUS_KEYSTORE_PASSWORD }}
-          MUSE_MANUS_KEY_ALIAS: ${{ secrets.MUSE_MANUS_KEY_ALIAS }}
-          MUSE_MANUS_KEY_PASSWORD: ${{ secrets.MUSE_MANUS_KEY_PASSWORD }}
+          MUSE_MANUS_DEV_KEYSTORE_B64: ${{ secrets.MUSE_MANUS_DEV_KEYSTORE_B64 }}
+          MUSE_MANUS_DEV_KEYSTORE_PASSWORD: ${{ secrets.MUSE_MANUS_DEV_KEYSTORE_PASSWORD }}
+          MUSE_MANUS_DEV_KEY_ALIAS: ${{ secrets.MUSE_MANUS_DEV_KEY_ALIAS }}
+          MUSE_MANUS_DEV_KEY_PASSWORD: ${{ secrets.MUSE_MANUS_DEV_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
@@ -104,14 +104,17 @@ jobs:
             echo "::error::wrong repository $GITHUB_REPOSITORY"
             exit 1
           fi
-          for v in MUSE_MANUS_KEYSTORE_B64 MUSE_MANUS_KEYSTORE_PASSWORD MUSE_MANUS_KEY_ALIAS MUSE_MANUS_KEY_PASSWORD; do
+          for v in MUSE_MANUS_DEV_KEYSTORE_B64 MUSE_MANUS_DEV_KEYSTORE_PASSWORD MUSE_MANUS_DEV_KEY_ALIAS MUSE_MANUS_DEV_KEY_PASSWORD; do
             if [[ -z "${!v:-}" ]]; then echo "::error::secret $v ausente; abortando sem fallback debug"; exit 1; fi
           done
           keystore="$RUNNER_TEMP/manus-dev-signing.p12"
           trap 'rm -f "$keystore"' EXIT
-          printf '%s' "$MUSE_MANUS_KEYSTORE_B64" | base64 --decode > "$keystore"
+          printf '%s' "$MUSE_MANUS_DEV_KEYSTORE_B64" | base64 --decode > "$keystore"
           chmod 600 "$keystore"
-          export MUSE_MANUS_KEYSTORE_FILE="$keystore"
+          export MUSE_MANUS_DEV_KEYSTORE_FILE="$keystore"
+          export MUSE_MANUS_DEV_KEYSTORE_PASSWORD
+          export MUSE_MANUS_DEV_KEY_ALIAS
+          export MUSE_MANUS_DEV_KEY_PASSWORD
           set -o pipefail
           ./gradlew :app:${{ steps.meta.outputs.gradle_task }} -PmuseManusVersionCode=${{ steps.meta.outputs.build_number }} --stacktrace 2>&1 | tee /tmp/assemble.log || {
             grep -E 'FAILURE:|What went wrong|Execution failed|error:|FAILED' -A3 /tmp/assemble.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done

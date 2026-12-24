@@ -42,13 +42,27 @@ object PhoneGroupA {
      */
     fun validUser(user: Int?): Boolean = user == null || user in 0..999_999
 
-    /** Tela pedida: virtual é o padrão; main só quando dito. Outro valor = null (recusa). */
-    fun screenOf(params: JsonObject): String? =
-        when (val s = str(params, "screen") ?: str(params, "target") ?: "virtual") {
-            "virtual", "agent" -> "virtual"
+    /**
+     * Tela pedida: virtual é o padrão; main só quando dito. [target] é alias de [screen]
+     * (contrato do Manus 96). Valor inválido ou screen/target em desacordo = null (recusa).
+     */
+    fun screenOf(params: JsonObject): String? {
+        fun norm(k: String): String? = when (str(params, k)?.lowercase()) {
             "main" -> "main"
+            "agent", "virtual" -> "virtual"
+            null -> if (k in params) null else "absent"
             else -> null
         }
+        val screen = norm("screen")
+        val target = norm("target")
+        if (screen == null || target == null) return null
+        if (screen != "absent" && target != "absent" && screen != target) return null
+        return when {
+            screen != "absent" -> screen
+            target != "absent" -> target
+            else -> "virtual"
+        }
+    }
 
     /** Coordenada normalizada estrita: inteiro JSON em 0..999, sem string nem fração. */
     fun coord(params: JsonObject, key: String): Int? =
