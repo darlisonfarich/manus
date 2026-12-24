@@ -84,12 +84,19 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          # --no-parallel: compileDebugKotlin e compileDev2Kotlin no mesmo daemon
-          # de 6g estouram a heap (OOM na 111). A suíte continua inteira.
-          ./gradlew --no-parallel :gadgetlink:test :core:test :app:${{ steps.meta.outputs.test_task }} :app:${{ steps.meta.outputs.compile_task }} --stacktrace 2>&1 | tee /tmp/build.log || {
+          # A suíte compila debug. compileDebugKotlin e compileDev2Kotlin no
+          # mesmo daemon de 6g estouraram a heap nas 111 e 112, inclusive com
+          # --no-parallel. A variante compila depois, com o daemon parado.
+          ./gradlew :gadgetlink:test :core:test :app:${{ steps.meta.outputs.test_task }} --stacktrace 2>&1 | tee /tmp/build.log || {
             grep -E "^e: |error:|FAILED" /tmp/build.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
           }
+          ./gradlew --stop
+          ./gradlew :app:${{ steps.meta.outputs.compile_task }} --stacktrace 2>&1 | tee -a /tmp/build.log || {
+            grep -E "^e: |error:|FAILED" /tmp/build.log | head -60 | while IFS= read -r line; do echo "::error::$line"; done
+            exit 1
+          }
+          ./gradlew --stop
       # Assinatura com a chave do projeto, mesmo padrao do ci.yml: os 4
       # secrets vivem so no env deste step, nunca sao impressos, e a ausencia
       # de qualquer um aborta o job antes do build (fail-closed) — sem isso o
@@ -139,6 +146,7 @@ jobs:
           export MUSE_MANUS_DEV_KEY_ALIAS
           export MUSE_MANUS_DEV_KEY_PASSWORD
           set -o pipefail
+          ./gradlew --stop
           ./gradlew :app:${{ steps.meta.outputs.gradle_task }} -PmuseManusVersionCode=${{ steps.meta.outputs.build_number }} --stacktrace 2>&1 | tee /tmp/assemble.log || {
             grep -E 'FAILURE:|What went wrong|Execution failed|error:|FAILED' -A3 /tmp/assemble.log | head -40 | while IFS= read -r line; do echo "::error::$line"; done
             exit 1
