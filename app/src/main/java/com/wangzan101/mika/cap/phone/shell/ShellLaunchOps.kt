@@ -19,6 +19,8 @@ import android.os.UserManager
 import android.view.Display
 import com.wangzan101.mika.core.screen.uistate.AppCopies
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.TAG
+import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.AGENT_TASK_FLAGS
+import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.AM_EXCLUDE_FROM_RECENTS
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.PER_USER_RANGE
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.START_OK
 import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.START_IN_USE_ON_MAIN
@@ -49,8 +51,7 @@ import com.wangzan101.mika.cap.phone.shell.ShellService.Companion.sameCopy
 // Lancamento virtual NUNCA cria cartao nos recentes do dono (regressao
 // Dev2 103 / comportamento Manus antigo): EXCLUDE_FROM_RECENTS no intent raiz
 // de toda rota virtual. Sem isso task em display virtual lista nos recentes.
-internal fun virtualLaunchFlags(): Int =
-    Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+internal fun virtualLaunchFlags(): Int = AGENT_TASK_FLAGS
 
 internal fun ShellService.launchOptions(displayId: Int): ActivityOptions {
     awake.beforeUse(displayId)
@@ -444,13 +445,13 @@ internal fun ShellService.startOwnPage(displayId: Int, intent: Intent): Int {
     if (component.className != SystemIntents.OWN_PAGE_CLASS || (mine.isNotEmpty() && component.packageName !in mine)) return START_INVALID_LINK
     // 每次都从头开一页:旧的那一页连同它的任务清掉,新的一定在 Mika 屏的最上面
     val mainVisibleBefore = runCatching { mainVisibleTaskIds() }.getOrElse { return START_ERROR }
-    val page = Intent().setComponent(component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
+    val page = Intent().setComponent(component).addFlags(virtualLaunchFlags() or Intent.FLAG_ACTIVITY_CLEAR_TASK)
     val options = launchOptions(displayId).toBundle()
     val ok = try {
         startAsShell(page, null, options, USER_CURRENT, "own page")
     } catch (t: Throwable) {
         MikaLog.w(TAG, "startActivityAsUser unavailable, falling back to am start", t)
-        exec("am", "start", "--display", "$displayId", "--activity-clear-task", "-n", component.flattenToShortString()) == 0
+        exec("am", "start", "--display", "$displayId", "--activity-clear-task", AM_EXCLUDE_FROM_RECENTS, "-n", component.flattenToShortString()) == 0
     }
     if (!ok) return START_ERROR
     return verifyOnVirtual(displayId, component.packageName, myUser, mainVisibleBefore)
