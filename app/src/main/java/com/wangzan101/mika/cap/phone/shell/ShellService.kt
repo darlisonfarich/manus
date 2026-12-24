@@ -758,6 +758,13 @@ class ShellService(
         internal val MODE_RE = Regex("[a-z_]+")
         internal const val PER_USER_RANGE = 100_000
 
+        /**
+         * O que o agente abre nas telas dele nunca cai nos recentes do dono (task em
+         * display virtual comum e listada la). So para as telas do agente.
+         */
+        const val AGENT_TASK_FLAGS = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS
+        const val AM_EXCLUDE_FROM_RECENTS = "--activity-exclude-from-recents"
+
         const val START_OK = 0
         const val START_IN_USE_ON_MAIN = 1
         const val START_NOT_FOUND = 2
