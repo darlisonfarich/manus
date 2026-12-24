@@ -27,6 +27,7 @@ class GadgetLinkAnnouncedCommandsTest {
         val wf = src(".github/workflows/dev-release.yml")
         assertFalse(wf.contains("--tests"))
         assertTrue(wf.contains("testDebugUnitTest"))
+        assertTrue(wf.contains("--no-parallel"))
         assertTrue(wf.contains("MUSE_MANUS_DEV_KEYSTORE_B64"))
         assertTrue(wf.contains("b9f6be7f270ef124a867b2b7f6ac04cfe1d1bb874e35454c10bd7ca0f875dfc3"))
         assertFalse(wf.contains("2606cffcbb001a8d63b0f64eaad713cc4f537ec6389de8cdd0a921838822f855"))
